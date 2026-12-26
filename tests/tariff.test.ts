@@ -1,18 +1,7 @@
-// §9.3: tariff-aware optimisation. The arithmetic decides whether a battery
-// worth six figures is cycled, so the cases that matter are the ones where a
-// naive planner would cheerfully lose money.
+// §9.3: what electricity costs at a given time, and which tariff says so. What
+// is done with the prices is tested in api/ems/planner.test.ts.
 import { describe, it, expect } from "vitest";
-import {
-  minProfitableSpread,
-  pickTariff,
-  planArbitrage,
-  priceAt,
-  priceCurve,
-  sellPrice,
-  type BatteryLimits,
-  type PriceHour,
-  type TariffPeriod,
-} from "../api/ems/tariff";
+import { pickTariff, priceAt, priceCurve, sellPrice, type TariffPeriod } from "../api/ems/tariff";
 
 const H = 3_600_000;
 const DAY = new Date("2026-03-10T00:00:00Z").getTime(); // a Tuesday (dow 2)
@@ -49,9 +38,16 @@ describe("priceAt", () => {
 
   it("an explicit hourly price beats the schedule", () => {
     const got = priceAt(DAY + 9 * H, [period({ importPrice: 0.1 })], [
-      { hourStartMs: DAY + 9 * H, importPrice: 0.33, exportPrice: 0.05 },
+      { startMs: DAY + 9 * H, importPrice: 0.33, exportPrice: 0.05 },
     ]);
     expect(got).toEqual({ importPrice: 0.33, exportPrice: 0.05, source: "explicit" });
+  });
+
+  it("an hourly price holds for its hour, a quarter-hourly one for its quarter", () => {
+    const at = (min: number, startsAt: number[]) =>
+      priceAt(DAY + min * 60_000, [], startsAt.map((m) => ({ startMs: DAY + m * 60_000, importPrice: m, exportPrice: null })))?.importPrice;
+    expect([540, 555, 599, 600].map((m) => at(m, [540]))).toEqual([540, 540, 540, undefined]);
+    expect([540, 555, 570, 599].map((m) => at(m, [540, 555, 570, 585]))).toEqual([540, 555, 570, 585]);
   });
 
   it("respects the day mask", () => {
@@ -68,6 +64,14 @@ describe("priceAt", () => {
     expect(priceAt(july, peak, [], "UTC")).toBeNull();
   });
 
+  it("a night period of Friday ends on Saturday morning", () => {
+    const friday = [period({ dayOfWeekMask: 1 << 5, startMin: 22 * 60, endMin: 6 * 60 })];
+    const at = (iso: string) => priceAt(Date.parse(iso), friday, []) !== null;
+    expect(at("2026-03-13T23:00:00Z")).toBe(true);
+    expect(at("2026-03-14T05:00:00Z")).toBe(true);
+    expect(at("2026-03-13T05:00:00Z")).toBe(false); // that was Thursday's night
+  });
+
   it("a wrapping night period covers both sides of midnight", () => {
     const night = [period({ startMin: 22 * 60, endMin: 6 * 60, importPrice: 0.05 })];
     expect(priceAt(DAY + 23 * H, night, [])?.importPrice).toBe(0.05);
@@ -77,182 +81,38 @@ describe("priceAt", () => {
 });
 
 describe("priceCurve", () => {
-  it("omits unpriced hours instead of filling them", () => {
+  it("goes in quarters of an hour, starting with the rest of the current one", () => {
+    const curve = priceCurve(DAY + 7 * 60_000, DAY + H, [period()], []);
+    expect(curve.map((s) => [(s.from - DAY) / 60_000, (s.to - DAY) / 60_000])).toEqual([[7, 15], [15, 30], [30, 45], [45, 60]]);
+  });
+
+  it("shows the time that nothing prices, and ends with the last price", () => {
     const peakOnly = [period({ startMin: 17 * 60, endMin: 21 * 60 })];
-    const curve = priceCurve(DAY, DAY + 24 * H, peakOnly, []);
-    expect(curve).toHaveLength(4);
-    expect(curve.map((c) => new Date(c.hourStartMs).getUTCHours())).toEqual([17, 18, 19, 20]);
+    const curve = priceCurve(DAY + 16 * H, DAY + 24 * H, peakOnly, []);
+    expect(curve.map((s) => s.price !== null)).toEqual([...Array(4).fill(false), ...Array(16).fill(true)]);
+    expect(curve.at(-1)!.to).toBe(DAY + 21 * H);
+    expect(priceCurve(DAY, DAY + 10 * H, peakOnly, [])).toEqual([]);
   });
 
-  it("covers the whole range when the tariff does", () => {
-    expect(priceCurve(DAY, DAY + 24 * H, [period()], [])).toHaveLength(24);
-  });
-});
-
-const limits = (over: Partial<BatteryLimits> = {}): BatteryLimits => ({
-  capacityKwh: 100,
-  maxPowerKw: 50,
-  roundTripEfficiency: 0.9,
-  minSocPct: 10,
-  maxSocPct: 90,
-  cycleCost: 0,
-  ...over,
-});
-
-const hour = (h: number, importPrice: number, exportPrice: number | null = null): PriceHour => ({
-  hourStartMs: DAY + h * H,
-  price: { importPrice, exportPrice, source: "schedule" },
-});
-
-describe("minProfitableSpread", () => {
-  it("charges for round-trip losses even with no wear cost", () => {
-    // At 90% efficiency, buying at 0.10 means 0.9 kWh comes back out, so the
-    // sell price has to beat the buy price by more than the loss.
-    const s = minProfitableSpread(limits({ cycleCost: 0 }), 0.1);
-    expect(s).toBeCloseTo((0.1 * 0.1) / 0.9, 10);
-  });
-
-  it("charges for wear on top", () => {
-    // 2000 per cycle over 100 kWh = 20 per kWh of wear, which dwarfs any
-    // plausible energy spread — exactly the case that should stop a cycle.
-    expect(minProfitableSpread(limits({ cycleCost: 2000 }), 0.1)).toBeGreaterThan(20);
-  });
-
-  it("does not divide by a zero or absurd efficiency", () => {
-    expect(Number.isFinite(minProfitableSpread(limits({ roundTripEfficiency: 0 }), 0.1))).toBe(true);
-    expect(Number.isFinite(minProfitableSpread(limits({ roundTripEfficiency: 5 }), 0.1))).toBe(true);
-  });
-});
-
-describe("planArbitrage", () => {
-  it("buys cheap and sells dear", () => {
-    const curve = [hour(2, 0.05), hour(18, 0.40)];
-    const r = planArbitrage(curve, limits({ maxPowerKw: 80 }));
-    expect(r.reason).toBeNull();
-    expect(r.setpoints).toHaveLength(2);
-    // Charge is negative, discharge positive, and the charge comes first.
-    expect(r.setpoints[0].kw).toBeLessThan(0);
-    expect(r.setpoints[1].kw).toBeGreaterThan(0);
-    expect(r.netMargin).toBeGreaterThan(0);
-  });
-
-  it("never discharges before it has charged", () => {
-    // The dearest hour is in the MORNING here, before the cheapest. A planner
-    // that just ranks hours would plan to discharge energy it has not stored.
-    const curve = [hour(6, 0.40), hour(20, 0.05)];
-    const r = planArbitrage(curve, limits({ maxPowerKw: 80 }));
-    expect(r.setpoints).toEqual([]);
-    expect(r.reason).not.toBeNull();
-  });
-
-  it("refuses a spread that does not clear the cost of a cycle", () => {
-    // 0.05 → 0.10 looks like a 100% gain and loses money once wear is counted.
-    const curve = [hour(2, 0.05), hour(18, 0.10)];
-    const r = planArbitrage(curve, limits({ cycleCost: 50 }));
-    expect(r.setpoints).toEqual([]);
-    expect(r.reason).toContain("cost of a cycle");
-    expect(r.netMargin).toBe(0);
-  });
-
-  it("takes the same spread once wear is somebody else's problem", () => {
-    // A leased asset can legitimately set cycleCost to zero — but it has to be
-    // chosen, which is why the default is not zero-cost cycling.
-    const curve = [hour(2, 0.05), hour(18, 0.10)];
-    expect(planArbitrage(curve, limits({ cycleCost: 0 })).setpoints).toHaveLength(2);
-  });
-
-  it("plans several pairs when the battery needs several hours to fill", () => {
-    // 80 kWh usable at 20 kW takes four hours, so up to four pairs.
-    const curve = [
-      hour(0, 0.04),
-      hour(1, 0.05),
-      hour(2, 0.06),
-      hour(3, 0.07),
-      hour(17, 0.50),
-      hour(18, 0.52),
-      hour(19, 0.48),
-      hour(20, 0.46),
-    ];
-    const r = planArbitrage(curve, limits({ maxPowerKw: 20 }));
-    expect(r.setpoints).toHaveLength(8);
-    expect(r.setpoints.filter((s) => s.kw < 0)).toHaveLength(4);
-  });
-
-  it("caps a pair at the power the battery actually has", () => {
-    const r = planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ maxPowerKw: 30 }));
-    expect(Math.abs(r.setpoints[0].kw)).toBe(30);
-  });
-
-  it("caps at the usable energy when power exceeds it", () => {
-    // 50 kW into a battery with only 20 kWh usable: one hour at 20 kW, not 50.
-    const r = planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ minSocPct: 40, maxSocPct: 60 }));
-    expect(Math.abs(r.setpoints[0].kw)).toBe(20);
-  });
-
-  it("refuses when SoC limits leave nothing usable", () => {
-    const r = planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ minSocPct: 50, maxSocPct: 50 }));
-    expect(r.reason).toContain("usable energy");
-  });
-
-  it("refuses without a configured capacity or power", () => {
-    expect(planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ capacityKwh: 0 })).reason).toContain("not configured");
-    expect(planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ maxPowerKw: 0 })).reason).toContain("not configured");
-  });
-
-  it("refuses with fewer than two priced hours", () => {
-    expect(planArbitrage([hour(2, 0.05)], limits()).reason).toContain("not enough priced hours");
-    expect(planArbitrage([], limits()).reason).toContain("not enough priced hours");
-  });
-
-  it("reports wear against the plan it emitted", () => {
-    const r = planArbitrage([hour(2, 0.01), hour(18, 1.0)], limits({ maxPowerKw: 50, cycleCost: 10 }));
-    expect(r.setpoints).toHaveLength(2);
-    // Half the capacity moved = half a cycle = half the cycle cost.
-    expect(r.wearCost).toBeCloseTo(5, 10);
-    expect(r.netMargin).toBeCloseTo(r.grossMargin - r.wearCost, 10);
-  });
-
-  it("a cheap hour at the end of the horizon does not wipe out the plan", () => {
-    // 23:00 is the cheapest hour and has nothing after it to sell into. The
-    // first version stopped searching there, so the good 02:00 → 18:00 pair
-    // was never tried and the plan came back empty.
-    const r = planArbitrage([hour(2, 0.1), hour(18, 0.5), hour(23, 0.01)], limits({ maxPowerKw: 80 }));
-    expect(r.reason).toBeNull();
-    expect(r.setpoints.map((s) => new Date(s.ts).getUTCHours())).toEqual([2, 18]);
-    expect(r.netMargin).toBeGreaterThan(0);
-  });
-
-  it("skips a buy whose best sell is too thin and keeps looking", () => {
-    // The cheapest hour (20:00) can only sell into 22:00, a spread that does
-    // not cover the round-trip loss. A pricier hour earlier in the day still
-    // has a good sell, and that pair must be found.
-    const curve = [hour(3, 0.08), hour(18, 0.5), hour(20, 0.02), hour(22, 0.021)];
-    const r = planArbitrage(curve, limits({ maxPowerKw: 80 }));
-    expect(r.reason).toBeNull();
-    expect(r.setpoints.map((s) => new Date(s.ts).getUTCHours())).toEqual([3, 18]);
-  });
-
-  it("discharges what the charge left in the battery, not what was bought", () => {
-    // 30 kW in at 90% round trip gives back 27 kW for the hour. Commanding 30
-    // would run the battery into its SoC floor before the hour is out.
-    const r = planArbitrage([hour(2, 0.05), hour(18, 0.5)], limits({ maxPowerKw: 30 }));
-    expect(r.setpoints.map((s) => s.kw)).toEqual([-30, 27]);
-    // And the margin is counted on the same 27 kWh.
-    expect(r.grossMargin).toBeCloseTo(27 * 0.5 - 30 * 0.05, 10);
+  it("follows a period that does not start on the hour", () => {
+    const curve = priceCurve(DAY, DAY + H, [period({ importPrice: 1 }), period({ startMin: 30, endMin: 60, importPrice: 2 })], []);
+    expect(curve.map((s) => s.price!.importPrice)).toEqual([1, 1, 2, 2]);
   });
 });
 
 describe("sellPrice", () => {
+  const price = (importPrice: number, exportPrice: number | null) => ({ importPrice, exportPrice, source: "schedule" as const });
+
   it("values a discharged kWh at the import it avoids", () => {
-    expect(sellPrice(hour(18, 0.4, 0.05))).toBe(0.4);
+    expect(sellPrice(price(0.4, 0.05))).toBe(0.4);
   });
 
   it("prefers the export price only when export pays better", () => {
-    expect(sellPrice(hour(18, 0.1, 0.3))).toBe(0.3);
+    expect(sellPrice(price(0.1, 0.3))).toBe(0.3);
   });
 
   it("handles an unpaid export", () => {
-    expect(sellPrice(hour(18, 0.4, null))).toBe(0.4);
+    expect(sellPrice(price(0.4, null))).toBe(0.4);
   });
 });
 

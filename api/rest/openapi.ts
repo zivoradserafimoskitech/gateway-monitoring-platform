@@ -56,6 +56,28 @@ const pageParams = [
   },
 ] as const;
 
+/** Sent through the endpoint by a test, so that it stays true. */
+export const PLAN_EXAMPLE = {
+  validFrom: "2026-08-12T00:00:00Z",
+  validTo: "2026-08-13T00:00:00Z",
+  source: "optimizer",
+  setpoints: [
+    { ts: "2026-08-12T00:00:00Z", kw: -30 },
+    { ts: "2026-08-12T11:00:00Z", kw: 50 },
+    { ts: "2026-08-12T17:00:00Z", kw: 0 },
+  ],
+  minSoc: 10,
+  maxSoc: 95,
+};
+
+export const PRICES_EXAMPLE = {
+  source: "day-ahead",
+  prices: [
+    { start: "2026-08-13T00:00:00Z", importPrice: 0.084, exportPrice: 0.061 },
+    { start: "2026-08-13T01:00:00Z", importPrice: 0.079, exportPrice: null },
+  ],
+};
+
 const errorResponse = (description: string) => ({
   description,
   content: {
@@ -227,7 +249,8 @@ export function openApiSpec(): Record<string, unknown> {
           description:
             "Requires the `ems:write` scope IN ADDITION to `control`, and is rate limited " +
             "against it. Upsert: a new plan supersedes overlapping ones for the same device. " +
-            "Span at most 48 hours.",
+            "Span at most 48 hours. Positive kW discharges, negative charges; a setpoint holds " +
+            "until the next one.",
           parameters: [deviceIdParam],
           requestBody: {
             required: true,
@@ -242,24 +265,86 @@ export function openApiSpec(): Record<string, unknown> {
                     source: { type: "string", maxLength: 64 },
                     setpoints: {
                       type: "array",
+                      minItems: 1,
+                      maxItems: 192,
+                      description: "In order of time, within the plan's validity.",
                       items: {
                         type: "object",
+                        required: ["ts", "kw"],
                         properties: {
-                          at: { type: "string", format: "date-time" },
-                          mode: { type: "string", enum: ["charge", "discharge", "idle"] },
-                          targetKw: { type: "number", nullable: true },
+                          ts: { type: "string", format: "date-time" },
+                          kw: { type: "number" },
+                        },
+                      },
+                    },
+                    minSoc: { type: ["number", "null"], minimum: 0, maximum: 100 },
+                    maxSoc: { type: ["number", "null"], minimum: 0, maximum: 100 },
+                  },
+                },
+                example: PLAN_EXAMPLE,
+              },
+            },
+          },
+          responses: {
+            200: jsonObject("`{ planId, status, superseded, minSoc, maxSoc, warnings }`"),
+            400: errorResponse("Missing body, bad timestamps, span over 48h, or bad setpoints."),
+            404: errorResponse("Unknown device."),
+            ...common,
+          },
+        },
+      },
+      "/tariffs": {
+        get: {
+          summary: "List tariffs",
+          responses: {
+            200: jsonObject("`{ tariffs: [{ id, name, siteId, currency, timezone, enabled }] }`"),
+            ...common,
+          },
+        },
+      },
+      "/tariffs/{id}/prices": {
+        put: {
+          summary: "Import prices",
+          description:
+            "Prices per kWh for hours, or quarters of an hour, that start at the given times; " +
+            "they replace what was known about those hours. The built-in optimizer uses them " +
+            "within a quarter of an hour. Requires the `ems:write` scope IN ADDITION to `control`.",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "integer", format: "int64" }, description: "Tariff id. Must belong to the API key's organization." },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["prices"],
+                  properties: {
+                    source: { type: "string", maxLength: 64 },
+                    prices: {
+                      type: "array",
+                      minItems: 1,
+                      maxItems: 10_000,
+                      items: {
+                        type: "object",
+                        required: ["start", "importPrice"],
+                        properties: {
+                          start: { type: "string", format: "date-time" },
+                          importPrice: { type: "number", description: "Per kWh; may be negative." },
+                          exportPrice: { type: ["number", "null"], description: "null = export is not paid." },
                         },
                       },
                     },
                   },
                 },
+                example: PRICES_EXAMPLE,
               },
             },
           },
           responses: {
-            200: jsonObject("`{ planId, status, superseded }`"),
-            400: errorResponse("Missing body, bad timestamps, span over 48h, or bad setpoints."),
-            404: errorResponse("Unknown device."),
+            200: jsonObject("`{ imported }`"),
+            400: errorResponse("Missing body, bad times or bad prices."),
+            404: errorResponse("Unknown tariff."),
             ...common,
           },
         },

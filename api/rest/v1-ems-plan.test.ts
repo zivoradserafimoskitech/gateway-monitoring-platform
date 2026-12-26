@@ -43,14 +43,9 @@ import { restV1 } from "./v1";
 const dialect = new MySqlDialect();
 
 function fakeDb(): unknown {
+  const where = () => ({ limit: async () => (state.deviceFound ? [{ id: 1, controllable: null }] : []) });
   return {
-    select: () => ({
-      from: () => ({
-        where: () => ({
-          limit: async () => (state.deviceFound ? [{ id: 1 }] : []),
-        }),
-      }),
-    }),
+    select: () => ({ from: () => ({ where, leftJoin: () => ({ where }) }) }),
     execute: async (query: unknown) => {
       try {
         const q = dialect.sqlToQuery(query as never);

@@ -5,8 +5,8 @@
 // arbiter.ts), an inverter has a production limit (channel "limit",
 // curtail.ts). The batteries go first, because what they are about to do
 // decides how much the inverters have to give up.
-import type { EmsDeviceState, EmsSchedule } from "@db/schema";
-import { localClock } from "../lib/tz";
+import type { EmsDeviceState } from "@db/schema";
+import { inWindow, localClock } from "@contracts/tz";
 import {
   batteryChangeKw,
   decideBatteries,
@@ -20,15 +20,6 @@ import { decideCeilings, heldBackKw, type CurtailAsset } from "./curtail";
 import type { ActivePlan, Snapshot } from "./load";
 import { limitChannel, powerChannel } from "./power";
 import type { Channel, Want } from "./state";
-
-/** Is this the schedule's weekday and time? A window past midnight belongs to
- *  the day on which it starts. */
-export function scheduleDue(s: Pick<EmsSchedule, "dayOfWeekMask" | "startMin" | "endMin">, dow: number, min: number): boolean {
-  const on = (day: number): boolean => ((s.dayOfWeekMask >> day) & 1) === 1;
-  if (s.startMin === s.endMin) return on(dow); // 00:00–00:00 = all day
-  if (s.startMin < s.endMin) return on(dow) && min >= s.startMin && min < s.endMin;
-  return min >= s.startMin ? on(dow) : min < s.endMin && on((dow + 6) % 7);
-}
 
 /** kW of the last setpoint that is due; null before the first one. */
 export function planKwAt(setpoints: ActivePlan["setpoints"], now: number): number | null {
@@ -84,7 +75,7 @@ function batteryOf(s: Snapshot, meterId: number, state: EmsDeviceState | undefin
   const clock = localClock((siteId !== null ? s.timezones.get(siteId) : undefined) ?? "UTC", new Date(s.now));
   const plan = s.plans.get(meterId);
   const planKw = plan ? planKwAt(plan.setpoints, s.now) : null;
-  const schedule = s.schedules.find((x) => x.meterId === meterId && scheduleDue(x, clock.dow, clock.min));
+  const schedule = s.schedules.find((x) => x.meterId === meterId && inWindow(x, clock.dow, clock.min));
   return {
     meterId,
     minKw: channel ? Math.max(channel.minKw, -most) : 0,

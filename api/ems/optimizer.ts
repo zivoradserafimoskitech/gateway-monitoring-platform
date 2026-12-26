@@ -1,11 +1,14 @@
-// §9.3: the planner that turns a tariff into an EMS plan.
+// §9.3: plans for the batteries, from tariffs.
 //
-// It writes ems_plans rows through the SAME path the external optimiser uses
-// (v9 Contract A), so the controller, the fail-closed SoC guard, the
-// controllable whitelist, the verification gate and the command audit trail
-// are all unchanged. This adds a planner, not a second thing that commands
-// plant — and that is the whole reason it is safe to add at all.
-import { and, asc, eq, gt, gte, isNull, lte, or } from "drizzle-orm";
+// It writes ems_plans rows through the SAME path an external optimiser uses
+// (v9 Contract A), so the controller, the guard on the state of charge, the
+// whitelist, the verification gate and the command audit trail are all
+// unchanged. This adds a planner, not a second thing that commands plant.
+//
+// A plan starts from what is in the battery now, and is made anew every
+// quarter of an hour. The one before was made from an estimate of the state of
+// charge that is measured by now.
+import { and, asc, eq, gt, gte, isNull, lt, ne, or } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import {
   batteryEconomics,
@@ -17,12 +20,16 @@ import {
   tariffs,
 } from "@db/schema";
 import { withLease } from "../lib/leader";
-import { pickTariff, planArbitrage, priceCurve, type BatteryLimits, type PlanResult } from "./tariff";
+import { getTelemetryStore } from "../telemetry";
+import { planBattery, type PlanResult } from "./planner";
+import { pickTariff, priceCurve } from "./tariff";
 
+const HOUR_MS = 3_600_000;
 /** How far ahead to plan. A day-ahead market publishes a day; a time-of-use
  *  contract repeats, so more horizon adds nothing but churn. */
-const HORIZON_H = parseInt(process.env.OPTIMIZER_HORIZON_HOURS || "24", 10);
+const HORIZON_H = Math.min(72, Math.max(1, Number(process.env.OPTIMIZER_HORIZON_HOURS) || 24));
 const SWEEP_MS = 15 * 60_000;
+const SOURCE = "tariff-optimizer";
 
 /** The tariff that applies to a battery: its site's, else the org default,
  *  else a global one — see pickTariff for the rule. */
@@ -44,8 +51,21 @@ async function tariffFor(siteId: number | null, orgId: number | null) {
 export interface OptimizeOutcome {
   meterId: number;
   plan: PlanResult | null;
+  /** The state of charge the plan starts from; null when the battery has not
+   *  reported one lately (only a preview goes on without). */
+  socPct: number | null;
+  currency: string | null;
   /** Null when a plan was written; otherwise why not. */
   skipped: string | null;
+}
+
+/** Plans whose basis is gone — the prices, the capacity, the permission to
+ *  plan — must not go on commanding a battery until they expire. */
+async function withdraw(meterId: number): Promise<void> {
+  await getDb()
+    .update(emsPlans)
+    .set({ status: "superseded" })
+    .where(and(eq(emsPlans.meterId, meterId), eq(emsPlans.source, SOURCE), eq(emsPlans.status, "active")));
 }
 
 /**
@@ -58,115 +78,118 @@ export interface OptimizeOutcome {
  */
 export async function optimizeBattery(meterId: number, dryRun = false, now = new Date()): Promise<OptimizeOutcome> {
   const db = getDb();
-  const econRows = await db.select().from(batteryEconomics).where(eq(batteryEconomics.meterId, meterId)).limit(1);
-  const econ = econRows[0];
-  if (!econ) return { meterId, plan: null, skipped: "no economics configured for this battery" };
-  if (!dryRun && !econ.optimizerEnabled) return { meterId, plan: null, skipped: "optimizer disabled" };
+  let currency: string | null = null;
+  let socPct: number | null = null;
+  const skip = async (skipped: string, { keep = false } = {}): Promise<OptimizeOutcome> => {
+    if (!dryRun && !keep) await withdraw(meterId);
+    return { meterId, plan: null, socPct, currency, skipped };
+  };
 
-  const meterRows = await db
+  const [econ] = await db.select().from(batteryEconomics).where(eq(batteryEconomics.meterId, meterId)).limit(1);
+  if (!econ) return skip("no economics configured for this battery");
+  if (!dryRun && !econ.optimizerEnabled) return skip("optimizer disabled");
+
+  const [meter] = await db
     .select({ id: meters.id, siteId: meters.siteId, orgId: meters.orgId })
     .from(meters)
     .where(eq(meters.id, meterId))
     .limit(1);
-  const meter = meterRows[0];
-  if (!meter) return { meterId, plan: null, skipped: "device not found" };
+  if (!meter) return skip("device not found");
 
   // Capacity comes from the MEASURED nameplate in battery_health, not from a
   // second copy here: one capacity figure, so a plan cannot be built against a
   // number that disagrees with the one the health page reports.
-  const healthRows = await db
+  const [health] = await db
     .select({ nameplateKwh: batteryHealth.nameplateKwh, sohPct: batteryHealth.sohPct })
     .from(batteryHealth)
     .where(eq(batteryHealth.meterId, meterId))
     .limit(1);
-  const nameplate = healthRows[0]?.nameplateKwh ?? null;
-  if (nameplate === null) return { meterId, plan: null, skipped: "battery nameplate not set" };
+  if (!health?.nameplateKwh) return skip("battery nameplate not set");
   // Plan against what the battery can hold NOW, not what it could when new. A
   // plan built on nameplate after years of fade schedules energy that is not
   // there, and the shortfall shows up as a missed discharge at the one hour
   // the plan existed to cover.
-  const soh = healthRows[0]?.sohPct ?? null;
-  const capacityKwh = soh !== null ? nameplate * Math.min(1, soh / 100) : nameplate;
+  const capacityKwh = health.nameplateKwh * Math.min(1, (health.sohPct ?? 100) / 100);
 
   const tariff = await tariffFor(meter.siteId, meter.orgId);
-  if (!tariff) return { meterId, plan: null, skipped: "no tariff applies to this device" };
+  if (!tariff) return skip("no tariff applies to this device");
+  currency = tariff.currency;
 
-  const fromMs = Math.floor(now.getTime() / 3_600_000) * 3_600_000;
-  const toMs = fromMs + HORIZON_H * 3_600_000;
-
-  const periods = await db
-    .select()
-    .from(tariffPeriods)
-    .where(eq(tariffPeriods.tariffId, tariff.id))
-    .orderBy(asc(tariffPeriods.id));
-  const prices = await db
-    .select()
-    .from(tariffPrices)
-    .where(
-      and(
-        eq(tariffPrices.tariffId, tariff.id),
-        gte(tariffPrices.hourStart, new Date(fromMs)),
-        lte(tariffPrices.hourStart, new Date(toMs)),
+  const fromMs = Math.floor(now.getTime() / 1000) * 1000; // the table keeps seconds
+  const toMs = Math.floor(fromMs / HOUR_MS) * HOUR_MS + HORIZON_H * HOUR_MS;
+  const [periods, prices] = await Promise.all([
+    db.select().from(tariffPeriods).where(eq(tariffPeriods.tariffId, tariff.id)).orderBy(asc(tariffPeriods.id)),
+    db
+      .select()
+      .from(tariffPrices)
+      .where(
+        and(
+          eq(tariffPrices.tariffId, tariff.id),
+          gte(tariffPrices.hourStart, new Date(fromMs - HOUR_MS)),
+          lt(tariffPrices.hourStart, new Date(toMs)),
+        ),
       ),
-    );
-
+  ]);
   const curve = priceCurve(
     fromMs,
     toMs,
-    periods.map((p) => ({
-      dayOfWeekMask: p.dayOfWeekMask,
-      startMin: p.startMin,
-      endMin: p.endMin,
-      importPrice: p.importPrice,
-      exportPrice: p.exportPrice,
-    })),
-    prices.map((p) => ({
-      hourStartMs: p.hourStart.getTime(),
-      importPrice: p.importPrice,
-      exportPrice: p.exportPrice,
-    })),
+    periods,
+    prices.map((p) => ({ startMs: p.hourStart.getTime(), importPrice: p.importPrice, exportPrice: p.exportPrice })),
     tariff.timezone,
   );
 
-  const limits: BatteryLimits = {
-    capacityKwh,
-    maxPowerKw: econ.maxPowerKw,
-    roundTripEfficiency: econ.roundTripEfficiency,
-    minSocPct: econ.minSocPct,
-    maxSocPct: econ.maxSocPct,
-    cycleCost: econ.cycleCost,
-  };
-  const plan = planArbitrage(curve, limits);
-  if (dryRun) return { meterId, plan, skipped: plan.reason };
-  if (plan.setpoints.length === 0) return { meterId, plan, skipped: plan.reason };
+  socPct = (await getTelemetryStore().recentForControl([meterId])).get(meterId)?.socPercent?.value ?? null;
+  // The plan of a quarter of an hour ago knew it; that one stays in force.
+  if (socPct === null && !dryRun) return skip("no recent state of charge from the battery", { keep: true });
 
-  // Supersede our own previous plan rather than stacking: the controller takes
-  // the newest active plan, and leaving the old ones active makes "which plan
-  // is running" a question about row ordering.
-  await db
-    .update(emsPlans)
-    .set({ status: "superseded" })
-    .where(and(eq(emsPlans.meterId, meterId), eq(emsPlans.source, "tariff-optimizer"), eq(emsPlans.status, "active")));
+  const plan = planBattery(
+    curve,
+    {
+      capacityKwh,
+      maxPowerKw: econ.maxPowerKw,
+      roundTripEfficiency: econ.roundTripEfficiency,
+      minSocPct: econ.minSocPct,
+      maxSocPct: econ.maxSocPct,
+      cycleCost: econ.cycleCost,
+    },
+    socPct ?? econ.minSocPct,
+  );
+  if (dryRun) return { meterId, plan, socPct, currency, skipped: plan.reason };
+  if (plan.setpoints.length === 0) return skip(plan.reason ?? "nothing to plan");
 
-  await db.insert(emsPlans).values({
-    meterId,
-    // ems_plans.org_id is NOT NULL and unsigned, so a device with no org gets
-    // 0: owned by no tenant and visible to superadmins only, like the device
-    // itself. The -1 that org-scoped reads use to match nothing would be
-    // rejected by the column.
-    orgId: meter.orgId ?? 0,
-    source: "tariff-optimizer",
-    validFrom: new Date(fromMs),
-    validTo: new Date(toMs),
-    setpoints: plan.setpoints,
-    // The plan carries the SoC limits it was built against, so the controller
-    // enforces the same envelope the arithmetic assumed instead of a wider one
-    // configured elsewhere.
-    minSoc: econ.minSocPct,
-    maxSoc: econ.maxSocPct,
-    status: "active",
+  // Somebody who sends plans through the API has the better information.
+  const [other] = await db
+    .select({ source: emsPlans.source })
+    .from(emsPlans)
+    .where(and(eq(emsPlans.meterId, meterId), eq(emsPlans.status, "active"), ne(emsPlans.source, SOURCE), gt(emsPlans.validTo, now)))
+    .limit(1);
+  if (other) return skip(`a plan from ${other.source} is active`);
+
+  await db.transaction(async (tx) => {
+    await tx
+      .update(emsPlans)
+      .set({ status: "superseded" })
+      .where(and(eq(emsPlans.meterId, meterId), eq(emsPlans.source, SOURCE), eq(emsPlans.status, "active")));
+    await tx.insert(emsPlans).values({
+      meterId,
+      // ems_plans.org_id is NOT NULL and unsigned, so a device with no org gets
+      // 0: owned by no tenant and visible to superadmins only, like the device
+      // itself. The -1 that org-scoped reads use to match nothing would be
+      // rejected by the column.
+      orgId: meter.orgId ?? 0,
+      source: SOURCE,
+      validFrom: new Date(fromMs),
+      validTo: new Date(curve[curve.length - 1].to),
+      setpoints: plan.setpoints,
+      // The plan carries the SoC limits it was built against, so the controller
+      // enforces the same envelope the arithmetic assumed instead of a wider one
+      // configured elsewhere.
+      minSoc: econ.minSocPct,
+      maxSoc: econ.maxSocPct,
+      status: "active",
+    });
   });
-  return { meterId, plan, skipped: null };
+  return { meterId, plan, socPct, currency, skipped: null };
 }
 
 /** Batteries read per query while sweeping. */
@@ -209,14 +232,17 @@ export async function optimizerSweep(now = new Date()): Promise<{ planned: numbe
 let timer: NodeJS.Timeout | null = null;
 export function startOptimizerLoop(): void {
   if (timer) return;
-  timer = setInterval(() => {
+  const sweep = (): void => {
     // Leased: two replicas would each write a plan, and the controller would
     // execute whichever landed last — a coin toss between two plans built from
     // the same prices is still a coin toss.
     withLease("tariff-optimizer", () => optimizerSweep(), 2 * SWEEP_MS).catch((e) =>
       console.warn("[optimizer] sweep failed:", e instanceof Error ? e.message : e),
     );
-  }, SWEEP_MS);
+  };
+  // Soon after the start as well, once the devices have reported.
+  setTimeout(sweep, 60_000).unref?.();
+  timer = setInterval(sweep, SWEEP_MS);
   timer.unref?.();
   console.log("[optimizer] tariff planner started");
 }

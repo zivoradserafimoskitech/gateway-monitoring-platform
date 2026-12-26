@@ -67,17 +67,10 @@ import { TimescaleTelemetryStore } from "../telemetry/timescale-store";
 import { METRIC_KEY_RE } from "../telemetry/types";
 
 function deviceDb(found: boolean): unknown {
-  // The only metadata query these routes run is the org-scoped device lookup:
-  // db.select({...}).from(meters).where(...).limit(1)
-  return {
-    select: () => ({
-      from: () => ({
-        where: () => ({
-          limit: async () => (found ? [{ id: 1 }] : []),
-        }),
-      }),
-    }),
-  };
+  // The only metadata query these routes run is the org-scoped device lookup,
+  // for a plan with the device's profile next to it.
+  const where = () => ({ limit: async () => (found ? [{ id: 1, controllable: null }] : []) });
+  return { select: () => ({ from: () => ({ where, leftJoin: () => ({ where }) }) }) };
 }
 
 function keyWith(scopes: string[] | null, role = "viewer"): void {

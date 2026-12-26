@@ -3,7 +3,7 @@
 // balance itself is tested in arbiter.test.ts and curtail.test.ts.
 import { describe, expect, it } from "vitest";
 import type { EmsDeviceState, EmsPeakShaving, EmsSchedule, GridLimitRow, Meter } from "@db/schema";
-import { decide, deviceKey, planKwAt, scheduleDue } from "./decide";
+import { decide, deviceKey, planKwAt } from "./decide";
 import type { Profile, Snapshot } from "./load";
 
 // Thursday 2026-08-13 22:30 UTC = Friday 00:30 in Skopje.
@@ -65,26 +65,6 @@ const plan = (kw: number, hoursAgo: number, limits = { minSoc: null as number | 
   source: "volttrade",
   setpoints: [{ ts: new Date(NOW - hoursAgo * HOUR).toISOString(), kw }],
   ...limits,
-});
-
-describe("scheduleDue", () => {
-  const due = (over: Partial<EmsSchedule>, dow: number, min: number) => scheduleDue(schedule(over), dow, min);
-
-  it("takes [start, end) on its weekdays, and all day when both are equal", () => {
-    const window = { dayOfWeekMask: 0b0001000, startMin: 480, endMin: 600 }; // Wednesday 08:00–10:00
-    expect([479, 480, 599, 600].map((m) => due(window, 3, m))).toEqual([false, true, true, false]);
-    expect(due(window, 4, 500)).toBe(false);
-    expect(due({}, 3, 1439)).toBe(true);
-  });
-
-  it("a window past midnight belongs to the day on which it starts", () => {
-    const night = { dayOfWeekMask: 1 << 5, startMin: 1320, endMin: 120 }; // Friday 22:00–02:00
-    expect(due(night, 5, 1320)).toBe(true);
-    expect(due(night, 6, 119)).toBe(true); // Saturday 01:59 is still Friday night
-    expect(due(night, 6, 120)).toBe(false);
-    expect(due(night, 5, 60)).toBe(false); // Friday 01:00 was Thursday night
-    expect(due(night, 6, 1320)).toBe(false);
-  });
 });
 
 describe("planKwAt", () => {

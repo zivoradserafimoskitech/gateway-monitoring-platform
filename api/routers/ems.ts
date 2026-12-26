@@ -1,9 +1,9 @@
-// v8/D1: EMS tRPC — operator-guarded CRUD for BESS schedules and peak-shaving
-// configs; any authenticated user can read the recent automatic command feed
-// (system commands: kind=control, userId null). Mutation audit rows come free
-// via the RBAC middleware.
+// v8/D1: EMS tRPC — operator-guarded settings for schedules, peak shaving,
+// connection limits, tariffs and battery economics; anybody signed in can see
+// what the controller is doing and has sent (commands with userId null).
+// Mutation audit rows come free via the RBAC middleware.
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { createRouter, authed, operator } from "../middleware";
 import { getDb } from "../queries/connection";
@@ -13,6 +13,8 @@ import {
   batteryHealth,
   commands,
   curtailmentAssets,
+  deviceProfiles,
+  emsDeviceState,
   emsPeakShaving,
   emsPlans,
   emsSchedules,
@@ -23,13 +25,35 @@ import {
   tariffPrices,
   tariffs,
 } from "@db/schema";
-import { assertOrgRead, assertOrgWrite, isSuper, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
+import { assertOrgRead, assertOrgWrite, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
+import type { ControllableMap } from "../control/encode";
 import { optimizeBattery } from "../ems/optimizer";
+import { limitChannel, powerChannel } from "../ems/power";
+import { importPrices, MAX_PRICES } from "../ems/prices";
 import type { User } from "@db/schema";
 
-async function assertMeter(id: number): Promise<void> {
-  const rows = await getDb().select({ id: meters.id }).from(meters).where(eq(meters.id, id)).limit(1);
-  if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: `Device ${id} not found` });
+/**
+ * The organisation a setting belongs to: the one that owns every device and
+ * site it refers to. A setting makes one device follow the readings of
+ * another, so the caller must be allowed all of them — on a change as much as
+ * on creation.
+ */
+async function ownerOf(user: User | null, refs: { meterIds?: number[]; siteId?: number | null }): Promise<number | null> {
+  const owners = new Set<number | null>();
+  for (const id of new Set(refs.meterIds ?? [])) {
+    const org = await meterOrg(id);
+    assertOrgWrite(user, org, `Device ${id}`);
+    owners.add(org ?? null);
+  }
+  if (refs.siteId != null) {
+    const org = await siteOrg(refs.siteId);
+    assertOrgWrite(user, org, "Site");
+    owners.add(org ?? null);
+  }
+  if (owners.size > 1) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "The devices and the site of a setting must belong to the same organization" });
+  }
+  return [...owners][0] ?? null;
 }
 
 /** v8/D2: schedule/config rows carry org_id — mutation guard (404/403). */
@@ -43,14 +67,9 @@ async function assertRowOrg(user: User | null, table: "schedules" | "peak", id: 
   assertOrgWrite(user, rows[0].orgId, "Row");
 }
 
-/** Org-owned meter ids for scoping the auto-command feed (commands has no org_id). */
-async function orgMeterIds(user: User | null): Promise<number[] | undefined> {
-  if (isSuper(user)) return undefined;
-  const rows = await getDb().select({ id: meters.id }).from(meters).where(eq(meters.orgId, user!.orgId ?? -1));
-  return rows.map((r) => r.id);
-}
-
 const minutes = z.number().int().min(0).max(1440);
+/** Per kWh, in any currency; market prices are negative at times. */
+const price = z.number().finite().min(-10_000).max(10_000);
 
 const scheduleInput = z.object({
   meterId: z.number(),
@@ -71,6 +90,10 @@ const peakInput = z.object({
   thresholdKw: z.number().finite().min(0),
   hysteresisKw: z.number().finite().min(0).optional(),
   maxDischargeKw: z.number().finite().positive(),
+  minSoc: z.number().finite().min(0).max(100).nullable().optional(),
+  // Does the source meter's reading fall when the battery discharges? Yes for
+  // the meter at the grid connection, no for one that sees a load only.
+  sourceIncludesBess: z.boolean().optional(),
   enabled: z.boolean().optional(),
 });
 
@@ -110,10 +133,8 @@ export const emsRouter = createRouter({
     }),
 
     create: operator.input(scheduleInput).mutation(async ({ input, ctx }) => {
-      await assertMeter(input.meterId);
-      assertOrgWrite(ctx.user, await meterOrg(input.meterId), "Device");
-      const db = getDb();
-      const res = await db.insert(emsSchedules).values({ ...input, createdBy: ctx.user?.id ?? null, orgId: stampOrg(ctx.user) }).$returningId();
+      const orgId = await ownerOf(ctx.user, { meterIds: [input.meterId] });
+      const res = await getDb().insert(emsSchedules).values({ ...input, createdBy: ctx.user?.id ?? null, orgId }).$returningId();
       return { id: res[0].id };
     }),
 
@@ -153,12 +174,8 @@ export const emsRouter = createRouter({
       }),
 
     create: operator.input(peakInput).mutation(async ({ input, ctx }) => {
-      await assertMeter(input.sourceMeterId);
-      await assertMeter(input.bessMeterId);
-      assertOrgWrite(ctx.user, await meterOrg(input.sourceMeterId), "Device");
-      assertOrgWrite(ctx.user, await meterOrg(input.bessMeterId), "Device");
-      const db = getDb();
-      const res = await db.insert(emsPeakShaving).values({ ...input, orgId: stampOrg(ctx.user) }).$returningId();
+      const orgId = await ownerOf(ctx.user, { meterIds: [input.sourceMeterId, input.bessMeterId], siteId: input.siteId });
+      const res = await getDb().insert(emsPeakShaving).values({ ...input, orgId }).$returningId();
       return { id: res[0].id };
     }),
 
@@ -167,10 +184,12 @@ export const emsRouter = createRouter({
       .mutation(async ({ input, ctx }) => {
         await assertRowOrg(ctx.user, "peak", input.id);
         const db = getDb();
-        const res = await db.update(emsPeakShaving).set(input.patch).where(eq(emsPeakShaving.id, input.id));
-        if ((res[0] as { affectedRows?: number }).affectedRows === 0) {
-          throw new TRPCError({ code: "NOT_FOUND", message: `Peak-shaving config ${input.id} not found` });
-        }
+        const [row] = await db.select().from(emsPeakShaving).where(eq(emsPeakShaving.id, input.id)).limit(1);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: `Peak-shaving config ${input.id} not found` });
+        const { sourceMeterId, bessMeterId, siteId } = { ...row, ...input.patch };
+        const moved = input.patch.sourceMeterId !== undefined || input.patch.bessMeterId !== undefined || input.patch.siteId !== undefined;
+        const orgId = moved ? await ownerOf(ctx.user, { meterIds: [sourceMeterId, bessMeterId], siteId }) : row.orgId;
+        await db.update(emsPeakShaving).set({ ...input.patch, orgId }).where(eq(emsPeakShaving.id, input.id));
         return { ok: true };
       }),
 
@@ -198,9 +217,7 @@ export const emsRouter = createRouter({
     }),
 
     upsert: operator.input(gridLimitInput).mutation(async ({ input, ctx }) => {
-      await assertMeter(input.pccMeterId);
-      assertOrgWrite(ctx.user, await meterOrg(input.pccMeterId), "Device");
-      assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
+      const orgId = await ownerOf(ctx.user, { meterIds: [input.pccMeterId], siteId: input.siteId });
       if (input.maxImportKw == null && input.maxExportKw == null) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -214,10 +231,10 @@ export const emsRouter = createRouter({
         .where(eq(gridLimits.siteId, input.siteId))
         .limit(1);
       if (existing[0]) {
-        await db.update(gridLimits).set(input).where(eq(gridLimits.id, existing[0].id));
+        await db.update(gridLimits).set({ ...input, orgId }).where(eq(gridLimits.id, existing[0].id));
         return { id: existing[0].id };
       }
-      const res = await db.insert(gridLimits).values({ ...input, orgId: stampOrg(ctx.user) }).$returningId();
+      const res = await db.insert(gridLimits).values({ ...input, orgId }).$returningId();
       return { id: res[0].id };
     }),
 
@@ -235,18 +252,24 @@ export const emsRouter = createRouter({
       assertOrgRead(ctx.user, await siteOrg(input.siteId), "Site");
       const db = getDb();
       const rows = await db
-        .select({ asset: curtailmentAssets, meterName: meters.name, model: meters.model })
+        .select({ asset: curtailmentAssets, meterName: meters.name, model: meters.model, controllable: deviceProfiles.controllable })
         .from(curtailmentAssets)
         .leftJoin(meters, eq(curtailmentAssets.meterId, meters.id))
+        .leftJoin(deviceProfiles, eq(deviceProfiles.model, meters.model))
         .where(eq(curtailmentAssets.siteId, input.siteId))
         .orderBy(asc(curtailmentAssets.priority));
-      return rows.map((r) => ({ ...r.asset, meterName: r.meterName, model: r.model }));
+      return rows.map((r) => ({
+        ...r.asset,
+        meterName: r.meterName,
+        model: r.model,
+        // Without a register for it the device stays in the list and is never
+        // limited; better said here than found out on a sunny day.
+        canBeLimited: limitChannel((r.controllable ?? {}) as ControllableMap) !== null,
+      }));
     }),
 
     addAsset: operator.input(assetInput).mutation(async ({ input, ctx }) => {
-      await assertMeter(input.meterId);
-      assertOrgWrite(ctx.user, await meterOrg(input.meterId), "Device");
-      assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
+      await ownerOf(ctx.user, { meterIds: [input.meterId], siteId: input.siteId });
       const db = getDb();
       const dup = await db
         .select({ id: curtailmentAssets.id })
@@ -287,33 +310,69 @@ export const emsRouter = createRouter({
     }),
   }),
 
-  // Recent automatic (system) commands — controller decisions land in the same
-  // commands audit table as manual control, distinguishable by userId null.
+  // What the controller wants from each device now, for whom, and whether the
+  // device has it. A device that nobody commands has no row.
+  state: authed.input(z.object({ meterId: z.number().optional() }).default({})).query(async ({ input, ctx }) => {
+    const rows = await getDb()
+      .select({ state: emsDeviceState, meterName: meters.name, controlLockedAt: meters.controlLockedAt })
+      .from(emsDeviceState)
+      .innerJoin(meters, eq(emsDeviceState.meterId, meters.id))
+      .where(and(orgWhere(ctx.user, meters.orgId), input.meterId !== undefined ? eq(emsDeviceState.meterId, input.meterId) : undefined))
+      .orderBy(asc(meters.name), asc(emsDeviceState.channel));
+    return rows.map((r) => ({ ...r.state, meterName: r.meterName, controlLockedAt: r.controlLockedAt }));
+  }),
+
+  // What automation can do with a device, to say so where it is set up.
+  abilities: authed.input(z.object({ meterId: z.number() })).query(async ({ input, ctx }) => {
+    const [row] = await getDb()
+      .select({
+        orgId: meters.orgId,
+        controllable: deviceProfiles.controllable,
+        status: deviceProfiles.verificationStatus,
+        override: deviceProfiles.allowUnverifiedControl,
+      })
+      .from(meters)
+      .leftJoin(deviceProfiles, eq(deviceProfiles.model, meters.model))
+      .where(eq(meters.id, input.meterId))
+      .limit(1);
+    assertOrgRead(ctx.user, row?.orgId, "Device");
+    const map = (row.controllable ?? {}) as ControllableMap;
+    const power = powerChannel(map);
+    return {
+      power: power && { minKw: power.minKw, maxKw: power.maxKw },
+      limit: limitChannel(map) !== null,
+      /** Setpoints are refused while the profile has not been tried on a device. */
+      allowed: row.status !== null && (row.status !== "draft" || row.override === true),
+    };
+  }),
+
+  // Recent automatic commands — controller decisions land in the same commands
+  // audit table as manual control, distinguishable by userId null.
   autoCommands: authed
     .input(z.object({ meterId: z.number().optional(), limit: z.number().min(1).max(100).default(20) }))
     .query(async ({ input, ctx }) => {
-      const db = getDb();
-      // v8/D2: commands has no org_id — scope through org-owned meter ids.
-      const meterIds = await orgMeterIds(ctx.user);
-      const where = and(
-        eq(commands.kind, "control"),
-        isNull(commands.userId),
-        input.meterId != null ? eq(commands.meterId, input.meterId) : undefined,
-        meterIds !== undefined ? (meterIds.length ? inArray(commands.meterId, meterIds) : eq(commands.meterId, -1)) : undefined,
-      );
-      return db
+      return getDb()
         .select({
           id: commands.id,
           meterId: commands.meterId,
           status: commands.status,
           controlKey: commands.controlKey,
           controlValue: commands.controlValue,
+          origin: commands.origin,
           result: commands.result,
           createdAt: commands.createdAt,
         })
         .from(commands)
-        .where(where)
-        .orderBy(desc(commands.createdAt))
+        .innerJoin(meters, eq(commands.meterId, meters.id))
+        .where(
+          and(
+            eq(commands.kind, "control"),
+            isNull(commands.userId),
+            input.meterId !== undefined ? eq(commands.meterId, input.meterId) : undefined,
+            orgWhere(ctx.user, meters.orgId),
+          ),
+        )
+        .orderBy(desc(commands.id))
         .limit(input.limit);
     }),
 
@@ -477,11 +536,11 @@ export const emsRouter = createRouter({
           dayOfWeekMask: z.number().int().min(1).max(127).default(127),
           startMin: z.number().int().min(0).max(1439).default(0),
           endMin: z.number().int().min(0).max(1439).default(0),
-          importPrice: z.number().finite().min(0),
+          importPrice: price,
           // null, not 0: "export is not paid" and "export is paid nothing" are
           // the same number but not the same fact, and the optimiser treats
           // them differently.
-          exportPrice: z.number().finite().min(0).nullable().optional(),
+          exportPrice: price.nullable().optional(),
         }),
       )
       .mutation(async ({ ctx, input }) => {
@@ -518,63 +577,22 @@ export const emsRouter = createRouter({
       return { ok: true };
     }),
 
-    // An imported hourly curve: what a market-exposed site needs. Upserted by
-    // hour, so re-importing a day that was already loaded corrects it instead
-    // of leaving two prices for the same hour.
     importPrices: operator
       .input(
         z.object({
           tariffId: z.number(),
           source: z.string().min(1).max(64).default("manual"),
           prices: z
-            .array(
-              z.object({
-                hourStart: z.date(),
-                importPrice: z.number().finite().min(0),
-                exportPrice: z.number().finite().min(0).nullable().optional(),
-              }),
-            )
+            .array(z.object({ start: z.date(), importPrice: price, exportPrice: price.nullable().optional() }))
             .min(1)
-            .max(2000),
+            .max(MAX_PRICES),
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        const db = getDb();
-        const rows = await db.select({ orgId: tariffs.orgId }).from(tariffs).where(eq(tariffs.id, input.tariffId)).limit(1);
-        if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Tariff not found" });
-        assertOrgWrite(ctx.user, rows[0].orgId, "Tariff");
-        // Floored to the hour: a curve with prices at 13:07 would never match
-        // the hourly lookup and would silently do nothing. Two prices for the
-        // same hour keep the later one, as importing them in turn would.
-        const byHour = new Map<number, { importPrice: number; exportPrice: number | null }>();
-        for (const p of input.prices) {
-          byHour.set(Math.floor(p.hourStart.getTime() / 3_600_000) * 3_600_000, {
-            importPrice: p.importPrice,
-            exportPrice: p.exportPrice ?? null,
-          });
-        }
-        const values = [...byHour].map(([hourMs, p]) => ({
-          tariffId: input.tariffId,
-          hourStart: new Date(hourMs),
-          importPrice: p.importPrice,
-          exportPrice: p.exportPrice,
-          source: input.source,
-        }));
-        // Multi-row upserts rather than one round trip per hour: a year of
-        // hourly prices was 2,000 sequential statements inside one request.
-        for (let i = 0; i < values.length; i += 500) {
-          await db
-            .insert(tariffPrices)
-            .values(values.slice(i, i + 500))
-            .onDuplicateKeyUpdate({
-              set: {
-                importPrice: sql`values(import_price)`,
-                exportPrice: sql`values(export_price)`,
-                source: sql`values(source)`,
-              },
-            });
-        }
-        return { imported: values.length };
+        const rows = await getDb().select({ orgId: tariffs.orgId }).from(tariffs).where(eq(tariffs.id, input.tariffId)).limit(1);
+        assertOrgWrite(ctx.user, rows[0]?.orgId, "Tariff");
+        const prices = input.prices.map((p) => ({ ...p, exportPrice: p.exportPrice ?? null }));
+        return { imported: await importPrices(input.tariffId, input.source, prices) };
       }),
   }),
 
@@ -615,7 +633,10 @@ export const emsRouter = createRouter({
           .insert(batteryEconomics)
           .values({ meterId, ...rest, orgId: org ?? null })
           .onDuplicateKeyUpdate({ set: rest });
-        return { ok: true };
+        // Now, not in a quarter of an hour: what was switched off must stop
+        // commanding the battery, what was changed must show in the plan.
+        const { skipped } = await optimizeBattery(meterId);
+        return { ok: true, notPlanned: rest.optimizerEnabled ? skipped : null };
       }),
 
     // What the planner WOULD do, from the same function that does it. An

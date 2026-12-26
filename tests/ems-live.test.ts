@@ -5,7 +5,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import {
-  alarms, commands, curtailmentAssets, deviceProfiles, emsDeviceState, emsPeakShaving, emsSchedules, gridLimits, meters, telemetry,
+  alarms, batteryEconomics, batteryHealth, commands, curtailmentAssets, deviceProfiles, emsDeviceState, emsPeakShaving, emsPlans, emsSchedules,
+  gridLimits, meters, tariffPeriods, tariffs, telemetry,
 } from "@db/schema";
 import type { Gateway, Meter } from "@db/schema";
 import { createTestDatabase, MYSQL_TEST_URL } from "./helpers/database";
@@ -188,6 +189,66 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     await round();
     expect(inverter.registers.get(60)).toBe(100);
   });
+
+  it("carries out a tariff plan over a day, starting from what is in the battery", async () => {
+    const { optimizeBattery, optimizerSweep } = await import("../api/ems/optimizer");
+    const [{ id: tariffId }] = await db.insert(tariffs).values({ name: "TOU", siteId, timezone: "UTC", orgId: 1 }).$returningId();
+    await db.insert(tariffPeriods).values([
+      { tariffId, startMin: 0, endMin: 0, importPrice: 0.2 },
+      { tariffId, startMin: 0, endMin: 360, importPrice: 0.1 },
+      { tariffId, startMin: 1020, endMin: 1260, importPrice: 0.4 },
+    ]);
+    await db.insert(batteryHealth).values({ meterId: bess.id, nameplateKwh: 100, orgId: 1 });
+    await db.insert(batteryEconomics).values({
+      meterId: bess.id, maxPowerKw: 50, roundTripEfficiency: 0.9, minSocPct: 10, maxSocPct: 90, cycleCost: 0, optimizerEnabled: true, orgId: 1,
+    });
+    const plans = () => db.select().from(emsPlans).where(eq(emsPlans.meterId, bess.id)).orderBy(emsPlans.id);
+    try {
+      vi.setSystemTime(Date.parse("2026-12-01T00:00:00Z"));
+      expect((await optimizeBattery(bess.id)).skipped).toContain("no recent state of charge");
+      let soc = 30;
+      let bought = 0;
+      let earned = 0;
+      for (let quarter = 0; quarter < 96; quarter++) {
+        await db.insert(telemetry).values({ meterId: bess.id, ts: new Date(), valuesJson: { socPercent: soc } });
+        vi.setSystemTime(Date.now() + 1000);
+        expect(await optimizerSweep()).toEqual({ planned: 1, skipped: 0 });
+        vi.setSystemTime(Date.now() + 1000);
+        await controller.emsTick();
+        const kwh = batteryKw() / 4;
+        soc -= kwh > 0 ? kwh / Math.sqrt(0.9) : kwh * Math.sqrt(0.9);
+        const price = quarter < 24 ? 0.1 : quarter >= 68 && quarter < 84 ? 0.4 : 0.2;
+        if (kwh < 0) bought -= kwh * price;
+        else earned += kwh * price;
+        expect(soc).toBeGreaterThan(9.5);
+        expect(soc).toBeLessThan(90.5);
+        vi.setSystemTime(Date.parse("2026-12-01T00:00:00Z") + (quarter + 1) * 900_000);
+      }
+      // 60 kWh in at the night price, all 80 out at the peak price.
+      expect(bought).toBeCloseTo((60 / Math.sqrt(0.9)) * 0.1, 0);
+      expect(earned).toBeCloseTo(80 * Math.sqrt(0.9) * 0.4, 0);
+      expect(soc).toBeCloseTo(10, 0);
+
+      // Without a state of charge the last plan stays; a plan from outside
+      // comes first; without the permission to plan nothing is left active.
+      const active = async () => (await plans()).filter((p) => p.status === "active").map((p) => p.source);
+      vi.setSystemTime(Date.now() + 20 * 60_000);
+      expect((await optimizeBattery(bess.id)).skipped).toContain("no recent state of charge");
+      expect(await active()).toEqual(["tariff-optimizer"]);
+      await db.insert(telemetry).values({ meterId: bess.id, ts: new Date(), valuesJson: { socPercent: 50 } });
+      const hour = { validFrom: new Date(), validTo: new Date(Date.now() + 3_600_000) };
+      await db.insert(emsPlans).values({ meterId: bess.id, orgId: 1, source: "erp", setpoints: [{ ts: new Date().toISOString(), kw: 5 }], ...hour });
+      expect((await optimizeBattery(bess.id)).skipped).toContain("plan from erp");
+      expect(await active()).toEqual(["erp"]);
+      await db.delete(emsPlans).where(eq(emsPlans.source, "erp"));
+      expect((await optimizeBattery(bess.id)).skipped).toBeNull();
+      await db.delete(tariffs);
+      expect((await optimizeBattery(bess.id)).skipped).toContain("no tariff");
+      expect(await active()).toEqual([]);
+    } finally {
+      for (const t of [tariffs, tariffPeriods, batteryHealth, batteryEconomics, emsPlans]) await db.delete(t);
+    }
+  }, 60_000);
 
   it("raises an alarm when a battery does not take its setpoint, and ends it when it does", async () => {
     await schedule();

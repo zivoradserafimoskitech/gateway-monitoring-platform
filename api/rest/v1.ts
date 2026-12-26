@@ -1,4 +1,4 @@
-// v7/C11: public REST API — read-only, Bearer API-key authenticated.
+// v7/C11: public REST API, Bearer API-key authenticated.
 //
 //   GET /api/v1/sites                all sites
 //   GET /api/v1/devices              meters + gateway/site context
@@ -8,6 +8,8 @@
 //   GET /api/v1/devices/:id/telemetry audit wave 4/Task 4: multi-metric bucketed series
 //   PUT /api/v1/devices/:id/ems-plan v9 Contract A: push an EMS plan (upsert)
 //   GET /api/v1/devices/:id/ems-plan v9 Contract A: active/next EMS plan
+//   GET /api/v1/tariffs              tariffs, for their ids
+//   PUT /api/v1/tariffs/:id/prices   day-ahead prices for the built-in optimizer
 //   GET /api/v1/alarms[?status=]     alarms (default: active)
 //                                    [&limit=&cursor=] opt-in keyset paging
 //
@@ -22,7 +24,10 @@
 import { Hono } from "hono";
 import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { alarms, gateways, meters, sites } from "@db/schema";
+import { alarms, deviceProfiles, gateways, meters, sites, tariffs } from "@db/schema";
+import type { ControllableMap } from "../control/encode";
+import { powerChannel } from "../ems/power";
+import { importPrices, MAX_PRICES, type ImportedPrice } from "../ems/prices";
 import { lookupApiKey } from "../lib/api-keys";
 import { getTelemetryStore } from "../telemetry";
 import { METRIC_KEY_RE } from "../telemetry/types";
@@ -50,7 +55,8 @@ export function requiredScope(method: string): "read" | "control" {
 // Endpoint-specific scope required IN ADDITION to the coarse method scope.
 export function endpointScope(method: string, path: string): ApiScope | null {
   const m = method.toUpperCase();
-  if (m === "PUT" && /\/devices\/\d+\/ems-plan\/?$/.test(path)) return "ems:write";
+  // Both decide what the batteries do.
+  if (m === "PUT" && /\/(devices\/\d+\/ems-plan|tariffs\/\d+\/prices)\/?$/.test(path)) return "ems:write";
   if (m === "GET" && /\/devices\/\d+\/telemetry\/?$/.test(path)) return "telemetry:read";
   return null;
 }
@@ -349,7 +355,8 @@ restV1.get("/devices/:id/telemetry", async (c) => {
 // present) are persisted and enforced fail-closed by the EMS controller.
 const PLAN_MAX_SPAN_MS = 48 * 3_600_000;
 const PLAN_MAX_SETPOINTS = 192;
-const PLAN_MAX_ABS_KW = 500;
+/** Against mistakes with the unit only: what a battery can do its profile says. */
+const PLAN_MAX_ABS_KW = 100_000;
 
 const utcStr = (d: Date) => d.toISOString().slice(0, 19).replace("T", " ");
 
@@ -400,8 +407,9 @@ restV1.put("/devices/:id/ems-plan", async (c) => {
   const org = c.get("apiKey").orgId ?? -1;
   const db = getDb();
   const dev = await db
-    .select({ id: meters.id })
+    .select({ id: meters.id, controllable: deviceProfiles.controllable })
     .from(meters)
+    .leftJoin(deviceProfiles, eq(deviceProfiles.model, meters.model))
     .where(and(eq(meters.id, id), eq(meters.orgId, org)))
     .limit(1);
   if (dev.length === 0) return c.json({ error: "device not found" }, 404);
@@ -470,7 +478,15 @@ restV1.put("/devices/:id/ems-plan", async (c) => {
     sql`insert into ems_plans (meter_id, org_id, source, valid_from, valid_to, setpoints, min_soc, max_soc, status) values (${id}, ${org}, ${source}, ${vf}, ${vt}, ${JSON.stringify(setpoints)}, ${minSoc}, ${maxSoc}, 'active')`,
   );
   const planId = Number((ins[0] as { insertId?: number }).insertId ?? 0);
-  return c.json({ planId, status: "active" as const, superseded, minSoc, maxSoc }, 200);
+  // Accepted all the same — the controller stays inside what the device can do —
+  // but whoever made the plan should know that it will not come out as sent.
+  const power = powerChannel((dev[0].controllable ?? {}) as ControllableMap);
+  const warnings: string[] = [];
+  if (!power) warnings.push("the device's profile has no power setpoint: the plan cannot be carried out");
+  else if (setpoints.some((s) => s.kw > power.maxKw || s.kw < power.minKw)) {
+    warnings.push(`setpoints beyond ${power.minKw}..${power.maxKw} kW will be limited to it`);
+  }
+  return c.json({ planId, status: "active" as const, superseded, minSoc, maxSoc, warnings }, 200);
 });
 
 restV1.get("/devices/:id/ems-plan", async (c) => {
@@ -499,6 +515,47 @@ restV1.get("/devices/:id/ems-plan", async (c) => {
     plan = (next[0] as unknown as PlanRow[])[0] ?? null;
   }
   return c.json({ plan: plan ? normalizePlan(plan) : null });
+});
+
+// ─── Tariffs: prices for the built-in optimizer ──────────────────────────────
+restV1.get("/tariffs", async (c) => {
+  const rows = await getDb()
+    .select({ id: tariffs.id, name: tariffs.name, siteId: tariffs.siteId, currency: tariffs.currency, timezone: tariffs.timezone, enabled: tariffs.enabled })
+    .from(tariffs)
+    .where(eq(tariffs.orgId, c.get("apiKey").orgId ?? -1))
+    .orderBy(tariffs.id);
+  return c.json({ tariffs: rows });
+});
+
+const isPrice = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 10_000;
+
+restV1.put("/tariffs/:id/prices", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return c.json({ error: "invalid tariff id" }, 400);
+  const [tariff] = await getDb()
+    .select({ id: tariffs.id })
+    .from(tariffs)
+    .where(and(eq(tariffs.id, id), eq(tariffs.orgId, c.get("apiKey").orgId ?? -1)))
+    .limit(1);
+  if (!tariff) return c.json({ error: "tariff not found" }, 404);
+  const body = (await c.req.json().catch(() => null)) as { source?: unknown; prices?: unknown } | null;
+  if (!body || !Array.isArray(body.prices) || body.prices.length < 1 || body.prices.length > MAX_PRICES) {
+    return c.json({ error: `prices must be an array of 1..${MAX_PRICES} entries` }, 400);
+  }
+  if (body.source !== undefined && (typeof body.source !== "string" || body.source.length < 1 || body.source.length > 64)) {
+    return c.json({ error: "source must be a string of at most 64 characters" }, 400);
+  }
+  const prices: ImportedPrice[] = [];
+  for (const [i, raw] of (body.prices as Array<{ start?: unknown; importPrice?: unknown; exportPrice?: unknown } | null>).entries()) {
+    const start = typeof raw?.start === "string" ? new Date(raw.start) : null;
+    if (!start || Number.isNaN(start.getTime())) return c.json({ error: `prices[${i}].start must be an ISO8601 time` }, 400);
+    const exportPrice = raw?.exportPrice ?? null;
+    if (!isPrice(raw?.importPrice) || (exportPrice !== null && !isPrice(exportPrice))) {
+      return c.json({ error: `prices[${i}]: importPrice (and exportPrice, or null) must be a price per kWh` }, 400);
+    }
+    prices.push({ start, importPrice: raw.importPrice, exportPrice });
+  }
+  return c.json({ imported: await importPrices(id, body.source ?? "api", prices) });
 });
 
 restV1.get("/alarms", async (c) => {

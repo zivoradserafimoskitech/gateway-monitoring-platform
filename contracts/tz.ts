@@ -42,3 +42,23 @@ export function localClock(tz: string, now: Date): { dow: number; min: number } 
   const local = new Date(now.getTime() + tzOffsetMs(tz, now));
   return { dow: local.getUTCDay(), min: local.getUTCHours() * 60 + local.getUTCMinutes() };
 }
+
+/** A time of day that comes back on some days of the week, in local minutes. */
+export interface WeeklyWindow {
+  /** Bit 0 = Sunday. */
+  dayOfWeekMask: number;
+  startMin: number;
+  endMin: number;
+}
+
+/**
+ * Is it that time? Equal start and end mean the whole day; a window that runs
+ * past midnight belongs to the day on which it starts, so "Friday 22:00–06:00"
+ * is over on Saturday morning.
+ */
+export function inWindow(w: WeeklyWindow, dow: number, min: number): boolean {
+  const on = (day: number): boolean => ((w.dayOfWeekMask >> day) & 1) === 1;
+  if (w.startMin === w.endMin) return on(dow);
+  if (w.startMin < w.endMin) return on(dow) && min >= w.startMin && min < w.endMin;
+  return min >= w.startMin ? on(dow) : min < w.endMin && on((dow + 6) % 7);
+}

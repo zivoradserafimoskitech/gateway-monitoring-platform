@@ -16,7 +16,7 @@
 // server decides who gets paged, and the settings screen shows which shift is
 // live right now. A second implementation of "is this shift on duty" is how a
 // rota that reads correct on screen wakes the wrong person.
-import { localClock } from "./tz";
+import { inWindow, localClock, type WeeklyWindow } from "./tz";
 
 // ─── Suppression ─────────────────────────────────────────────────────────────
 export type SuppressionScope = "rule" | "meter" | "site";
@@ -80,39 +80,21 @@ export function activeSuppression(
 }
 
 // ─── On-call rota ────────────────────────────────────────────────────────────
-export interface ShiftRow {
+export interface ShiftRow extends WeeklyWindow {
   channelId: number;
-  dayOfWeekMask: number;
-  startMin: number;
-  endMin: number;
   timezone: string;
   enabled: boolean;
 }
 
 /**
- * Is a shift covering this instant? Same window semantics as ems_schedules:
- * bit 0 of the mask is Sunday, equal start and end means all day, and an end
- * before the start wraps past midnight (which is what a night shift is).
- *
- * The day is tested against the LOCAL weekday at the shift's own start, so a
- * Friday 22:00–06:00 shift is on duty at 02:00 on Saturday — the operator who
- * ticked "Friday" meant the night that begins on Friday, not two disjoint
- * pieces of Friday.
+ * Is a shift covering this instant? The day is the LOCAL weekday on which the
+ * shift starts, so a Friday 22:00–06:00 shift is on duty at 02:00 on Saturday:
+ * the operator who ticked "Friday" meant the night that begins on Friday.
  */
 export function shiftCovers(shift: ShiftRow, now: Date): boolean {
   if (!shift.enabled) return false;
   const { dow, min } = localClock(shift.timezone, now);
-  const wraps = shift.endMin < shift.startMin;
-  if (shift.startMin === shift.endMin) return ((shift.dayOfWeekMask >> dow) & 1) === 1;
-  if (!wraps) {
-    if (((shift.dayOfWeekMask >> dow) & 1) === 0) return false;
-    return min >= shift.startMin && min < shift.endMin;
-  }
-  // Wrapping shift: the evening half belongs to today, the morning half to the
-  // day that started yesterday.
-  if (min >= shift.startMin) return ((shift.dayOfWeekMask >> dow) & 1) === 1;
-  if (min < shift.endMin) return ((shift.dayOfWeekMask >> ((dow + 6) % 7)) & 1) === 1;
-  return false;
+  return inWindow(shift, dow, min);
 }
 
 /**
