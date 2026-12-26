@@ -297,9 +297,10 @@ export const orgsRouter = createRouter({
       // Emailed when a mailer is configured, and ALWAYS returned: a deployment
       // with no SMTP must still be able to invite somebody, by handing the
       // link over through whatever channel it actually has.
+      let emailed = false;
       try {
         const org = await db.select({ name: orgs.name }).from(orgs).where(eq(orgs.id, orgId)).limit(1);
-        await sendMail({
+        const sent = await sendMail({
           to: [email],
           subject: `You have been invited to ${org[0]?.name ?? "VoltTrade Cloud"}`,
           text:
@@ -307,11 +308,12 @@ export const orgsRouter = createRouter({
             `as ${input.role}.\n\nOpen this link to accept: ${link}\n\n` +
             `The invitation expires on ${expiresAt.toISOString()}.`,
         });
+        emailed = sent.transport === "smtp";
       } catch (e) {
         console.warn("[invite] could not send mail:", e instanceof Error ? e.message : e);
       }
       // Shown exactly once, like an API key.
-      return { id: inserted[0].id, token, link, expiresAt, ttlDays: INVITE_TTL_DAYS };
+      return { id: inserted[0].id, token, link, expiresAt, ttlDays: INVITE_TTL_DAYS, emailed };
     }),
 
   revokeInvite: admin.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {

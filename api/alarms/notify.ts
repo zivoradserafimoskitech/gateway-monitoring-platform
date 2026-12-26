@@ -93,12 +93,10 @@ async function dispatch(
     });
     return;
   }
-  // email: go through the shared mailer (api/lib/mailer.ts) rather than
-  // importing nodemailer here. The private copy only honoured SMTP_URL, so a
-  // deployment configured with SMTP_HOST/PORT/USER could not send alarm mail
-  // at all, and it threw "nodemailer not installed" on every attempt because
-  // the optional dependency is normally absent.
-  const res = await sendMail({
+  // Throws when mail is not configured, which records the delivery as failed —
+  // "sent" must mean that something left the box, or that logging it was the
+  // operator's explicit choice.
+  await sendMail({
     to: [channel.target],
     subject:
       payload.kind === "resolved"
@@ -106,15 +104,6 @@ async function dispatch(
         : `[VoltTrade] ${payload.kind === "escalation" ? "ESCALATION — " : ""}Alarm: ${payload.message}`,
     text: JSON.stringify(payload, null, 2),
   });
-  // The log transport is a legitimate dev/test choice, but silently recording
-  // "sent" when no mail left the box would hide a misconfigured production
-  // channel. Only accept it when it was asked for explicitly.
-  if (res.transport === "log" && process.env.EMAIL_TRANSPORT !== "log") {
-    throw new Error(
-      "no usable SMTP configuration — install nodemailer and set SMTP_URL or " +
-        "SMTP_HOST (set EMAIL_TRANSPORT=log to accept log-only delivery)",
-    );
-  }
 }
 
 // Which org does this alarm belong to? Meter org first, gateway org for

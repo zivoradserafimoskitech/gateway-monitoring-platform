@@ -8,7 +8,8 @@ import { env } from "./lib/env";
 import { startMqttService, getMqttStatus } from "./mqtt/service";
 import { startPollerService } from "./poller/service";
 import { startEscalationLoop } from "./alarms/notify";
-import { metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
+import { databaseAnswers, metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
+import { loopStates, startLoop } from "./lib/loops";
 import { installErrorHandlers } from "./lib/error-reporting";
 import crypto from "node:crypto";
 
@@ -40,62 +41,32 @@ if (process.env.VITE_API_TOKEN) {
   );
 }
 
-// Start MQTT ingestion. The app is always a broker CLIENT: it connects to the
-// external broker at MQTT_URL when set (HA mode — no embedded broker), else to
-// the local dev broker (scripts/broker.ts) on 127.0.0.1:1883.
-// Failures must not take down the HTTP API.
-startMqttService().catch((err) => {
-  console.error("[mqtt] failed to start:", err instanceof Error ? err.message : err);
-});
-
-// Start the Modbus TCP poller (direct-connected inverters / BESS). No-op when
-// no devices carry host/port.
-try {
-  startPollerService();
-  startEscalationLoop(); // v7/C2
-  // v7/C5: retention + downsampling (MySQL store only — TimescaleDB uses
-  // native continuous aggregates + retention policies).
-  const storeKind = process.env.TELEMETRY_STORE || (process.env.TIMESCALE_URL ? "timescale" : "mysql");
-  if (storeKind !== "timescale") {
-    const { startRetentionLoop } = await import("./telemetry/rollup");
-    startRetentionLoop();
-  }
-  startWatchdogLoop(); // v7/C9
-  // v8/D1: automatic EMS (BESS schedules + peak shaving).
-  const { startEmsLoop } = await import("./ems/controller");
-  startEmsLoop();
-  // v8/D3: scheduled reports (generate + email).
-  const { startReportLoop } = await import("./reports/scheduler");
-  startReportLoop();
-  // v8/D5: OTA job manager (dispatch + ack-timeout sweep).
-  const { startOtaLoop } = await import("./ota/manager");
-  startOtaLoop();
-  // §9.15: outbound webhook queue (sign, send, retry). Leased, so two replicas
-  // do not deliver every event twice with a valid signature on both copies.
-  const { startWebhookLoop } = await import("./webhooks/dispatch");
-  startWebhookLoop();
-  // §9.14: per-org data export builder and the scheduled-deletion purge. Both
-  // leased — two replicas building one archive would publish a truncated file,
-  // and two purging one org would interleave deletes and mis-report what they
-  // removed.
-  const { startExportLoop } = await import("./orgs/export");
-  startExportLoop();
-  const { startDeletionLoop } = await import("./orgs/purge");
-  startDeletionLoop();
-  // §9.5: battery state of health and cycle counting. Leased — two replicas
-  // walking the same cursor would each book part of the throughput, and the
-  // fleet would quietly under-count how hard its batteries had been worked.
-  const { startSohLoop } = await import("./ems/soh-tracker");
-  startSohLoop();
-  // §9.3: tariff-aware planning. Writes ems_plans through the existing
-  // Contract A path, so the controller, the SoC guard, the whitelist and the
-  // audit trail are unchanged — and leased, because two replicas each writing
-  // a plan would leave the controller executing whichever landed last.
-  const { startOptimizerLoop } = await import("./ems/optimizer");
-  startOptimizerLoop();
-} catch (err) {
-  console.error("[poller] failed to start:", err instanceof Error ? err.message : err);
+// ─── Background work ─────────────────────────────────────────────────────────
+// Each loop starts on its own (api/lib/loops.ts) and none of them can take the
+// HTTP API down. MQTT: the app is always a broker CLIENT — of the broker at
+// MQTT_URL when set (HA mode), else of the local dev broker on 127.0.0.1:1883.
+await startLoop("mqtt", startMqttService);
+// Direct-connected inverters / BESS. No-op when no device has a host/port.
+await startLoop("poller", startPollerService);
+await startLoop("alarm-escalation", startEscalationLoop); // v7/C2
+// v7/C5: retention + downsampling (MySQL store only — TimescaleDB uses native
+// continuous aggregates + retention policies).
+if ((process.env.TELEMETRY_STORE || (process.env.TIMESCALE_URL ? "timescale" : "mysql")) !== "timescale") {
+  await startLoop("retention", async () => (await import("./telemetry/rollup")).startRetentionLoop());
 }
+await startLoop("watchdog", startWatchdogLoop); // v7/C9
+// The loops below hold a database lease each (api/lib/leader.ts), so exactly
+// one replica acts: two EMS controllers would fight over a setpoint, two
+// webhook queues would deliver everything twice, two export builders would
+// publish a truncated archive.
+await startLoop("ems", async () => (await import("./ems/controller")).startEmsLoop()); // v8/D1
+await startLoop("reports", async () => (await import("./reports/scheduler")).startReportLoop()); // v8/D3
+await startLoop("ota", async () => (await import("./ota/manager")).startOtaLoop()); // v8/D5
+await startLoop("webhooks", async () => (await import("./webhooks/dispatch")).startWebhookLoop()); // §9.15
+await startLoop("exports", async () => (await import("./orgs/export")).startExportLoop()); // §9.14
+await startLoop("org-deletion", async () => (await import("./orgs/purge")).startDeletionLoop()); // §9.14
+await startLoop("battery-health", async () => (await import("./ems/soh-tracker")).startSohLoop()); // §9.5
+await startLoop("optimizer", async () => (await import("./ems/optimizer")).startOptimizerLoop()); // §9.3
 
 const app = new Hono<{ Bindings: HttpBindings }>();
 
@@ -113,43 +84,6 @@ app.use("/api/*", async (c, next) => {
   httpRequestDone(c.req.method, c.req.path, c.res.status, ms, reqId);
 });
 
-// v7/C9: Prometheus scrape endpoint. Intentionally outside /api/trpc auth —
-// point your scraper at it or front it with basic auth in the reverse proxy.
-app.get("/metrics", async (c) => {
-  c.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
-  return c.body(await metricsText());
-});
-
-// v8/D6: liveness — process is up. Always 200, unauthenticated, dependency-free.
-app.get("/healthz", (c) => c.json({ status: "ok" }));
-
-// v8/D6: readiness — DB reachable AND broker connected. 503 + reason otherwise.
-// Used by the nginx/compose healthcheck so replicas join the pool only when
-// they can actually serve.
-app.get("/readyz", async (c) => {
-  let db = "ok";
-  try {
-    const { getDb } = await import("./queries/connection");
-    const { sql } = await import("drizzle-orm");
-    await getDb().execute(sql`SELECT 1`);
-  } catch (err) {
-    // Audit P1-6: never leak raw driver errors (mysql2 messages can include
-    // host/user) to unauthenticated callers — generic string, details only in
-    // the server log.
-    console.error("[readyz] db check failed:", err instanceof Error ? err.message : err);
-    db = "error";
-  }
-  const mqtt = getMqttStatus();
-  const broker = mqtt.running && mqtt.connected ? "ok" : "disconnected";
-  if (db === "ok" && broker === "ok") {
-    return c.json({ status: "ready", components: { db, broker, brokerMode: mqtt.externalBroker ? "external" : "embedded-dev" } });
-  }
-  return c.json(
-    { status: "not ready", reason: db !== "ok" ? db : `broker ${broker}`, components: { db, broker, brokerMode: mqtt.externalBroker ? "external" : "embedded-dev" } },
-    503,
-  );
-});
-
 // Constant-time header comparison. A plain `!==` leaks the shared secret one
 // byte at a time through response timing, so hash both sides to a fixed length
 // first (timingSafeEqual throws on a length mismatch) and compare the digests.
@@ -159,6 +93,41 @@ function timingSafeMatches(received: string | undefined, expected: string): bool
   const b = crypto.createHash("sha256").update(expected).digest();
   return crypto.timingSafeEqual(a, b);
 }
+
+// v7/C9: Prometheus scrape endpoint. Unauthenticated unless METRICS_TOKEN is
+// set; deploy/nginx.conf does not expose it, so scrape the replicas directly.
+app.get("/metrics", async (c) => {
+  const token = process.env.METRICS_TOKEN;
+  if (token && !timingSafeMatches(c.req.header("authorization"), `Bearer ${token}`)) {
+    return c.text("Unauthorized\n", 401);
+  }
+  c.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+  return c.body(await metricsText());
+});
+
+// v8/D6: liveness — process is up. Always 200, unauthenticated, dependency-free.
+app.get("/healthz", (c) => c.json({ status: "ok" }));
+
+// v8/D6: readiness — can this replica answer requests? That needs the database
+// and nothing else. The broker is reported but does not decide: it is shared by
+// every replica, so making it a condition took the whole web UI out of rotation
+// at the moment operators needed it to see what was wrong. Lost ingestion has
+// its own alarm (api/lib/observability.ts).
+app.get("/readyz", async (c) => {
+  const dbOk = await databaseAnswers();
+  const mqtt = getMqttStatus();
+  const broker = !mqtt.running || !mqtt.connected ? "disconnected" : mqtt.subscribed ? "ok" : "not subscribed";
+  const body = {
+    status: !dbOk ? "not ready" : broker === "ok" ? "ready" : "degraded",
+    components: {
+      db: dbOk ? "ok" : "error",
+      broker,
+      brokerMode: process.env.MQTT_URL ? "external" : "embedded-dev",
+      loopsDown: loopStates().filter((l) => !l.started).map((l) => l.name),
+    },
+  };
+  return c.json(body, dbOk ? 200 : 503);
+});
 
 // Optional bearer-token guard for real deployments (v4 F-01): when API_TOKEN is
 // set, every API call must send `Authorization: Bearer <token>`. The frontend

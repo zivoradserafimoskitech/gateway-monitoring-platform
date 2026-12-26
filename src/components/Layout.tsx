@@ -71,16 +71,21 @@ function MqttFooter() {
   const { t } = useI18n();
   const mqttStatus = trpc.gateways.mqttStatus.useQuery(undefined, { refetchInterval: 10000 });
   const mqtt = mqttStatus.data;
+  const state = !mqtt?.running || !mqtt.connected ? "down" : mqtt.subscribed ? "ok" : "deaf";
   return (
     <div className="border-t border-slate-800 px-5 py-4 text-xs text-slate-400">
       <div className="flex items-center gap-2">
         <span
           className={cn(
             "h-2 w-2 rounded-full",
-            mqtt?.running && mqtt.connected ? "bg-emerald-400" : "bg-red-400",
+            state === "ok" ? "bg-emerald-400" : state === "deaf" ? "bg-amber-400" : "bg-red-400",
           )}
         />
-        {t.dashboard.mqttConnected}
+        {state === "ok"
+          ? t.dashboard.mqttConnected
+          : state === "deaf"
+            ? t.dashboard.mqttNotReceiving
+            : t.dashboard.mqttDisconnected}
       </div>
       {mqtt?.running && (
         <div className="mt-1 text-slate-500">

@@ -107,6 +107,8 @@ export const mk: Dictionary = {
     lastHour: "Последен час",
     last7d: "Последни 7 дена",
     mqttConnected: "MQTT поврзано",
+    mqttDisconnected: "MQTT не е поврзано",
+    mqttNotReceiving: "MQTT е поврзано, но брокерот ја одби претплатата",
     mqttEmbedded: "вграден брокер",
     mqttExternal: "надворешен брокер",
     messagesIn: "примени пораки",

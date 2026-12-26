@@ -23,22 +23,26 @@ import { markGatewaySeen } from "./liveness";
 import { offlineThresholdMs } from "./offline";
 import { notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
 import { parseDefaultOrgId, resolveProvisionTarget } from "./provision-org";
+import { brokerUrls, configuredTopics, NOT_SUBSCRIBED, subscribeUplinks, type SubscriptionState } from "./subscribe";
 
 const OFFLINE_AFTER_MS = 120_000;
 const SWEEP_INTERVAL_MS = 30_000;
 
 interface MqttService {
-  client: MqttClient;
+  /** null until the database has answered once — see startMqttService. */
+  client: MqttClient | null;
   brokerPort: number | null;
   startedAt: Date;
   messagesIn: number;
+  lastMessageAt: Date | null;
   lastError: string | null;
+  subscription: SubscriptionState;
 }
 
 declare global {
-  // eslint-disable-next-line no-var
+   
   var __enertrekMqtt: MqttService | undefined;
-  // eslint-disable-next-line no-var
+   
   var __enertrekSweep: NodeJS.Timeout | undefined;
 }
 
@@ -160,7 +164,10 @@ function markSeen(gateway: Gateway): void {
 
 async function onMessage(topic: string, payload: Buffer): Promise<void> {
   const svc = globalThis.__enertrekMqtt;
-  if (svc) svc.messagesIn++;
+  if (svc) {
+    svc.messagesIn++;
+    svc.lastMessageAt = new Date();
+  }
   try {
     if (topic.startsWith("g2d/")) return; // our own downlink echo, ignore
     const uid = uidFromAnyTopic(topic);
@@ -384,53 +391,72 @@ async function warmCaches(): Promise<void> {
   console.log(`[mqtt] caches warmed: ${gwRows.length} gateways, ${meterRows.length} meters`);
 }
 
-export async function startMqttService(): Promise<MqttService> {
-  if (globalThis.__enertrekMqtt) return globalThis.__enertrekMqtt;
+const RESUBSCRIBE_MS = 60_000;
 
-  // Warm the register-map cache (seeds device profiles on first run)
-  await getRegisterMaps();
-  await ensureDefaultRules();
-  await warmCaches();
+/** Topic prefixes configured on gateways, for brokers that refuse `#`. */
+async function gatewayPrefixes(): Promise<string[]> {
+  const rows = await getDb().selectDistinct({ prefix: gateways.topicPrefix }).from(gateways);
+  return rows.map((r) => r.prefix);
+}
 
+function connectToBroker(svc: MqttService): void {
   const externalUrl = process.env.MQTT_URL;
-  const brokerPort = parseInt(process.env.MQTT_EMBEDDED_PORT || "1883", 10);
-  const connectUrl = externalUrl || `mqtt://127.0.0.1:${brokerPort}`;
+  const urls = externalUrl ? brokerUrls(externalUrl) : [`mqtt://127.0.0.1:${svc.brokerPort}`];
   if (!externalUrl) {
-    console.log(`[mqtt] no MQTT_URL set — using dev broker at ${connectUrl} (run \`npx tsx scripts/broker.ts\`)`);
+    console.log(`[mqtt] no MQTT_URL set — using dev broker at ${urls[0]} (run \`npx tsx scripts/broker.ts\`)`);
   }
+  const names = urls.map((u) => (URL.canParse(u) ? new URL(u).host : u)).join(", ");
 
-  const client = mqtt.connect(connectUrl, {
+  // With several brokers the client moves to the next one on every reconnect,
+  // so losing one node of the cluster costs seconds rather than the ingestion.
+  const servers = urls.length > 1
+    ? urls.map((u) => {
+        const { hostname, port, protocol } = new URL(u);
+        const tls = protocol === "mqtts:" || protocol === "ssl:";
+        return { host: hostname, port: Number(port) || (tls ? 8883 : 1883), protocol: tls ? ("mqtts" as const) : ("mqtt" as const) };
+      })
+    : undefined;
+  const options = {
     username: process.env.MQTT_USERNAME || undefined,
     password: process.env.MQTT_PASSWORD || undefined,
     clientId: `enertrek-cloud-${Math.random().toString(16).slice(2, 10)}`,
     reconnectPeriod: 5000,
-  });
-
-  const svc: MqttService = {
-    client,
-    brokerPort: externalUrl ? null : brokerPort,
-    startedAt: new Date(),
-    messagesIn: 0,
-    lastError: null,
+    // Subscriptions are re-made in the connect handler, where refusals are seen.
+    resubscribe: false,
   };
-  globalThis.__enertrekMqtt = svc;
+  const client = servers ? mqtt.connect({ ...options, servers }) : mqtt.connect(urls[0], options);
+  svc.client = client;
+
+  // v8/D6: with an EXTERNAL broker (HA multi-replica), use a shared
+  // subscription so each telemetry message is delivered to exactly ONE app
+  // replica (EMQX supports $share). The dev broker (aedes) does not — keep the
+  // plain wildcard there; MQTT_SHARED_SUB=0 also forces it for external
+  // brokers without $share support.
+  const shared = !!externalUrl && process.env.MQTT_SHARED_SUB !== "0";
+  const topics = configuredTopics(process.env.MQTT_TOPICS);
+
+  let subscribing = false;
+  const subscribe = async () => {
+    if (subscribing || !client.connected) return;
+    subscribing = true;
+    try {
+      const before = svc.subscription.filters.join(" ");
+      svc.subscription = await subscribeUplinks(client, { shared, topics, prefixes: gatewayPrefixes });
+      const now = svc.subscription.filters.join(" ");
+      if (now !== before && now) console.log(`[mqtt] subscribed to ${now}`);
+      if (svc.subscription.error) console.error(`[mqtt] ${svc.subscription.error}`);
+    } finally {
+      subscribing = false;
+    }
+  };
 
   client.on("connect", () => {
-    console.log(`[mqtt] connected to ${connectUrl}`);
-    // Subscribe to everything — custom G30 topic prefixes are user-defined,
-    // so a wildcard is the safest way to catch d2g/#, matis/# and anything else.
-    // v8/D6: with an EXTERNAL broker (HA multi-replica), use a shared
-    // subscription so each telemetry message is delivered to exactly ONE app
-    // replica (EMQX supports $share). The embedded dev broker (aedes) does
-    // not — keep the plain wildcard there; MQTT_SHARED_SUB=0 also forces the
-    // plain wildcard for external brokers without $share support (e.g. aedes
-    // used as a stand-in in tests).
-    const useShared = !!process.env.MQTT_URL && process.env.MQTT_SHARED_SUB !== "0";
-    const sub = useShared ? "$share/enertrek/#" : "#";
-    client.subscribe([sub], (err) => {
-      if (err) console.error("[mqtt] subscribe error:", err.message);
-      else console.log(`[mqtt] subscribed to ${sub}`);
-    });
+    console.log(`[mqtt] connected to ${names}`);
+    svc.subscription = NOT_SUBSCRIBED;
+    void subscribe();
+  });
+  client.on("close", () => {
+    svc.subscription = NOT_SUBSCRIBED;
   });
   client.on("message", (topic, payload) => {
     void onMessage(topic, payload);
@@ -439,64 +465,121 @@ export async function startMqttService(): Promise<MqttService> {
     svc.lastError = err.message;
     console.error("[mqtt] client error:", err.message);
   });
+  // Ask again while something is refused (the rules may have been fixed on the
+  // broker), and whenever only known prefixes could be subscribed, because a
+  // gateway with a new prefix may have been added since.
+  setInterval(() => {
+    if (svc.subscription.error || svc.subscription.byPrefix) void subscribe();
+  }, RESUBSCRIBE_MS).unref();
+}
 
-  if (!globalThis.__enertrekSweep) {
-    globalThis.__enertrekSweep = setInterval(() => void offlineSweep(), SWEEP_INTERVAL_MS);
-  }
+/**
+ * Start ingestion. Returns at once; the connection follows as soon as the
+ * database has answered.
+ *
+ * The database comes first because without it no message can be attributed to a
+ * gateway — receiving them would only mean discarding them, and with a shared
+ * subscription they would be taken from a replica that could store them. It is
+ * retried for as long as it takes: this used to be a single attempt, so an app
+ * container that started seconds before its database ran for weeks with a
+ * healthy web UI and no ingestion.
+ */
+export function startMqttService(): MqttService {
+  if (globalThis.__enertrekMqtt) return globalThis.__enertrekMqtt;
+  const svc: MqttService = {
+    client: null,
+    brokerPort: process.env.MQTT_URL ? null : parseInt(process.env.MQTT_EMBEDDED_PORT || "1883", 10),
+    startedAt: new Date(),
+    messagesIn: 0,
+    lastMessageAt: null,
+    lastError: null,
+    subscription: NOT_SUBSCRIBED,
+  };
+  globalThis.__enertrekMqtt = svc;
 
+  void (async () => {
+    for (let waitMs = 1000; ; waitMs = Math.min(waitMs * 2, 30_000)) {
+      try {
+        // Seeds the device profiles and default rules on a first run.
+        await getRegisterMaps();
+        await ensureDefaultRules();
+        await warmCaches();
+        break;
+      } catch (err) {
+        svc.lastError = "waiting for the database";
+        console.warn(`[mqtt] waiting for the database (${err instanceof Error ? err.message : err})`);
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+    svc.lastError = null;
+    connectToBroker(svc);
+    if (!globalThis.__enertrekSweep) {
+      globalThis.__enertrekSweep = setInterval(() => void offlineSweep(), SWEEP_INTERVAL_MS);
+    }
+  })();
   return svc;
 }
 
 export function getMqttStatus() {
   const svc = globalThis.__enertrekMqtt;
   if (!svc) return { running: false as const };
+  const connected = svc.client?.connected ?? false;
   return {
     running: true as const,
-    connected: svc.client.connected,
+    connected,
+    // Connected is not the same as receiving: a broker may accept the login
+    // and refuse the subscription.
+    subscribed: connected && svc.subscription.filters.length > 0,
+    subscriptions: svc.subscription.filters,
     embeddedBrokerPort: svc.brokerPort,
     externalBroker: !!process.env.MQTT_URL,
     startedAt: svc.startedAt,
     messagesIn: svc.messagesIn,
-    lastError: svc.lastError,
+    lastMessageAt: svc.lastMessageAt,
+    lastError: svc.subscription.error ?? svc.lastError,
     telemetry: getTelemetryStats(),
   };
+}
+
+const PUBLISH_TIMEOUT_MS = 10_000;
+
+/** Publish a downlink, or fail — never "later". */
+async function publishDownlink(topic: string, payload: Buffer | string, what: string): Promise<void> {
+  const svc = globalThis.__enertrekMqtt;
+  if (!svc) throw new Error("MQTT service not running");
+  const client = svc.client;
+  if (!client?.connected) throw new Error(`MQTT broker is not connected — cannot send ${what}`);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      // An unacknowledged QoS 1 message stays in the client and is sent again
+      // on the next connection. For a setpoint that means a write the caller
+      // was told had failed, carried out minutes later.
+      if (id !== undefined) client.removeOutgoingMessage(id);
+      reject(new Error(`Timed out publishing ${what} (${PUBLISH_TIMEOUT_MS / 1000}s)`));
+    }, PUBLISH_TIMEOUT_MS);
+    client.publish(topic, payload, { qos: 1 }, (err) => {
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    });
+    const id = client.getLastMessageId();
+  });
 }
 
 // v7/C12: publish a raw Modbus frame (e.g. FC6 control write) to a C30
 // gateway's downlink topic. Command logging is the caller's job
 // (control/execute.ts records user + result; sendReadNow logs its own).
 export async function sendControlFrame(gateway: Gateway, frame: Buffer): Promise<{ topic: string; hex: string }> {
-  const svc = globalThis.__enertrekMqtt;
-  if (!svc) throw new Error("MQTT service not running");
-  if (!svc.client.connected) throw new Error("MQTT broker is not connected — cannot send control frame");
   const topic = downlinkTopic(gateway.uid);
-  const hex = frame.toString("hex");
-  await Promise.race([
-    new Promise<void>((resolve, reject) => {
-      svc.client.publish(topic, frame, { qos: 1 }, (err) => (err ? reject(err) : resolve()));
-    }),
-    new Promise<void>((_resolve, reject) =>
-      setTimeout(() => reject(new Error("Timed out publishing control frame (10s)")), 10_000)
-    ),
-  ]);
-  return { topic, hex };
+  await publishDownlink(topic, frame, "control frame");
+  return { topic, hex: frame.toString("hex") };
 }
 
 // v8/D5: publish an OTA cmd frame (JSON) on the gateway's downlink ota topic.
 // The device acks on d2g/<uid>/ota — handled by ota/manager.ts.
 export async function publishOtaCmd(gateway: Gateway, frame: Record<string, unknown>): Promise<{ topic: string }> {
-  const svc = globalThis.__enertrekMqtt;
-  if (!svc) throw new Error("MQTT service not running");
-  if (!svc.client.connected) throw new Error("MQTT broker is not connected — cannot send OTA frame");
   const topic = `g2d/${gateway.uid}/ota`;
-  await Promise.race([
-    new Promise<void>((resolve, reject) => {
-      svc.client.publish(topic, JSON.stringify(frame), { qos: 1 }, (err) => (err ? reject(err) : resolve()));
-    }),
-    new Promise<void>((_resolve, reject) =>
-      setTimeout(() => reject(new Error("Timed out publishing OTA frame (10s)")), 10_000)
-    ),
-  ]);
+  await publishDownlink(topic, JSON.stringify(frame), "OTA frame");
   return { topic };
 }
 
@@ -506,8 +589,6 @@ export async function publishOtaCmd(gateway: Gateway, frame: Record<string, unkn
 // every request is registered in the outstanding-read registry so the response
 // is decoded against a KNOWN base address instead of a guessed one.
 export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ topic: string; hex: string }> {
-  const svc = globalThis.__enertrekMqtt;
-  if (!svc) throw new Error("MQTT service not running");
   if (gateway.transport !== "transparent") {
     throw new Error("On-demand reads are only available for C30 transparent gateways; G30 pushes JSON at its configured reporting interval.");
   }
@@ -528,22 +609,12 @@ export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ 
   const blocks = buildBlocks(map);
   if (blocks.length === 0) throw new Error(`Register map for model ${meter.model} has no readable block`);
 
-  if (!svc.client.connected) throw new Error("MQTT broker is not connected — cannot send on-demand read");
   const topic = downlinkTopic(gateway.uid);
   const hexes: string[] = [];
   for (const block of blocks) {
     const frame = buildReadRequest(meter.modbusAddress, block.functionCode, block.start, block.words);
     const hex = frame.toString("hex");
-    // Publish with a hard timeout: if the broker connection stalls, the
-    // publish callback never fires and this would otherwise hang forever.
-    await Promise.race([
-      new Promise<void>((resolve, reject) => {
-        svc.client.publish(topic, frame, { qos: 1 }, (err) => (err ? reject(err) : resolve()));
-      }),
-      new Promise<void>((_resolve, reject) =>
-        setTimeout(() => reject(new Error("Timed out publishing read-now command (10s)")), 10_000)
-      ),
-    ]);
+    await publishDownlink(topic, frame, "on-demand read");
     const inserted = await db
       .insert(commands)
       .values({

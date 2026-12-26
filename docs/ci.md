@@ -1,11 +1,13 @@
 # CI / quality gates
 
-Pipeline: `.github/workflows/ci.yml` (D7). Two jobs:
+Pipeline: `.github/workflows/ci.yml` (D7).
 
 | Job | Trigger | Gates |
 | --- | --- | --- |
-| `quality` | push / PR to `main`, or `workflow_dispatch` on any branch | lockfile registry guard → `npm ci` → typecheck (`npm run check`, i.e. `tsc -b` — the root `tsconfig.json` is a solution file, plain `tsc --noEmit` would no-op) → `npm run lint` → `npm run test:coverage` (vitest v8 coverage, thresholds enforced) → `npm run build` → npm audit gate (runtime deps, high+) → npm audit report (dev deps, informational) |
-| `e2e` | `workflow_dispatch` only | Playwright chromium specs against a live dev server backed by a `mysql:8` service container the job starts itself |
+| `quality` | push / PR to `main`, or `workflow_dispatch` on any branch | lockfile registry guard → `npm ci` → typecheck (`npm run check`, i.e. `tsc -b` — the root `tsconfig.json` is a solution file, plain `tsc --noEmit` would no-op) → schema snapshot up to date → `npm run lint` → `npm run test:coverage` (vitest v8 coverage, thresholds enforced) → `npm run build` → npm audit gate (runtime deps, high+) → npm audit report (dev deps, informational) |
+| `databases` | same | a real MySQL and a real TimescaleDB: a new database equals a migrated one, interrupted setups recover, reports from the aggregate equal reports from raw rows |
+| `images` | same | builds the production image, starts `docker-compose.prod.yml` from nothing and asks it whether it is ready |
+| `e2e` | `workflow_dispatch` only | Playwright chromium specs against a live dev server backed by a `mysql:8.4` service container the job starts itself |
 
 ## Coverage (D7.3)
 
@@ -45,8 +47,9 @@ Specs in `tests/e2e/login.spec.ts`:
 Run locally:
 
 ```bash
-npm run dev                          # app + API on :3000 (requires DATABASE_URL in .env)
+npm run db:setup                     # once (requires DATABASE_URL in .env)
 npx tsx scripts/seed-e2e-users.ts    # once, to create the two accounts
+npm run dev                          # app + API on :3000
 npx playwright test                  # or: npm run test:e2e
 ```
 
@@ -56,8 +59,8 @@ First-time setup: `npx playwright install chromium`.
 
 It is manual because a browser suite takes minutes and does not belong on every
 push — not because it cannot run here. The job is **self-contained**: it starts
-a `mysql:8` service container, builds the schema from `db/schema.ts` the same
-way the demo image does, seeds the two accounts the specs sign in with
+a `mysql:8.4` service container, runs `npm run db:setup`, seeds the two accounts
+the specs sign in with
 (`scripts/seed-e2e-users.ts`), then starts the dev server and runs Playwright.
 
 It previously depended on a `DATABASE_URL` secret pointing at the demo TiDB,

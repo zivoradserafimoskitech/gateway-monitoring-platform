@@ -531,6 +531,20 @@ export const alarmBreachState = mysqlTable(
   (t) => [primaryKey({ columns: [t.ruleId, t.meterId] })],
 );
 
+// What each replica last saw of its own ingestion (api/lib/observability.ts).
+// The watchdog raises an alarm when NO replica is healthy, not when one is not.
+export const replicaHeartbeats = mysqlTable(
+  "replica_heartbeats",
+  {
+    holder: varchar("holder", { length: 128 }).notNull(),
+    component: varchar("component", { length: 32 }).notNull(),
+    ok: boolean("ok").notNull(),
+    detail: varchar("detail", { length: 500 }),
+    updatedAt: timestamp("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.holder, t.component] })],
+);
+
 // Single-writer leases (api/lib/leader.ts). Exactly one replica at a time may
 // run a loop that commands plant; a replica that dies stops renewing and
 // another takes over once the lease lapses.
@@ -1014,7 +1028,7 @@ export const apiRateBuckets = mysqlTable(
     // limit is spaced out evenly rather than let through in a clump each
     // minute.
     tokens: double("tokens").notNull(),
-    updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
     // Compare-and-set counter. The natural version would be updated_at, but
     // an equality test on a fractional timestamp depends on the driver
     // round-tripping milliseconds exactly, and a silent mismatch there would

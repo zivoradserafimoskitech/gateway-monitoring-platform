@@ -12,9 +12,9 @@ import { TimescaleTelemetryStore } from "./timescale-store";
 import type { TelemetryRow, TelemetryStore } from "./types";
 
 declare global {
-  // eslint-disable-next-line no-var
+   
   var __telemetryStore: TelemetryStore | undefined;
-  // eslint-disable-next-line no-var
+   
   var __telemetryWriter: BatchWriter | undefined;
 }
 

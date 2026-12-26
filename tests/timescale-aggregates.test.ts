@@ -18,6 +18,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { readFileSync } from "node:fs";
 import { Pool } from "pg";
+import { splitPostgres } from "../api/setup/statements";
 import { TimescaleTelemetryStore } from "../api/telemetry/timescale-store";
 import type { DailyReportRow, EnergyIntervalBucket, HistoryPoint } from "../api/telemetry/types";
 
@@ -33,23 +34,9 @@ const METER = 4242;
 const DAY0 = Date.UTC(2025, 0, 15);
 const H = 3_600_000;
 
-/** Apply a .sql file statement by statement. */
+/** Apply a .sql file the way scripts/db-setup.ts does, one statement at a time. */
 async function applyFile(pool: Pool, path: string) {
-  // Comments are stripped BEFORE splitting: both files contain commented-out
-  // statements that end in a semicolon, which would otherwise cut a real
-  // statement in half.
-  const sql = readFileSync(path, "utf8")
-    .split("\n")
-    .filter((l) => !l.trim().startsWith("--"))
-    .join("\n");
-  const statements = sql
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  // One statement per round trip on purpose: a multi-statement query string is
-  // wrapped in an implicit transaction, and refresh_continuous_aggregate()
-  // cannot run inside one.
-  for (const s of statements) await pool.query(s);
+  for (const s of splitPostgres(readFileSync(path, "utf8"))) await pool.query(s);
 }
 
 type Sample = { ts: Date; e: number; p: number; pf: number };
@@ -115,6 +102,13 @@ d("TimescaleDB continuous aggregates", () => {
   afterAll(async () => {
     await store?.close();
     await pool?.end();
+  });
+
+  it("returns meter ids as numbers, the way MySQL does", async () => {
+    // pg returns bigint as a string. Every caller looks rows up by numeric id,
+    // so "4242" matched nothing and site totals came back empty.
+    expect((await store.latest(METER))!.meterId).toBe(METER);
+    expect((await store.latestAll()).has(METER)).toBe(true);
   });
 
   it("materializes one aggregate row per hour", async () => {

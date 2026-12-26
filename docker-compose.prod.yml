@@ -1,143 +1,244 @@
-# Enertrek Cloud — production HA stack (v8/D6)
+# VoltTrade Cloud — production stack.
 #
-#   nginx       reverse proxy, least_conn over the two app replicas (:80 → :3000)
-#   app-1/app-2 this platform (API + web UI, MQTT ingestion, EMS/OTA/report loops)
-#   emqx1/emqx2 2-node EMQX static cluster the G30/C30 gateways connect to
-#               (dashboard :18083 on emqx1 only, localhost)
-#   timescale   time-series storage for telemetry
-#   mysql       metadata — replace with managed MySQL/TiDB via DATABASE_URL
-#               in real deployments (this service then becomes optional)
+#   sh deploy/init.sh                                  # once: .env and certificates
+#   docker compose -f docker-compose.prod.yml up -d --build
 #
-# HA notes:
-#   * WAL (telemetry write-ahead log) is PER-REPLICA local disk. NEVER put two
-#     replicas on a shared WAL volume — the log format is append/offset-based
-#     per process; two writers corrupt offsets and double-replay batches.
-#     wal-1/wal-2 are separate named volumes for exactly this reason.
-#   * MQTT ingestion is load-balanced across replicas via the shared
-#     subscription "$share/enertrek/#" (used automatically when MQTT_URL is
-#     set) — each telemetry message is delivered to exactly one replica.
-#   * Report scheduler dedups across replicas via a conditional UPDATE claim
-#     on report_schedules.last_run_at (see docs/ha.md).
+#   nginx        the only public service: web/API on 443, gateways on 8883 (MQTT
+#                over TLS), both balanced over two nodes
+#   app-1/app-2  API, web UI, ingestion, EMS / OTA / report loops
+#   migrate      prepares both databases and the first administrator, then exits;
+#                the apps wait for it
+#   emqx1/emqx2  2-node MQTT cluster; every client needs an account
+#                (deploy/emqx/acl.conf says what each may do)
+#   timescale    telemetry
+#   mysql        everything else — or set DATABASE_URL to a managed MySQL/TiDB
 #
-# Usage:
-#   docker compose -f docker-compose.prod.yml up -d
-#   docker compose -f docker-compose.prod.yml up -d --no-deps --build app-1   # rolling, one at a time
-#   docker compose -f docker-compose.prod.yml up -d --no-deps --build app-2
+# Rolling update, one replica at a time (schema changes are additive, so the old
+# version keeps working against the new schema):
+#   docker compose -f docker-compose.prod.yml build
+#   docker compose -f docker-compose.prod.yml run --rm migrate
+#   docker compose -f docker-compose.prod.yml up -d --no-deps --wait app-1
+#   docker compose -f docker-compose.prod.yml up -d --no-deps --wait app-2
+#
+# More: docs/ha.md
+name: volttrade
 
-x-app-base: &app-base
-  build: .
-  environment: &app-env
-    DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL (no default credentials allowed)}
-    TELEMETRY_STORE: timescale
-    TIMESCALE_URL: postgres://postgres:${TIMESCALE_PASSWORD:?set TIMESCALE_PASSWORD}@timescale:5432/telemetry
-    MQTT_URL: mqtt://emqx1:1883
-    MQTT_USERNAME: ${MQTT_USERNAME:-}
-    MQTT_PASSWORD: ${MQTT_PASSWORD:-}
-    TELEMETRY_FLUSH_MS: "1000"
-    TELEMETRY_BATCH_MAX: "1000"
-    # WAL dir must stay on replica-local storage — see header note.
-    TELEMETRY_WAL_DIR: /app/data/wal
-  depends_on:
-    - emqx1
-    - timescale
-    - mysql
+# Without a limit the access log of a busy fleet fills the disk that the
+# databases need.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-app: &app
+  image: ${APP_IMAGE:-volttrade-cloud:local}
+  build:
+    context: .
+    dockerfile: Dockerfile.server
   restart: unless-stopped
-  # Replica only joins the nginx pool once /readyz (DB + broker) is green.
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  environment: &app-env
+    DATABASE_URL: ${DATABASE_URL:-mysql://enertrek:${MYSQL_PASSWORD}@mysql:3306/enertrek}
+    TELEMETRY_STORE: timescale
+    TIMESCALE_URL: ${TIMESCALE_URL:-postgres://postgres:${TIMESCALE_PASSWORD}@timescale:5432/telemetry}
+    # Both nodes: when one is lost the app moves to the other.
+    MQTT_URL: mqtt://emqx1:1883,mqtt://emqx2:1883
+    MQTT_USERNAME: volttrade-platform
+    MQTT_PASSWORD: ${MQTT_PASSWORD:?run sh deploy/init.sh}
+    MQTT_DEFAULT_ORG_ID: ${MQTT_DEFAULT_ORG_ID:-}
+    # The address people use. Links in e-mails and SSO redirects are built from it.
+    PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL, e.g. https://cloud.example.com}
+    MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?run sh deploy/init.sh}
+    METRICS_TOKEN: ${METRICS_TOKEN:-}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    EMAIL_TRANSPORT: ${EMAIL_TRANSPORT:-}
+    SMTP_URL: ${SMTP_URL:-}
+    SMTP_HOST: ${SMTP_HOST:-}
+    SMTP_PORT: ${SMTP_PORT:-}
+    SMTP_USER: ${SMTP_USER:-}
+    SMTP_PASS: ${SMTP_PASS:-}
+    SMTP_FROM: ${SMTP_FROM:-}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    emqx1:
+      condition: service_healthy
+    emqx2:
+      condition: service_healthy
+
+x-emqx: &emqx
+  image: emqx/emqx:5.8
+  restart: unless-stopped
+  logging: *logging
+  entrypoint: ["/bin/sh", "/opt/platform/entrypoint.sh"]
+  environment: &emqx-env
+    MQTT_USERNAME: volttrade-platform
+    MQTT_PASSWORD: ${MQTT_PASSWORD:?run sh deploy/init.sh}
+    EMQX_DASHBOARD__DEFAULT_USERNAME: ${EMQX_ADMIN:-admin}
+    EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_ADMIN_PASSWORD:?run sh deploy/init.sh}
+    EMQX_NODE__COOKIE: ${EMQX_COOKIE:?run sh deploy/init.sh}
+    EMQX_CLUSTER__DISCOVERY_STRATEGY: static
+    # Erlang refuses host names without a dot, hence the network aliases below.
+    EMQX_CLUSTER__STATIC__SEEDS: "emqx1@emqx1.mqtt.internal,emqx2@emqx2.mqtt.internal"
+    # Accounts live in EMQX's own database. The platform's is created from the
+    # two variables above; add one per gateway (username = its UID).
+    EMQX_AUTHENTICATION__1__MECHANISM: password_based
+    EMQX_AUTHENTICATION__1__BACKEND: built_in_database
+    EMQX_AUTHENTICATION__1__USER_ID_TYPE: username
+    EMQX_AUTHENTICATION__1__PASSWORD_HASH_ALGORITHM__NAME: pbkdf2
+    EMQX_AUTHENTICATION__1__PASSWORD_HASH_ALGORITHM__MAC_FUN: sha256
+    EMQX_AUTHENTICATION__1__PASSWORD_HASH_ALGORITHM__ITERATIONS: "4096"
+    EMQX_AUTHENTICATION__1__BOOTSTRAP_FILE: /opt/emqx/data/platform-user.csv
+    EMQX_AUTHENTICATION__1__BOOTSTRAP_TYPE: plain
+    EMQX_AUTHORIZATION__NO_MATCH: deny
+    # nginx passes each gateway's real address on; the apps use 1883 directly.
+    EMQX_LISTENERS__TCP__EDGE__BIND: "1884"
+    EMQX_LISTENERS__TCP__EDGE__PROXY_PROTOCOL: "true"
+    # TLS ends at nginx, with the certificate from deploy/certs. EMQX's own TLS
+    # listeners would answer with the sample key that ships in its image.
+    EMQX_LISTENERS__SSL__DEFAULT__ENABLE: "false"
+    EMQX_LISTENERS__WSS__DEFAULT__ENABLE: "false"
+    EMQX_LISTENERS__WS__DEFAULT__ENABLE: "false"
   healthcheck:
-    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
     interval: 15s
-    timeout: 5s
-    retries: 6
-    start_period: 30s
+    timeout: 20s
+    retries: 8
+    start_period: 20s
 
 services:
   app-1:
-    <<: *app-base
-    volumes:
+    <<: *app
+    volumes: &app-volumes
+      # The write-ahead log is append/offset based per process: two replicas on
+      # one volume corrupt it. Reports and exports are write-once files, and a
+      # download may be answered by the replica that did not create them.
       - wal-1:/app/data/wal
-      - reports-1:/app/data/reports
+      - reports:/app/data/reports
+      - exports:/app/data/exports
 
   app-2:
-    <<: *app-base
+    <<: *app
     volumes:
       - wal-2:/app/data/wal
-      - reports-2:/app/data/reports
+      - reports:/app/data/reports
+      - exports:/app/data/exports
+
+  migrate:
+    <<: *app
+    command: ["node", "dist/db-setup.js"]
+    restart: "no"
+    environment:
+      <<: *app-env
+      ORG_NAME: ${ORG_NAME:-}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL, the first administrator}
+      ADMIN_NAME: ${ADMIN_NAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    healthcheck:
+      disable: true
+    depends_on:
+      mysql:
+        condition: service_healthy
+      timescale:
+        condition: service_healthy
 
   nginx:
     image: nginx:1.27-alpine
     ports:
       - "80:80"
-      - "443:443" # TLS termination (audit follow-up) — see deploy/nginx.conf
+      - "443:443"
+      - "8883:8883"
+      # Plain MQTT sends gateway passwords in the clear. It stays on this machine
+      # unless MQTT_PLAIN_BIND opens it — for a VPN or private APN address.
+      - "${MQTT_PLAIN_BIND:-127.0.0.1}:1883:1883"
     volumes:
       - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
-      # TLS certificates are provided by the operator at deploy time and are
-      # NOT committed to the repo — place fullchain.pem/privkey.pem in
-      # ./deploy/certs on the target host (read-only mount).
+      # fullchain.pem and privkey.pem. deploy/init.sh puts a self-signed pair
+      # here so that the stack starts; replace it with a real one.
       - ./deploy/certs:/etc/nginx/certs:ro
     depends_on:
       app-1:
         condition: service_healthy
       app-2:
         condition: service_healthy
+    logging: *logging
     restart: unless-stopped
 
   emqx1:
-    image: emqx/emqx:5.8
-    ports:
-      - "1883:1883"   # MQTT (gateways connect here — front with a TCP LB/TLS proxy for real HA)
-      - "8883:8883"   # MQTTS
-      - "127.0.0.1:18083:18083" # dashboard — emqx1 only, localhost; tunnel in, never expose publicly
-    environment: &emqx-env
-      EMQX_DASHBOARD__DEFAULT_USERNAME: ${EMQX_ADMIN:?set EMQX_ADMIN}
-      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_ADMIN_PASSWORD:?set EMQX_ADMIN_PASSWORD}
-      # Static 2-node cluster: shared cookie + explicit seed list.
-      EMQX_NODE__COOKIE: ${EMQX_COOKIE:?set EMQX_COOKIE (any shared secret string)}
-      EMQX_CLUSTER__DISCOVERY_STRATEGY: static
-      EMQX_CLUSTER__STATIC__SEEDS: "emqx1@emqx1,emqx2@emqx2"
-      EMQX_NODE__NAME: emqx1@emqx1
-    volumes:
-      - emqx1-data:/opt/emqx/data
-    restart: unless-stopped
-
-  emqx2:
-    image: emqx/emqx:5.8
+    <<: *emqx
     environment:
       <<: *emqx-env
-      EMQX_NODE__NAME: emqx2@emqx2
+      EMQX_NODE__NAME: emqx1@emqx1.mqtt.internal
+    ports:
+      - "127.0.0.1:18083:18083" # dashboard and API: this machine only
+    networks:
+      default:
+        aliases: [emqx1.mqtt.internal]
+    volumes:
+      - emqx1-data:/opt/emqx/data
+      - ./deploy/emqx/entrypoint.sh:/opt/platform/entrypoint.sh:ro
+      - ./deploy/emqx/acl.conf:/opt/emqx/etc/acl.conf:ro
+
+  emqx2:
+    <<: *emqx
+    environment:
+      <<: *emqx-env
+      EMQX_NODE__NAME: emqx2@emqx2.mqtt.internal
+    networks:
+      default:
+        aliases: [emqx2.mqtt.internal]
     volumes:
       - emqx2-data:/opt/emqx/data
-    restart: unless-stopped
+      - ./deploy/emqx/entrypoint.sh:/opt/platform/entrypoint.sh:ro
+      - ./deploy/emqx/acl.conf:/opt/emqx/etc/acl.conf:ro
 
   timescale:
-    image: timescale/timescaledb:2.17-pg16
+    image: timescale/timescaledb:2.17.2-pg16
     environment:
-      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:?set TIMESCALE_PASSWORD}
+      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:?run sh deploy/init.sh}
       POSTGRES_DB: telemetry
+    shm_size: 256m
     ports:
-      - "127.0.0.1:5433:5432"  # localhost only
+      - "127.0.0.1:5433:5432"
     volumes:
       - timescale-data:/var/lib/postgresql/data
-      - ./db/timescale/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      # Over TCP: during its first start the image runs a temporary server that
+      # only listens on the socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "telemetry"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging: *logging
     restart: unless-stopped
 
   mysql:
     image: mysql:8.4
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?run sh deploy/init.sh}
       MYSQL_DATABASE: enertrek
       MYSQL_USER: enertrek
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?run sh deploy/init.sh}
     ports:
-      - "127.0.0.1:3307:3306"  # localhost only
+      - "127.0.0.1:3307:3306"
     volumes:
       - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u enertrek -p\"$$MYSQL_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    logging: *logging
     restart: unless-stopped
 
 volumes:
   wal-1:
   wal-2:
-  reports-1:
-  reports-2:
+  reports:
+  exports:
   emqx1-data:
   emqx2-data:
   timescale-data:

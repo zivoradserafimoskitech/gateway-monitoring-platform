@@ -1,6 +1,7 @@
 import mysql from "mysql2/promise";
 import { drizzle } from "drizzle-orm/mysql2";
 import { env } from "../lib/env";
+import { mysqlOptions } from "../lib/mysql-url";
 import * as schema from "@db/schema";
 import * as relations from "@db/relations";
 
@@ -15,7 +16,7 @@ const fullSchema = { ...schema, ...relations };
 // UTC; SET time_zone='+00:00' pins the server session so wall↔epoch conversion
 // no longer depends on either host's timezone.
 export function createUtcPool(extra: mysql.PoolOptions = {}): mysql.Pool {
-  const pool = mysql.createPool({ uri: env.databaseUrl, timezone: "Z", ...extra });
+  const pool = mysql.createPool({ ...mysqlOptions(env.databaseUrl), ...extra });
   pool.on("connection", (conn) => {
     // pool 'connection' events surface the raw CALLBACK-style connection at
     // runtime despite the promise-pool typings — cast and use callback form.

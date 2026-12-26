@@ -10,7 +10,7 @@
 //     `telemetry_daily` stays available for ad-hoc/BI queries
 //
 // Activated by setting: TELEMETRY_STORE=timescale + TIMESCALE_URL=postgres://...
-import { Pool } from "pg";
+import { Pool, types as pgTypes } from "pg";
 import type {
   DailyReportOpts,
   DailyReportRow,
@@ -50,11 +50,34 @@ const COLS = [
   "values_json",
 ] as const;
 
+// pg hands bigint columns back as STRINGS, because a bigint may not fit a
+// JavaScript number. `meter_id` is one, and the callers look rows up by the
+// numeric id MySQL gave them: `byMeter.get(7)` finds nothing under "7", and
+// `row.meterId === meter.id` is never true. Everything keyed by meter — site
+// totals, report rows, EMS lookups — came back empty with this store and
+// worked with the MySQL one. Ids and counts are far below 2^53, so they are
+// parsed as numbers here, once, instead of at every call site.
+const INT8_OID = 20;
+export function parseInt8(value: string): number {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n)) throw new Error(`bigint ${value} does not fit a number`);
+  return n;
+}
+const poolTypes = {
+  getTypeParser: ((oid: number, format?: "text" | "binary") =>
+    oid === INT8_OID && format !== "binary"
+      ? parseInt8
+      : pgTypes.getTypeParser(oid, format as "text")) as typeof pgTypes.getTypeParser,
+};
+
 export class TimescaleTelemetryStore implements TelemetryStore {
   private pool: Pool;
 
   constructor(url: string) {
-    this.pool = new Pool({ connectionString: url, max: 10 });
+    this.pool = new Pool({ connectionString: url, max: 10, types: poolTypes });
+    // A dropped idle connection is reported on the pool. Without a listener
+    // that is an unhandled 'error' event, which ends the process.
+    this.pool.on("error", (e) => console.warn("[telemetry] idle Timescale connection lost:", e.message));
   }
 
   async writeBatch(rows: TelemetryRow[]): Promise<void> {

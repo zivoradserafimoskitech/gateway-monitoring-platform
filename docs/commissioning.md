@@ -5,16 +5,13 @@ match the app sidebar; script/env names match this repo.
 
 ## 0. Prerequisites
 
-- App running (`:3000`), embedded MQTT broker up (`:1883`, mqtts `:8883` if
-  certs exist — see `docs/tls.md`).
-- First admin: `npx tsx scripts/seed-admin.ts` (default password printed
-  once — **change it after first login** via Settings → change password).
-- Device profiles seeded: `npx tsx scripts/seed-profiles.ts` (meters, 20+
-  inverter brands, BESS). For SunSpec devices also
-  `npx tsx scripts/seed-sunspec.ts`.
-- Set hardening env for production: `API_TOKEN` + `VITE_API_TOKEN`,
-  `MQTT_USERNAME`/`MQTT_PASSWORD` (broker auth), and decide on
-  `MQTT_AUTO_PROVISION` (see step 2).
+- The stack is running: `README.md`, "Production". It created the device
+  profiles and the first administrator (`ADMIN_EMAIL`); a generated password is
+  in `docker compose -f docker-compose.prod.yml logs migrate`. Change it after
+  the first login.
+- The real certificate is in `deploy/certs`. Gateways check the same one on
+  port 8883.
+- Decide on `MQTT_AUTO_PROVISION` (step 2).
 
 ## 1. Create the site
 
@@ -31,6 +28,24 @@ Three ingestion paths — pick per device reachability:
 | **G30** (MQTT JSON) | gateway publishes parsed JSON | Gateways page → New gateway: **uid** (must match the gateway's published uid), name, model `G30`, assign site. Configure the gateway to mqtts://your-host:8883 with the pinned CA (`docs/tls.md`). |
 | **C30** (transparent Modbus RTU) | RS-485 meters/inverters behind the gateway | Same, model `C30`, transport `transparent`. Raw RTU frames ride `d2g/{uid}` up / `g2d/{uid}` down. |
 | **Direct TCP** (no gateway) | inverter/BESS with LAN dongle, port 502 reachable | Skip gateway creation — the Modbus TCP poller talks to the device directly. |
+
+**Broker account.** The broker refuses anonymous clients, and an account may
+only publish under its own UID and read its own commands
+(`deploy/emqx/acl.conf`). Create one per gateway, with the gateway's UID as the
+username — in the EMQX dashboard (Access Control → Authentication → Users), or:
+
+```bash
+API=http://127.0.0.1:18083/api/v5
+TOKEN=$(curl -s $API/login -H 'content-type: application/json' \
+  -d "{\"username\":\"admin\",\"password\":\"$EMQX_ADMIN_PASSWORD\"}" | sed 's/.*"token":"\([^"]*\).*/\1/')
+curl "$API/authentication/password_based%3Abuilt_in_database/users" \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"user_id":"867156067806820","password":"…"}'
+```
+
+Enter the UID as username, the password, and `your-host:8883` with TLS in the
+gateway. The dashboard listens on the server itself only; reach it through an
+SSH tunnel (`ssh -L 18083:127.0.0.1:18083 server`).
 
 **Zero-touch onboarding:** with default env, an unknown gateway that
 publishes to the broker is auto-provisioned (model inferred from the topic).

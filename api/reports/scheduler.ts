@@ -19,7 +19,7 @@ import type { ReportSchedule } from "@db/schema";
 import { localDayRanges, tzOffsetMs } from "../lib/tz";
 import { queryEnergyReport } from "./energy-query";
 import { generateReportFile } from "./generate";
-import { sendMail } from "../lib/mailer";
+import { MailNotConfiguredError, sendMail } from "../lib/mailer";
 import { captureError, guarded } from "../lib/error-reporting";
 
 const TICK_MIN = parseInt(process.env.REPORT_TICK_MIN || "5", 10);
@@ -163,6 +163,8 @@ export async function runSchedule(s: ReportSchedule, opts: { current: boolean })
   const recipients = Array.isArray(s.recipients) ? (s.recipients as string[]).filter((r) => typeof r === "string" && r.includes("@")) : [];
   let transport = "none (no recipients)";
   if (recipients.length > 0) {
+    // The report exists either way; without a mail server it is a file to be
+    // downloaded, and the result says so instead of claiming a delivery.
     const res = await sendMail({
       to: recipients,
       subject: `[VoltTrade] ${s.name} — energy report ${period.label}`,
@@ -172,6 +174,9 @@ export async function runSchedule(s: ReportSchedule, opts: { current: boolean })
         `Totals: import ${report.totalImportKwh} kWh, export ${report.totalExportKwh} kWh across ${report.meters.length} device(s).\n` +
         `File: ${file.path}`,
       attachments: [{ filename: file.filename, content: fs.readFileSync(file.path) }],
+    }).catch((e: unknown) => {
+      if (e instanceof MailNotConfiguredError) return { transport: "not sent (email is not configured)" };
+      throw e;
     });
     transport = res.transport;
   }

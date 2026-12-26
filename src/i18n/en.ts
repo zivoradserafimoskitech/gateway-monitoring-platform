@@ -105,6 +105,8 @@ export const en = {
     lastHour: "Last hour",
     last7d: "Last 7 days",
     mqttConnected: "MQTT connected",
+    mqttDisconnected: "MQTT disconnected",
+    mqttNotReceiving: "MQTT connected, but the broker refused the subscription",
     mqttEmbedded: "embedded broker",
     mqttExternal: "external broker",
     messagesIn: "messages received",

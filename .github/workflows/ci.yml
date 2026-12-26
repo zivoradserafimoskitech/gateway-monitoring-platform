@@ -12,12 +12,14 @@
 #      (--omit=dev): hard fails on any high/critical that actually ships. A
 #      second, non-blocking step reports dev-only advisories.
 #
-# Timescale job: brings up a real TimescaleDB service container, applies
-# db/timescale/*.sql to it and checks that reports answered from the continuous
+# Databases job: brings up a real MySQL and a real TimescaleDB, creates both
+# schemas the way production does (scripts/db-setup.ts), and checks that a new
+# database equals a migrated one and that reports answered from the continuous
 # aggregate match the ones answered from raw rows.
 #
-# E2E (Playwright) job: manual (workflow_dispatch) only — see the e2e job
-# comment and docs/ci.md for why it cannot run on GitHub-hosted runners.
+# Images job: builds the production image and validates the compose stack.
+#
+# E2E (Playwright) job: manual (workflow_dispatch) only — see docs/ci.md.
 name: CI
 
 on:
@@ -51,7 +53,7 @@ jobs:
         run: |
           bad=$(grep -o '"resolved": "https\?://[^/"]*' package-lock.json \
                 | sed 's/.*:\/\///' | sort -u \
-                | grep -v -e '^registry\.npmjs\.org$' -e '^registry\.yarnpkg\.com$' || true)
+                | grep -v -e '^registry\.npmjs\.org$' || true)
           if [ -n "$bad" ]; then
             echo "package-lock.json resolves tarballs from non-public host(s):"
             echo "$bad"
@@ -65,6 +67,9 @@ jobs:
 
       - name: Typecheck
         run: npm run check
+
+      - name: Schema snapshot matches db/schema.ts
+        run: npm run db:snapshot -- --check
 
       - name: Lint
         run: npm run lint
@@ -146,37 +151,50 @@ jobs:
       #     npx tsx scripts/cleanup-scale.ts     # always clean up afterwards
       # ---------------------------------------------------------------------
 
-  timescale:
-    name: TimescaleDB aggregates (integration)
-    # The Timescale store answers reports older than the 90-day raw retention
-    # out of a continuous aggregate. Nothing else in the repository can tell
-    # whether db/timescale/*.sql is even valid SQL, let alone whether the
-    # aggregate's delta/reset reconstruction agrees with the window-function
-    # math over raw rows — so this job brings up a real TimescaleDB, applies
-    # the files to it and compares the two answers.
+  databases:
+    name: Real databases (schema setup, aggregates)
+    # Nothing in the quality job talks to a database, so nothing there can tell
+    # whether the SQL files are valid, whether a database created from the
+    # snapshot equals one that went through every migration, or whether the
+    # Timescale aggregate agrees with the window-function math over raw rows.
     #
-    # Cheap enough to run on every push: one container, one small fixture.
+    # Cheap enough to run on every push: two containers, small fixtures.
     runs-on: ubuntu-latest
 
     services:
       timescale:
-        image: timescale/timescaledb:latest-pg16
+        # The version docker-compose.prod.yml runs.
+        image: timescale/timescaledb:2.17.2-pg16
         env:
           POSTGRES_PASSWORD: timescale
           POSTGRES_DB: telemetry_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d telemetry_test"
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d telemetry_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: app
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptest"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
 
     env:
-      # Disposable container, disposable credentials.
+      # Disposable containers, disposable credentials. *_REQUIRED turns the
+      # suites' self-skip into a failure (see the test files).
       TIMESCALE_TEST_URL: postgres://postgres:timescale@127.0.0.1:5432/telemetry_test
-      # Turns the suite's self-skip into a hard failure (see the test file).
       TIMESCALE_REQUIRED: "1"
+      MYSQL_TEST_URL: mysql://root:test@127.0.0.1:3306/app
+      MYSQL_REQUIRED: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -189,8 +207,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Timescale aggregate tests
+      - name: MySQL schema (new, migrated, interrupted)
+        run: npx vitest run tests/db-setup.test.ts --reporter=verbose
+
+      - name: Telemetry schema
+        run: npx vitest run tests/timescale-setup.test.ts --reporter=verbose
+
+      - name: Timescale aggregates
         run: npx vitest run tests/timescale-aggregates.test.ts --reporter=verbose
+
+  images:
+    name: Production image and compose stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare .env and a test certificate
+        run: sh deploy/init.sh
+      - name: Compose file is valid
+        run: docker compose -f docker-compose.prod.yml config -q
+      - name: Start the whole stack from nothing
+        # The databases, the setup step, both brokers, both replicas and the
+        # proxy; --wait fails when any of them does not become healthy.
+        run: docker compose -f docker-compose.prod.yml up -d --build --wait --wait-timeout 300
+      - name: It answers through the proxy
+        run: |
+          curl -fsk https://127.0.0.1/healthz
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/metrics)" = 404
+          docker compose -f docker-compose.prod.yml exec -T app-1 node -e \
+            "fetch('http://127.0.0.1:3000/readyz').then(r=>r.json()).then(b=>{console.log(b);process.exit(b.status==='ready'?0:1)})"
+      - name: Logs
+        if: failure()
+        run: docker compose -f docker-compose.prod.yml logs --tail 100
 
   e2e:
     name: Playwright E2E (login, RBAC)
@@ -210,7 +257,7 @@ jobs:
 
     services:
       mysql:
-        image: mysql:8
+        image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: e2e
           MYSQL_DATABASE: volttrade_e2e
@@ -241,23 +288,8 @@ jobs:
       - name: Install Playwright chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Create the schema
-        # Same path the demo image uses: snapshot db/schema.ts to SQL and apply
-        # it to an empty database. drizzle-kit migrate is not usable here — its
-        # journal stops at index 13 (see scripts/apply-migrations.ts).
-        run: |
-          npx drizzle-kit generate --config drizzle.demo.config.ts
-          for f in db/demo-schema/*.sql; do
-            echo "applying $f"
-            # drizzle separates statements with `--> statement-breakpoint`.
-            # MySQL only treats `--` as a comment when the next character is
-            # whitespace, so `-->` reaches the parser as a syntax error. The
-            # statements are already semicolon-terminated, so the marker lines
-            # can simply be dropped. (scripts/apply-migrations.ts splits on the
-            # same marker, for the same reason.)
-            grep -v -e '--> statement-breakpoint' "$f" \
-              | mysql -h 127.0.0.1 -P 3306 -uroot -pe2e volttrade_e2e
-          done
+      - name: Create the schema and the device profiles
+        run: npm run db:setup
 
       - name: Seed the accounts the specs use
         run: npx tsx scripts/seed-e2e-users.ts

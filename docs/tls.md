@@ -30,21 +30,30 @@ plaintext 1883 unaffected.
 
 ### Production
 
-Use CA-issued certificates (Let's Encrypt or your internal CA) and point
-`MQTT_TLS_KEY`/`MQTT_TLS_CERT` at them. Disable the plaintext listener for
-untrusted networks by firewalling 1883 (or `MQTT_BIND_HOST=127.0.0.1` if only
-the platform itself uses plaintext locally) — the platform's own client
-connects to `mqtt://127.0.0.1:1883` internally and does not need TLS on-loopback.
+`docker-compose.prod.yml` ends TLS at nginx, with one certificate for the web
+application (443) and the gateways (8883): `deploy/certs/fullchain.pem` and
+`deploy/certs/privkey.pem`. `deploy/init.sh` creates a self-signed pair so that
+the stack starts; replace it. After a renewal:
 
-Combine with `MQTT_USERNAME`/`MQTT_PASSWORD` (already enforced by the broker
-when set): TLS protects the channel, credentials authenticate the client.
+```bash
+docker compose -f docker-compose.prod.yml exec nginx nginx -s reload
+```
+
+nginx passes the gateway's address on to EMQX (PROXY protocol), so the broker's
+logs show the gateway, not the proxy. Plain MQTT on 1883 is published on the
+server itself only; `MQTT_PLAIN_BIND` opens it on another address, meant for a
+VPN or a private APN, because it carries gateway passwords in the clear.
+
+TLS protects the channel; the account of each gateway (`docs/commissioning.md`)
+says who it is and limits it to its own topics.
 
 ### External broker
 
-If `MQTT_URL` is set (managed broker), TLS is broker-side; use an `mqtts://`
-URL and the platform client negotiates TLS automatically.
+With `MQTT_URL` pointing at a managed broker, use an `mqtts://` URL. It must
+allow the platform's account to subscribe to `$share/enertrek/#` — `/readyz`
+and `enertrek_mqtt_subscribed` say whether it does.
 
-## 2. HTTPS for the web app (Caddy)
+## 2. HTTPS for the web app without the compose stack (Caddy)
 
 Terminate TLS at a reverse proxy in front of the app (`:3000`). Sample
 `Caddyfile`:

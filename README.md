@@ -39,55 +39,69 @@ severity-ordered review of known gaps is in `ARCHITECTURE_REVIEW.md`.
 ```bash
 npm ci
 cp .env.example .env          # then fill in DATABASE_URL at minimum
-npm run db:push               # create the schema in an EMPTY database
-npx tsx db/seed.ts            # bootstrap admin user + device profile library
+npm run db:setup              # schema, device profiles, first administrator
 npm run broker &              # local MQTT broker
 npm run simulator &           # synthetic device traffic (optional)
-npm run dev                   # http://localhost:5173
+npm run dev                   # http://localhost:3000
 ```
 
-The seed prints the bootstrap admin address and a default password. Change it
-immediately after the first login.
+`db:setup` prints the administrator's generated password once, unless
+`ADMIN_PASSWORD` is set.
+
+## Production
+
+```bash
+sh deploy/init.sh             # .env with random secrets, self-signed certificate
+# edit .env: PUBLIC_URL, ADMIN_EMAIL, mail; put the real certificate in deploy/certs
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+That starts nginx (443 for people, 8883 for gateways), two application
+replicas, a two-node EMQX cluster, TimescaleDB and MySQL, in the right order.
+`docs/ha.md` describes updates, failover and monitoring; `docs/commissioning.md`
+how to connect the first gateway.
 
 ## Try it without a database
 
 The root `Dockerfile` builds an all-in-one demo image that boots an embedded
-MariaDB, an MQTT broker, device simulators and a demo seed:
+MariaDB, an MQTT broker, device simulators and sample data:
 
 ```bash
 docker build -t volttrade-demo .
-docker run -p 3000:3000 volttrade-demo
+docker run -p 3000:3000 volttrade-demo     # admin@enertrek.local / admin1234
 ```
 
-Production uses `Dockerfile.server` against an external `DATABASE_URL`; the
-demo image is not a production artifact.
+It is not a production artifact.
 
 ## Database setup
 
-Two distinct paths — do not mix them:
+One command, for every state a database can be in:
 
-- **A brand-new database** gets the full schema from `db/schema.ts`, via
-  `npm run db:push` (development) or the generated snapshot the demo image
-  builds with `drizzle-kit generate`.
-- **An existing database** gets incremental changes from `db/migrations/*.sql`,
-  applied in filename order by:
+```bash
+npm run db:setup -- --dry-run   # say what would change
+npm run db:setup                # do it
+```
 
-  ```bash
-  npx tsx scripts/apply-migrations.ts --dry-run   # list what is pending
-  npx tsx scripts/apply-migrations.ts             # apply it
-  ```
+- An empty database gets the full schema from `db/snapshot/schema.sql`.
+- An existing one gets the files of `db/migrations` it does not have yet, each
+  recorded with a checksum in `schema_migrations`. It refuses to continue when
+  an applied file has been edited, or when the database holds somebody else's
+  tables.
+- With `TIMESCALE_URL` set, `db/timescale/*.sql` is applied the same way.
+- Missing device profiles are added; existing ones are never overwritten.
+- When there is no user at all, the first administrator is created.
 
-  The runner records each file with a checksum in a `schema_migrations` table,
-  applies each one exactly once, and refuses to continue if an already-applied
-  migration has been edited. Write a NEW migration instead of changing an
-  applied one.
+It is safe to repeat and to start from several containers at once (it takes a
+database lock). In production it is `node dist/db-setup.js`, the compose
+service `migrate`. How to change the schema: `db/migrations/README.md`.
 
-`drizzle-kit migrate` is not the supported path: its journal
-(`db/migrations/meta/_journal.json`) stops at index 13, while every migration
-from 0014 on is hand-written SQL that the journal does not describe.
+`npm run db:setup -- --promote-admin` turns the account `ADMIN_EMAIL` into a
+platform administrator — for installations created before that role existed.
 
-Timescale schema changes go in `db/timescale/001_init.sql`, which is
-idempotent.
+A MySQL server reached over a network without TLS now needs an explicit
+choice, because the driver no longer sends a password that could be read on
+the way: append `?ssl={"rejectUnauthorized":true}` to `DATABASE_URL`, or, on a
+network you trust, `?allowPublicKeyRetrieval=true`.
 
 ## Environment variables
 
@@ -109,7 +123,9 @@ that change behaviour most:
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` | Vite dev server with the API mounted |
-| `npm run build` | Frontend bundle plus the bundled API entry point |
+| `npm run build` | Frontend bundle, `dist/boot.js` and `dist/db-setup.js` |
+| `npm run db:setup` | Bring the databases up to date (see above) |
+| `npm run db:snapshot` | Regenerate `db/snapshot/schema.sql` after a schema change |
 | `npm start` | Run the built server |
 | `npm run check` | TypeScript project build (`tsc -b`) |
 | `npm run lint` | ESLint |
@@ -124,11 +140,7 @@ high or critical advisory.
 
 ## Operational notes
 
-- **Schema changes:** edit `db/schema.ts` first — it is the source of truth —
-  then add a matching `db/migrations/NNNN_name.sql` and apply it with
-  `npx tsx scripts/apply-migrations.ts` (see "Database setup" above). Both the
-  model change and the migration must land in the same commit; a schema change
-  without a committed migration leaves deployed databases with no upgrade path.
+- **Schema changes:** see `db/migrations/README.md`.
 - **Tests (v5 #23):** `npm test` (vitest, `tests/`) — codec offset/stride,
   CSV formula-injection guard, poller backoff/transport classification,
   offline thresholds, G30 unit-hint normalization. E2E harnesses:

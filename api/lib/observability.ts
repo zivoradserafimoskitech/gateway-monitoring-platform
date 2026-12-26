@@ -2,17 +2,40 @@
 // middleware, and a platform watchdog that raises (and auto-resolves) alarms
 // when ingestion itself is unhealthy (MQTT disconnected, poller stalled).
 // Watchdog alarms flow through the normal C2 notification path.
-import { sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { alarms } from "@db/schema";
+import { alarms, replicaHeartbeats } from "@db/schema";
 import { getTelemetryStats } from "../telemetry";
 import { getMqttStatus } from "../mqtt/service";
 import { getPollerStatus } from "../poller/service";
 import { isDuplicateKey } from "../mqtt/handlers";
-import { notifyAlarmBreach } from "../alarms/notify";
+import { notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
+import { HOLDER_ID } from "./leader";
+import { loopStates } from "./loops";
 
 const bootAt = Date.now();
 const http = { total: 0, errors: 0, byPath: new Map<string, number>() };
+
+/** Does the metadata database answer? Never throws, never waits long. */
+export async function databaseAnswers(timeoutMs = 3000): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      getDb().execute(sql`SELECT 1`),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs} ms`)), timeoutMs);
+      }),
+    ]);
+    return true;
+  } catch (err) {
+    // Audit P1-6: driver messages can name hosts and users, and the callers of
+    // this answer unauthenticated requests — details go to the log only.
+    console.error("[db] check failed:", err instanceof Error ? err.message : err);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ─── Wave 4 / C30 counters (hand-rolled, labeled) ───────────────────────────
 // c30_frames_undecodable_total{reason}: C30 frames dropped because they could
@@ -49,11 +72,42 @@ export function getTelemetryRejectionStats(): Record<string, { rejected: number;
   return out;
 }
 
-export function httpRequestDone(method: string, path: string, status: number, ms: number, reqId: string): void {
+const MAX_PATH_LABELS = 500;
+
+/**
+ * The path as it may appear in a metric label or a log line.
+ *
+ * Raw paths made two problems: every id and every tRPC batch combination
+ * became its own time series, kept in memory for the life of the process, and
+ * /api/exports/<token> put a working download credential into both the log and
+ * the unauthenticated /metrics page.
+ */
+export function safePath(path: string): string {
+  return path
+    .split("?")[0]
+    .replace(/^(\/api\/exports\/).+$/, "$1:token")
+    .replace(/\/\d+(?=\/|$)/g, "/:id");
+}
+
+function pathLabels(method: string, path: string, status: number): string[] {
+  if (status === 404) return [`${method} (not found)`];
+  const p = safePath(path);
+  const batch = /^\/api\/trpc\/(.+)$/.exec(p);
+  if (!batch) return [`${method} ${p}`];
+  // One request can carry many procedure calls; each counts for itself.
+  return [...new Set(batch[1].split(","))]
+    .filter((name) => /^[A-Za-z]+(\.[A-Za-z0-9]+)+$/.test(name))
+    .map((name) => `${method} /api/trpc/${name}`);
+}
+
+export function httpRequestDone(method: string, rawPath: string, status: number, ms: number, reqId: string): void {
   http.total++;
   if (status >= 500) http.errors++;
-  const key = `${method} ${path.split("?")[0]}`;
-  http.byPath.set(key, (http.byPath.get(key) ?? 0) + 1);
+  for (const label of pathLabels(method, rawPath, status)) {
+    const key = http.byPath.has(label) || http.byPath.size < MAX_PATH_LABELS ? label : `${method} (other)`;
+    http.byPath.set(key, (http.byPath.get(key) ?? 0) + 1);
+  }
+  const path = safePath(rawPath);
   if (status >= 500 || ms > 2000) {
     console.warn(`[http] ${reqId} ${method} ${path} ${status} ${ms}ms`);
   } else {
@@ -63,24 +117,43 @@ export function httpRequestDone(method: string, path: string, status: number, ms
 
 const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 
+interface InventoryCounts {
+  activeAlarms: number;
+  gatewaysOnline: number;
+  gatewaysOffline: number;
+  meters: number;
+}
+
+async function inventoryCounts(): Promise<InventoryCounts | null> {
+  // The scrape matters most while the database is down, and used to fail with
+  // it: the page then holds everything the process itself knows, plus db_up 0.
+  if (!(await databaseAnswers())) return null;
+  try {
+    const db = getDb();
+    const one = async <T>(q: ReturnType<typeof sql>): Promise<T | undefined> =>
+      ((await db.execute(q)) as unknown as [T[]])[0][0];
+    const alarmRow = await one<{ n: number }>(sql`select count(*) as n from alarms where status = 'active'`);
+    const gwRow = await one<{ online: number | null; offline: number | null }>(
+      sql`select sum(status = 'online') as online, sum(status != 'online') as offline from gateways`,
+    );
+    const meterRow = await one<{ n: number }>(sql`select count(*) as n from meters`);
+    return {
+      activeAlarms: Number(alarmRow?.n ?? 0),
+      gatewaysOnline: Number(gwRow?.online ?? 0),
+      gatewaysOffline: Number(gwRow?.offline ?? 0),
+      meters: Number(meterRow?.n ?? 0),
+    };
+  } catch (err) {
+    console.error("[metrics] inventory query failed:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function metricsText(): Promise<string> {
-  const db = getDb();
   const tel = getTelemetryStats();
   const mqtt = getMqttStatus();
   const poller = getPollerStatus();
-  const [alarmRow] = (
-    (await db.execute(sql`select count(*) as n from alarms where status = 'active'`)) as unknown as [
-      { n: number }[],
-    ]
-  )[0];
-  const [gwRow] = (
-    (await db.execute(
-      sql`select sum(status = 'online') as online, sum(status != 'online') as offline from gateways`,
-    )) as unknown as [{ online: number | null; offline: number | null }[]]
-  )[0];
-  const [meterRow] = (
-    (await db.execute(sql`select count(*) as n from meters`)) as unknown as [{ n: number }[]]
-  )[0];
+  const inventory = await inventoryCounts();
   const pollerPolls = poller.devices.reduce((n, d) => n + d.polls, 0);
   const pollerFailures = poller.devices.reduce((n, d) => n + d.failures, 0);
   const lastOkAges = poller.devices
@@ -94,11 +167,17 @@ export async function metricsText(): Promise<string> {
     "# HELP enertrek_mqtt_connected MQTT client connection state (1=connected)",
     "# TYPE enertrek_mqtt_connected gauge",
     `enertrek_mqtt_connected ${mqtt.running && mqtt.connected ? 1 : 0}`,
+    "# HELP enertrek_mqtt_subscribed Whether the broker accepted a telemetry subscription (0 = connected but receiving nothing)",
+    "# TYPE enertrek_mqtt_subscribed gauge",
+    `enertrek_mqtt_subscribed ${mqtt.running && mqtt.subscribed ? 1 : 0}`,
+    "# HELP enertrek_db_up Whether the metadata database answers",
+    "# TYPE enertrek_db_up gauge",
+    `enertrek_db_up ${inventory ? 1 : 0}`,
     // v8/D6: broker topology — 1 when MQTT_URL points at an external broker (HA
     // mode, shared subscription), 0 for the local embedded-dev broker.
     "# HELP enertrek_mqtt_external_broker MQTT broker topology (1=external via MQTT_URL, 0=local embedded-dev)",
     "# TYPE enertrek_mqtt_external_broker gauge",
-    `enertrek_mqtt_external_broker ${mqtt.externalBroker ? 1 : 0}`,
+    `enertrek_mqtt_external_broker ${process.env.MQTT_URL ? 1 : 0}`,
     "# HELP enertrek_mqtt_messages_in_total MQTT telemetry messages received",
     "# TYPE enertrek_mqtt_messages_in_total counter",
     `enertrek_mqtt_messages_in_total ${mqtt.running ? (mqtt.messagesIn ?? 0) : 0}`,
@@ -130,17 +209,24 @@ export async function metricsText(): Promise<string> {
     "# TYPE enertrek_poller_last_success_age_seconds gauge",
   ];
   if (lastOkAges.length > 0) lines.push(`enertrek_poller_last_success_age_seconds ${Math.min(...lastOkAges)}`);
+  if (inventory) {
+    lines.push(
+      "# HELP enertrek_alarms_active Currently active alarms",
+      "# TYPE enertrek_alarms_active gauge",
+      `enertrek_alarms_active ${inventory.activeAlarms}`,
+      "# HELP enertrek_gateways Gateways by liveness",
+      "# TYPE enertrek_gateways gauge",
+      `enertrek_gateways{state="online"} ${inventory.gatewaysOnline}`,
+      `enertrek_gateways{state="offline"} ${inventory.gatewaysOffline}`,
+      "# HELP enertrek_meters_total Registered meters/devices",
+      "# TYPE enertrek_meters_total gauge",
+      `enertrek_meters_total ${inventory.meters}`,
+    );
+  }
   lines.push(
-    "# HELP enertrek_alarms_active Currently active alarms",
-    "# TYPE enertrek_alarms_active gauge",
-    `enertrek_alarms_active ${Number(alarmRow?.n ?? 0)}`,
-    "# HELP enertrek_gateways Gateways by liveness",
-    "# TYPE enertrek_gateways gauge",
-    `enertrek_gateways{state="online"} ${Number(gwRow?.online ?? 0)}`,
-    `enertrek_gateways{state="offline"} ${Number(gwRow?.offline ?? 0)}`,
-    "# HELP enertrek_meters_total Registered meters/devices",
-    "# TYPE enertrek_meters_total gauge",
-    `enertrek_meters_total ${Number(meterRow?.n ?? 0)}`,
+    "# HELP enertrek_loop_started Background loops that started on this replica (0 = failed, being retried)",
+    "# TYPE enertrek_loop_started gauge",
+    ...loopStates().map((l) => `enertrek_loop_started{loop="${esc(l.name)}"} ${l.started ? 1 : 0}`),
     "# HELP enertrek_http_requests_total API requests handled",
     "# TYPE enertrek_http_requests_total counter",
     `enertrek_http_requests_total ${http.total}`,
@@ -173,11 +259,67 @@ const POLLER_STALL_MS = 5 * 60_000;
 const WATCHDOG_METRICS = {
   mqtt: "platformWatchdogMqtt",
   poller: "platformWatchdogPoller",
+  loops: "platformWatchdogLoops",
 } as const;
+type Component = keyof typeof WATCHDOG_METRICS;
 
-async function setWatchdogCondition(metric: string, active: boolean, message: string): Promise<void> {
+/** A replica that has not reported for this long no longer counts. */
+const HEARTBEAT_FRESH_MS = 3 * 60_000;
+
+export interface Heartbeat {
+  component: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+/**
+ * Is a component down for the INSTALLATION? Only when every replica that
+ * reported it says so. Ingestion is shared, so one healthy replica carries it;
+ * and a component nobody reports (no polled devices) is not a failure.
+ */
+export function componentDown(beats: Heartbeat[], component: string): Heartbeat | null {
+  const mine = beats.filter((b) => b.component === component);
+  return mine.length > 0 && mine.every((b) => !b.ok) ? mine[0] : null;
+}
+
+/** What this replica knows about itself. A component it does not run is absent. */
+function ownBeats(): Heartbeat[] {
+  const mqtt = getMqttStatus();
+  const receiving = mqtt.running && mqtt.subscribed;
+  const why = !mqtt.running ? "not running" : !mqtt.connected ? "disconnected" : "connected but not subscribed";
+  const beats: Heartbeat[] = [
+    {
+      component: "mqtt",
+      ok: receiving,
+      detail: receiving ? null : `MQTT ingestion is ${why}${mqtt.running && mqtt.lastError ? ` (${mqtt.lastError})` : ""}`,
+    },
+  ];
+  const failed = loopStates().filter((l) => !l.started);
+  beats.push({
+    component: "loops",
+    ok: failed.length === 0,
+    detail: failed.length > 0 ? `background work did not start: ${failed.map((l) => l.name).join(", ")}` : null,
+  });
+  // Poller: devices configured but no successful poll in 5 minutes (and the
+  // poller has actually tried — don't fire on a freshly added device). Only
+  // the replica holding the poller lease has devices to report.
+  const { devices } = getPollerStatus();
+  const attempts = devices.reduce((n, d) => n + d.polls + d.failures, 0);
+  if (attempts > 0) {
+    const newestOk = Math.max(0, ...devices.map((d) => (d.lastOkAt ? new Date(d.lastOkAt).getTime() : 0)));
+    const stalled = Date.now() - Math.max(newestOk, bootAt) > POLLER_STALL_MS;
+    beats.push({
+      component: "poller",
+      ok: !stalled,
+      detail: stalled ? `${devices.length} Modbus device(s) configured but no successful poll in the last 5 minutes` : null,
+    });
+  }
+  return beats;
+}
+
+async function setWatchdogCondition(metric: string, down: Heartbeat | null): Promise<void> {
   const db = getDb();
-  if (active) {
+  if (down) {
     try {
       const inserted = await db
         .insert(alarms)
@@ -187,7 +329,7 @@ async function setWatchdogCondition(metric: string, active: boolean, message: st
           gatewayId: null,
           metric,
           severity: "critical",
-          message,
+          message: `Platform watchdog: ${down.detail ?? "failing"}`.slice(0, 500),
           status: "active",
           triggeredAt: new Date(),
         })
@@ -196,46 +338,42 @@ async function setWatchdogCondition(metric: string, active: boolean, message: st
     } catch (err) {
       if (!isDuplicateKey(err)) throw err; // already active — dedup key did its job
     }
-  } else {
-    // Auto-resolve any active/acknowledged watchdog alarm for this metric.
-    await db.execute(sql`
-      update alarms set status = 'resolved', resolved_at = now()
-      where metric = ${metric} and status in ('active','acknowledged')`);
+    return;
+  }
+  const open = await db
+    .select({ id: alarms.id })
+    .from(alarms)
+    .where(and(eq(alarms.metric, metric), inArray(alarms.status, ["active", "acknowledged"])));
+  for (const { id } of open) {
+    const res = await db
+      .update(alarms)
+      .set({ status: "resolved", resolvedAt: new Date() })
+      .where(and(eq(alarms.id, id), inArray(alarms.status, ["active", "acknowledged"])));
+    // Only the replica whose update changed the row tells people it is over.
+    if (Number((res[0] as { affectedRows?: number }).affectedRows ?? 0) > 0) void notifyAlarmResolved(id);
   }
 }
 
 // Exported for the C9 probe (scripts/probe-v7-observability.ts).
 export async function watchdogTick(): Promise<void> {
   if (Date.now() - bootAt < STARTUP_GRACE_MS) return;
-  // MQTT: service running but broker connection down.
-  const mqtt = getMqttStatus();
-  const mqttDown = !mqtt.running || !mqtt.connected;
-  await setWatchdogCondition(
-    WATCHDOG_METRICS.mqtt,
-    mqttDown,
-    mqttDown
-      ? `Platform watchdog: MQTT ingestion is ${mqtt.running ? "disconnected" : "not running"}${mqtt.running && mqtt.lastError ? ` (${mqtt.lastError})` : ""}`
-      : "",
-  );
-  // Poller: devices configured but no successful poll in 5 minutes (and the
-  // poller has actually tried — don't fire on a freshly added device).
-  const poller = getPollerStatus();
-  const attempts = poller.devices.reduce((n, d) => n + d.polls + d.failures, 0);
-  const successes = poller.devices.reduce((n, d) => n + d.polls, 0);
-  const newestOk = poller.devices
-    .map((d) => (d.lastOkAt ? new Date(d.lastOkAt as unknown as string).getTime() : 0))
-    .reduce((a, b) => Math.max(a, b), 0);
-  const stalled =
-    poller.devices.length > 0 &&
-    attempts > 0 &&
-    (successes === 0 ? Date.now() - bootAt > POLLER_STALL_MS : Date.now() - newestOk > POLLER_STALL_MS);
-  await setWatchdogCondition(
-    WATCHDOG_METRICS.poller,
-    stalled,
-    stalled
-      ? `Platform watchdog: ${poller.devices.length} Modbus device(s) configured but no successful poll in the last 5 minutes`
-      : "",
-  );
+  const db = getDb();
+  const now = new Date();
+  for (const b of ownBeats()) {
+    const row = { ok: b.ok, detail: b.detail?.slice(0, 500) ?? null, updatedAt: now };
+    await db
+      .insert(replicaHeartbeats)
+      .values({ holder: HOLDER_ID, component: b.component, ...row })
+      .onDuplicateKeyUpdate({ set: row });
+  }
+  await db.delete(replicaHeartbeats).where(lt(replicaHeartbeats.updatedAt, new Date(now.getTime() - 10 * HEARTBEAT_FRESH_MS)));
+  const beats = await db
+    .select({ component: replicaHeartbeats.component, ok: replicaHeartbeats.ok, detail: replicaHeartbeats.detail })
+    .from(replicaHeartbeats)
+    .where(gte(replicaHeartbeats.updatedAt, new Date(now.getTime() - HEARTBEAT_FRESH_MS)));
+  for (const component of Object.keys(WATCHDOG_METRICS) as Component[]) {
+    await setWatchdogCondition(WATCHDOG_METRICS[component], componentDown(beats, component));
+  }
 }
 
 let watchdogTimer: NodeJS.Timeout | null = null;

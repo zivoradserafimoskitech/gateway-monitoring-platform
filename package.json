@@ -2,13 +2,13 @@
   "name": "volttrade-cloud",
   "private": true,
   "version": "1.0.0",
-  "description": "VoltTrade Cloud \u2014 IoT energy gateway monitoring and BESS/EMS control platform",
+  "description": "VoltTrade Cloud — IoT energy gateway monitoring and BESS/EMS control platform",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "broker": "tsx scripts/broker.ts",
     "simulator": "tsx scripts/simulator.ts",
-    "build": "vite build && esbuild api/boot.ts --platform=node --bundle --format=esm --outdir=dist --banner:js=\"import { createRequire } from 'module';const require = createRequire(import.meta.url);\"",
+    "build": "vite build && node scripts/build-server.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "start": "NODE_ENV=production node dist/boot.js",
@@ -17,12 +17,12 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
-    "db:push": "drizzle-kit push"
+    "db:setup": "tsx scripts/db-setup.ts",
+    "db:migrate": "tsx scripts/apply-migrations.ts",
+    "db:snapshot": "tsx scripts/db-snapshot.ts"
   },
   "dependencies": {
-    "@hono/node-server": "^1.14.3",
+    "@hono/node-server": "^2.2.0",
     "@hookform/resolvers": "^5.2.2",
     "@radix-ui/react-accordion": "^1.2.12",
     "@radix-ui/react-alert-dialog": "^1.1.15",
@@ -63,13 +63,14 @@
     "drizzle-orm": "^0.45.1",
     "embla-carousel-react": "^8.6.0",
     "exceljs": "^4.4.0",
-    "hono": "^4.13.13",
+    "hono": "^4.13.28",
     "input-otp": "^1.4.2",
     "lucide-react": "^0.562.0",
     "modbus-serial": "^8.0.25",
     "mqtt": "^5.15.2",
-    "mysql2": "^3.24.4",
+    "mysql2": "^3.27.0",
     "next-themes": "^0.4.6",
+    "nodemailer": "^11.4.0",
     "otplib": "^13.4.1",
     "pg": "^8.22.0",
     "qrcode": "^1.5.4",
@@ -78,19 +79,20 @@
     "react-dom": "^19.2.0",
     "react-hook-form": "^7.70.0",
     "react-resizable-panels": "^4.2.2",
-    "react-router": "^7.6.1",
+    "react-router": "^7.18.8",
     "recharts": "^2.15.4",
     "sonner": "^2.0.7",
     "superjson": "^2.2.6",
     "tailwind-merge": "^3.4.0",
     "vaul": "^1.1.2",
-    "zod": "^4.3.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
-    "@hono/vite-dev-server": "^0.19.0",
+    "@hono/vite-dev-server": "^0.26.1",
     "@playwright/test": "^1.62.1",
     "@types/node": "^24.10.1",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.20.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.5",
@@ -117,11 +119,17 @@
     "vitest": "^4.0.16"
   },
   "overrides": {
+    "@hono/vite-dev-server": {
+      "@hono/node-server": "$@hono/node-server",
+      "minimatch": "^11.0.27"
+    },
     "brace-expansion@1": "^1.1.21",
     "brace-expansion@2": "^2.1.7",
     "browserslist": "^4.28.7",
     "ip-address": "^10.7.4",
     "js-yaml": "^4.3.2",
-    "uuid": "^11.1.1"
+    "unzipper": "^0.12.5",
+    "uuid": "^11.1.1",
+    "ws": "^8.23.4"
   }
 }

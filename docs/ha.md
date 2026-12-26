@@ -10,30 +10,29 @@ embedded broker inside the app process.
 
 ```mermaid
 flowchart LR
-    subgraph Fleet
-        G[G30/C30 gateways<br/>MQTT uplink]
-    end
-    subgraph Brokers[EMQX static cluster]
-        E1[emqx1<br/>dashboard :18083 localhost]
-        E2[emqx2]
-        E1 <-->|cluster cookie + static seeds| E2
-    end
+    P[People<br/>https :443]
+    G[G30/C30 gateways<br/>mqtts :8883]
+    N[nginx<br/>TLS, rate limits, balancing]
     subgraph Apps[App replicas]
-        A1[app-1 :3000<br/>healthz / readyz / metrics]
-        A2[app-2 :3000<br/>healthz / readyz / metrics]
+        A1[app-1]
+        A2[app-2]
     end
-    N[nginx :80<br/>least_conn upstream]
+    subgraph Brokers[EMQX cluster]
+        E1[emqx1]
+        E2[emqx2]
+        E1 <--> E2
+    end
     subgraph Data
-        T[(TiDB / MySQL<br/>DATABASE_URL)]
-        TS[(TimescaleDB<br/>telemetry)]
-        W1[(wal-1 local<br/>per-replica WAL)]
-        W2[(wal-2 local<br/>per-replica WAL)]
+        T[(MySQL / TiDB)]
+        TS[(TimescaleDB)]
+        W1[(wal-1)]
+        W2[(wal-2)]
     end
-    G -->|mqtt :1883| E1
-    G -->|mqtt :1883| E2
+    P --> N
+    G --> N
+    N --> A1 & A2
+    N --> E1 & E2
     E1 & E2 -->|shared subscription<br/>$share/enertrek/#| A1 & A2
-    N --> A1
-    N --> A2
     A1 & A2 --> T
     A1 & A2 --> TS
     A1 --- W1
@@ -42,29 +41,43 @@ flowchart LR
 
 ## Health endpoints
 
-| Endpoint   | Purpose   | Result |
-|------------|-----------|--------|
-| `/healthz` | liveness  | 200 always — process is up |
-| `/readyz`  | readiness | 200 when DB ping (`SELECT 1`) **and** broker connected; otherwise **503** with `{ reason, components: { db, broker, brokerMode } }` |
+| Endpoint   | Meaning |
+|------------|---------|
+| `/healthz` | 200 — the process answers |
+| `/readyz`  | 200 `ready`, 200 `degraded`, or 503 `not ready`; `components` says why |
+| `/metrics` | Prometheus text; with `METRICS_TOKEN` set it needs `Authorization: Bearer …` |
 
-Both are unauthenticated and live next to `/metrics`, outside `/api/trpc`
-auth. The compose healthcheck gates nginx `depends_on: service_healthy` on
-`/readyz`; nginx itself evicts failing replicas via `max_fails`.
+A replica is **not ready** only when the metadata database does not answer:
+then it cannot serve a single page. Without the broker, or with a background
+loop that did not start, it is **degraded** and stays in the pool — taking both
+replicas out because the broker is down would turn a missing feed into a
+missing application.
 
-## Zero-downtime rolling deploy
+nginx answers `/readyz` and `/metrics` with 404 from outside. Prometheus belongs
+on the compose network and scrapes `app-1:3000` and `app-2:3000` separately.
+Worth alerting on: `enertrek_mqtt_subscribed == 0` (connected, but the broker
+refuses the subscription), `enertrek_db_up == 0`, `enertrek_loop_started == 0`,
+`enertrek_telemetry_queue_length` growing.
 
-One replica at a time — nginx keeps serving through the other:
+The platform also raises its own alarm (`Platform watchdog: …`). Every replica
+reports once a minute what it sees (`replica_heartbeats`); the alarm is active
+while **no** replica receives telemetry, so one replica losing its connection
+does not page anybody.
+
+## Updating without downtime
+
+Schema changes are additive, so the running version keeps working against the
+new schema. Prepare the databases, then replace one replica at a time:
 
 ```bash
-docker compose -f docker-compose.prod.yml up -d --no-deps --build app-1
-# wait for healthy:  docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml up -d --no-deps --build app-2
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml run --rm migrate
+docker compose -f docker-compose.prod.yml up -d --no-deps --wait app-1
+docker compose -f docker-compose.prod.yml up -d --no-deps --wait app-2
 ```
 
-Blue-green alternative: keep the old image tag running as a third temporary
-upstream, switch `deploy/nginx.conf`, reload nginx (`nginx -s reload`), then
-drain. Schema migrations are **additive-only** (see `db/migrations`), so old
-and new code can coexist against the same DB during the roll.
+nginx looks the replicas' addresses up again every 10 seconds, so it needs no
+reload.
 
 ## State audit — what lives where
 
@@ -81,7 +94,8 @@ and new code can coexist against the same DB during the roll.
 | OTA job state | `ota_jobs` in DB | yes (see below) |
 | EMS schedules/config | DB | yes (see below) |
 | Report schedules | DB | yes (see below) |
-| Report artifacts | `data/reports/` local disk per replica | files are per-run artifacts; email is the delivery path |
+| Reports, organization exports | `reports` and `exports` volumes, shared by the replicas | yes — each file is written once, by one replica |
+| Replica health | `replica_heartbeats` | yes — each replica writes its own rows |
 | MQTT broker state | EMQX cluster | 2-node static cluster, shared cookie |
 
 ## Shared state (was per-process)
@@ -163,19 +177,21 @@ Executed 2026-08-13 (audit wave 3) — full evidence in
 
 Drills repeat quarterly (next: 2026-11-13), rotating the killed component.
 
-## Honest limits
+Executed 2026-12-26 against `docker-compose.prod.yml` as shipped, with one
+gateway publishing over TLS and a client using the API all the time:
 
-- **Metadata DB**: a single TiDB Serverless endpoint (private link) is a
-  single point of failure; the app degrades to 503 on `/readyz` but nginx
-  still routes to replicas (they return API errors, static UI keeps loading).
-  Multi-AZ TiDB or managed MySQL HA is out of scope.
-- **Broker endpoint for gateways**: the fleet points at one DNS name;
-  put a TCP LB in front of emqx1/emqx2 (or use EMQX's built-in LB) for true
-  broker HA — the compose file exposes 1883 on emqx1 only for clarity.
-- **Broker migration**: moving an existing deployment from the embedded dev
-  broker to external EMQX is a config change (`MQTT_URL`, repoint gateways)
-  — no data migration; retained downlink commands should be re-published
-  (`replayRetainedDownlinks` only replays from the broker the app is
-  connected to).
-- **Poller duplication** (above) and **EMS duplicate-audit** (above) are the
-  known cosmetic/edge artifacts of multi-replica operation.
+| What happened | Telemetry | API |
+|---|---|---|
+| `emqx1` killed, later `app-1` killed (SIGKILL), 5 messages/s | 149 sent, 149 stored | 1 of 119 requests failed, in the seconds after the replica died |
+| both replicas replaced one after the other, 10 messages/s | 338 sent, 338 stored | 0 of 552 failed |
+
+## Limits
+
+- **One machine.** The compose stack survives the loss of a process or a
+  container, not of the host. MySQL, TimescaleDB and nginx run once each. For
+  more, point `DATABASE_URL` and `TIMESCALE_URL` at managed databases and run
+  the rest on an orchestrator.
+- **A replica that dies** (rather than being stopped) can fail the few requests
+  that nginx had just sent to it. The web application repeats reads by itself.
+- **Broker accounts** live in EMQX's own database (`emqx1-data`, `emqx2-data`).
+  Back these volumes up with the databases.
