@@ -48,6 +48,10 @@ interface Task {
 const tasks = new Map<number, Task>();
 let refreshTimer: NodeJS.Timeout | null = null;
 let started = false;
+let leaderSince: number | null = null;
+
+/** Since when this replica polls the devices; null = another one does. */
+export const pollingSince = (): number | null => leaderSince;
 
 /**
  * Between polls the connection stays open, unless another replica is running:
@@ -159,8 +163,10 @@ async function refreshDevices(): Promise<void> {
       console.log("[poller] another replica holds the poll lease — standing down");
       stopAllTasks();
     }
+    leaderSince = null;
     return;
   }
+  leaderSince ??= Date.now();
   const db = getDb();
   let rows: Meter[] = [];
   try {

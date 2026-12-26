@@ -4,27 +4,23 @@
 // ControlPanel already covers the manual side). Follows ControlPanel patterns.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { fmtTime } from "@/components/shared";
+import { fmt, fmtTime } from "@/components/shared";
+import { ALL_DAYS, WeekdayPicker, Weekdays } from "@/components/Weekdays";
+import { hhmmToMin, minToHhmm } from "@/lib/time";
+import { sourceOf } from "@contracts/ems";
 import { Loader2, Plus, Trash2 } from "lucide-react";
+import { SourceBadge } from "./parts";
 
 type Mode = "charge" | "discharge" | "idle";
 
-function hhmmToMin(s: string): number {
-  const [h, m] = s.split(":").map(Number);
-  return (h || 0) * 60 + (m || 0);
-}
-function minToHhmm(min: number): string {
-  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-}
-
 export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType: string }) {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
 
   const schedules = trpc.ems.schedules.list.useQuery({ meterId });
@@ -46,7 +42,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
 
   const [showScheduleForm, setShowScheduleForm] = useState(false);
   const [sName, setSName] = useState("");
-  const [sMask, setSMask] = useState(127);
+  const [sMask, setSMask] = useState(ALL_DAYS);
   const [sStart, setSStart] = useState("18:00");
   const [sEnd, setSEnd] = useState("22:00");
   const [sMode, setSMode] = useState<Mode>("discharge");
@@ -59,6 +55,8 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
   const [pThreshold, setPThreshold] = useState("");
   const [pHysteresis, setPHysteresis] = useState("0");
   const [pMax, setPMax] = useState("");
+  const [pMinSoc, setPMinSoc] = useState("");
+  const [pSeesBattery, setPSeesBattery] = useState(true);
   const [pError, setPError] = useState<string | null>(null);
 
   if (deviceType !== "bess") return null;
@@ -107,17 +105,20 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
         thresholdKw,
         hysteresisKw: Number(pHysteresis) || 0,
         maxDischargeKw,
+        minSoc: pMinSoc === "" ? null : Number(pMinSoc),
+        sourceIncludesBess: pSeesBattery,
       });
       setShowPeakForm(false);
       setPSource("");
       setPThreshold("");
       setPMax("");
+      setPMinSoc("");
     } catch (err) {
       setPError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const toggleDay = (d: number) => setSMask((m) => m ^ (1 << d));
+  const nameOf = (id: number) => (metersList.data ?? []).find((m) => m.id === id)?.name ?? `#${id}`;
 
   return (
     <Card>
@@ -141,7 +142,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
               <div key={s.id} className="flex flex-wrap items-center gap-2 rounded-md border border-border p-2 text-sm">
                 <span className="min-w-28 font-medium">{s.name}</span>
                 <span className="text-xs text-muted-foreground">
-                  {t.ems.dayLabels.filter((_, d) => (s.dayOfWeekMask >> d) & 1).join(" ")} · {minToHhmm(s.startMin)}–{minToHhmm(s.endMin)}
+                  <Weekdays mask={s.dayOfWeekMask} /> · {minToHhmm(s.startMin)}–{minToHhmm(s.endMin)}
                 </span>
                 <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t.ems.modes[s.mode]}</span>
                 {s.targetKw != null && <span className="text-xs text-muted-foreground">{s.targetKw} kW</span>}
@@ -186,17 +187,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
                 <input type="number" className={`${inputCls} w-28`} placeholder={`${t.ems.targetSoc} (${t.ems.optional})`} value={sTargetSoc} onChange={(e) => setSTargetSoc(e.target.value)} />
               </div>
               <div className="flex flex-wrap items-center gap-1">
-                <span className="mr-1 text-xs text-muted-foreground">{t.ems.days}:</span>
-                {t.ems.dayLabels.map((lbl, d) => (
-                  <button
-                    key={lbl}
-                    type="button"
-                    onClick={() => toggleDay(d)}
-                    className={`rounded px-2 py-1 text-xs ${(sMask >> d) & 1 ? "bg-emerald-600 text-white" : "bg-muted text-muted-foreground"}`}
-                  >
-                    {lbl}
-                  </button>
-                ))}
+                <WeekdayPicker mask={sMask} onChange={setSMask} />
                 <span className="flex-1" />
                 <Button size="sm" disabled={createSchedule.isPending} onClick={() => void submitSchedule()}>
                   {createSchedule.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
@@ -223,7 +214,10 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
             {(peakConfigs.data ?? []).map((c) => (
               <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border border-border p-2 text-sm">
                 <span className="text-xs text-muted-foreground">
-                  {t.ems.sourceMeter} #{c.sourceMeterId} · {t.ems.thresholdKw} {c.thresholdKw} · {t.ems.hysteresisKw} {c.hysteresisKw} · {t.ems.maxDischargeKw} {c.maxDischargeKw}
+                  <span className="font-medium text-foreground">{nameOf(c.sourceMeterId)}</span> · {t.ems.thresholdKw} {fmt(c.thresholdKw)} ·{" "}
+                  {t.ems.hysteresisKw} {fmt(c.hysteresisKw)} · {t.ems.maxDischargeKw} {fmt(c.maxDischargeKw)}
+                  {c.minSoc !== null && ` · ${t.tariff.minSoc} ${fmt(c.minSoc)}`}
+                  {!c.sourceIncludesBess && ` · ${t.ems.loadOnly}`}
                 </span>
                 <span className="flex-1" />
                 {canWrite && (
@@ -263,11 +257,17 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
                 <input type="number" className={`${inputCls} w-28`} placeholder={t.ems.thresholdKw} value={pThreshold} onChange={(e) => setPThreshold(e.target.value)} />
                 <input type="number" className={`${inputCls} w-28`} placeholder={t.ems.hysteresisKw} value={pHysteresis} onChange={(e) => setPHysteresis(e.target.value)} />
                 <input type="number" className={`${inputCls} w-32`} placeholder={t.ems.maxDischargeKw} value={pMax} onChange={(e) => setPMax(e.target.value)} />
+                <input type="number" min={0} max={100} className={`${inputCls} w-36`} placeholder={`${t.tariff.minSoc} (${t.ems.optional})`} value={pMinSoc} onChange={(e) => setPMinSoc(e.target.value)} />
                 <Button size="sm" disabled={createPeak.isPending} onClick={() => void submitPeak()}>
                   {createPeak.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
                   {t.common.add}
                 </Button>
               </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={pSeesBattery} onChange={(e) => setPSeesBattery(e.target.checked)} />
+                {t.ems.sourceSeesBattery}
+              </label>
+              <p className="text-xs text-muted-foreground">{t.ems.sourceSeesBatteryHint}</p>
               {pError && <p className="rounded-md bg-red-50 p-2 text-sm text-red-700">{pError}</p>}
             </div>
           )}
@@ -283,7 +283,9 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
                   <span className="font-mono text-xs">
                     {c.controlKey}
                     {c.controlValue !== null && c.controlValue !== undefined ? ` = ${c.controlValue}` : ""}
-                    <span className="ml-2 rounded bg-violet-100 px-1.5 py-0.5 font-sans text-violet-700">{t.ems.system}</span>
+                    <span className="ml-2 font-sans">
+                      <SourceBadge source={sourceOf(c.origin)} />
+                    </span>
                   </span>
                   <span
                     className={`rounded px-1.5 py-0.5 text-xs font-medium ${

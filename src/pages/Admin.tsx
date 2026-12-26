@@ -3,6 +3,7 @@
 // Everything here is admin-gated server-side as well; this page only decides
 // what to render, never what is allowed.
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UsersCard } from "@/components/admin/UsersCard";
@@ -15,7 +16,7 @@ import { OrganizationsCard } from "@/components/OrganizationsCard";
 export default function Admin() {
   const { t } = useI18n();
   const me = trpc.auth.me.useQuery();
-  const isAdmin = !me.data?.authRequired || me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const isSuper = me.data?.user?.isSuperadmin === true;
   // The unclaimed queue counts across tenants, so it is superadmin-only; the
   // badge tells them there is work here without opening the tab.

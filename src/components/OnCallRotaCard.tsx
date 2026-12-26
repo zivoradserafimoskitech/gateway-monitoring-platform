@@ -10,6 +10,7 @@
 // The warning below is how an operator finds out the rota has a hole in it.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useNow } from "@/hooks/use-now";
 import { useI18n } from "@/i18n";
 import { onDutyChannelIds, type ShiftRow } from "@contracts/oncall";
@@ -20,24 +21,15 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmButton } from "@/components/ConfirmButton";
+import { ALL_DAYS, WeekdayPicker, Weekdays } from "@/components/Weekdays";
+import { browserTimezone, hhmmToMin, minToHhmm } from "@/lib/time";
 import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
-
-const ALL_DAYS = 0b1111111;
-
-function hhmmToMin(s: string): number {
-  const [h, m] = s.split(":").map(Number);
-  return (h || 0) * 60 + (m || 0);
-}
-function minToHhmm(min: number): string {
-  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
-}
 
 export function OnCallRotaCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = !me.data?.authRequired || me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
 
   const shifts = trpc.notifications.onCall.useQuery();
   const channels = trpc.notifications.channels.useQuery();
@@ -46,15 +38,7 @@ export function OnCallRotaCard() {
   const [mask, setMask] = useState(ALL_DAYS);
   const [from, setFrom] = useState("08:00");
   const [to, setTo] = useState("17:00");
-  // The browser's own zone is the right default: the person filling this in is
-  // almost always describing their own working hours.
-  const [tz, setTz] = useState(() => {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    } catch {
-      return "UTC";
-    }
-  });
+  const [tz, setTz] = useState(browserTimezone);
 
   const invalidate = () => void utils.notifications.onCall.invalidate();
   const create = trpc.notifications.createShift.useMutation({
@@ -89,7 +73,6 @@ export function OnCallRotaCard() {
   const onDuty = onDutyChannelIds(rota, new Date(now));
   const gap = onDuty !== null && onDuty.size === 0;
 
-  const toggleDay = (d: number) => setMask((m) => m ^ (1 << d));
   const valid = channelId !== "" && mask !== 0;
 
   return (
@@ -133,19 +116,7 @@ export function OnCallRotaCard() {
             <div className="flex flex-wrap items-end gap-2">
               <div className="space-y-1.5">
                 <Label>{t.ems.days}</Label>
-                <div className="flex flex-wrap gap-1">
-                  {t.ems.dayLabels.map((label, d) => (
-                    <Button
-                      key={label}
-                      type="button"
-                      size="sm"
-                      variant={(mask >> d) & 1 ? "default" : "outline"}
-                      onClick={() => toggleDay(d)}
-                    >
-                      {label}
-                    </Button>
-                  ))}
-                </div>
+                <WeekdayPicker mask={mask} onChange={setMask} />
               </div>
               <Button
                 disabled={!valid || create.isPending}
@@ -187,9 +158,7 @@ export function OnCallRotaCard() {
               <TableRow key={s.id}>
                 <TableCell>{s.channelName ?? `#${s.channelId}`}</TableCell>
                 <TableCell className="text-sm text-muted-foreground">
-                  {s.dayOfWeekMask === ALL_DAYS
-                    ? t.notif.rotaEveryDay
-                    : t.ems.dayLabels.filter((_, d) => (s.dayOfWeekMask >> d) & 1).join(" ")}
+                  <Weekdays mask={s.dayOfWeekMask} />
                 </TableCell>
                 <TableCell className="whitespace-nowrap text-sm">
                   {s.startMin === s.endMin

@@ -17,6 +17,7 @@ import {
   uniqueIndex,
   primaryKey,
 } from "drizzle-orm/mysql-core";
+import type { ControlSource, SetpointStatus, SocBlock } from "@contracts/ems";
 
 // ─── Sites ───────────────────────────────────────────────────────────────────
 export const sites = mysqlTable(
@@ -377,6 +378,7 @@ export const alarms = mysqlTable(
   (t) => [
     index("alarms_status_idx").on(t.status),
     index("alarms_meter_idx").on(t.meterId),
+    index("alarms_gateway_idx").on(t.gatewayId),
     uniqueIndex("alarms_active_dedup_uniq").on(t.activeDedupKey),
   ],
 );
@@ -919,19 +921,16 @@ export const emsDeviceState = mysqlTable(
   "ems_device_state",
   {
     meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
-    channel: varchar("channel", { length: 8 }).notNull(), // power | limit
+    channel: varchar("channel", { length: 8 }).$type<"power" | "limit">().notNull(),
     // kW with + = discharge, or % of rated power for a production limit.
     target: double("target").notNull(),
     // What the device last confirmed; null = unknown.
     applied: double("applied"),
-    source: varchar("source", { length: 16 }).notNull(), // grid|peak|plan|schedule|release|stop
+    source: varchar("source", { length: 16 }).$type<ControlSource>().notNull(),
     ref: varchar("ref", { length: 80 }),
     reason: varchar("reason", { length: 255 }),
-    // Held at rest by a state-of-charge limit: low | high | unknown.
-    blocked: varchar("blocked", { length: 8 }),
-    // ok | failed (not reached) | rejected (refused before it was sent) |
-    // manual (a person has written to the device since)
-    status: varchar("status", { length: 8 }).notNull(),
+    blocked: varchar("blocked", { length: 8 }).$type<SocBlock>(),
+    status: varchar("status", { length: 8 }).$type<SetpointStatus>().notNull(),
     attempts: int("attempts").notNull().default(0),
     changedAt: timestamp("changed_at").notNull().defaultNow(),
     sentAt: timestamp("sent_at"),
@@ -958,13 +957,13 @@ export const emsPlans = mysqlTable(
     source: varchar("source", { length: 64 }).notNull().default("unknown"),
     validFrom: timestamp("valid_from").notNull(),
     validTo: timestamp("valid_to").notNull(),
-    setpoints: json("setpoints").notNull(), // [{ ts: string, kw: number }]
+    setpoints: json("setpoints").$type<Array<{ ts: string; kw: number }>>().notNull(),
     // audit wave 6 (migration 0020): optional SoC limits, enforced fail-closed
     // by the EMS controller (blocked → idle 0 kW); also bind peak-shaving
     // discharge on the same BESS while the plan is active.
     minSoc: double("min_soc"),
     maxSoc: double("max_soc"),
-    status: varchar("status", { length: 16 }).notNull().default("active"), // active|superseded|expired
+    status: varchar("status", { length: 16 }).$type<"active" | "superseded" | "expired">().notNull().default("active"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("ems_plans_meter_idx").on(t.meterId, t.status, t.validFrom), index("ems_plans_org_idx").on(t.orgId)],

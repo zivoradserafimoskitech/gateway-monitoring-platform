@@ -2,7 +2,7 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
 import { nextBackoffMs, isTransportError, BACKOFF_BASE_MS, BACKOFF_MAX_MS } from "../api/poller/backoff";
-import { offlineThresholdMs, MIN_OFFLINE_AFTER_MS } from "../api/mqtt/offline";
+import { offlineThresholdMs, MIN_OFFLINE_AFTER_MS } from "../api/alarms/offline";
 
 test("nextBackoffMs: exponential from base, capped at max", () => {
   assert.equal(nextBackoffMs(0), BACKOFF_BASE_MS);

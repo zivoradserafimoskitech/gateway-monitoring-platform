@@ -3,7 +3,9 @@
 // date) as the built-in test path. Mutations are operator+.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,8 +16,7 @@ import { toast } from "sonner";
 
 export function ReportSchedulesCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
   const schedules = trpc.reports.schedules.list.useQuery();
   const sites = trpc.sites.list.useQuery();
@@ -145,7 +146,7 @@ export function ReportSchedulesCard() {
                 <TableCell>{s.format}</TableCell>
                 <TableCell>{String(s.hourLocal).padStart(2, "0")}:00</TableCell>
                 <TableCell className="text-xs">{Array.isArray(s.recipients) ? (s.recipients as string[]).join(", ") : "—"}</TableCell>
-                <TableCell className="text-xs text-muted-foreground">{s.lastRunAt ? new Date(s.lastRunAt).toLocaleString() : "—"}</TableCell>
+                <TableCell className="text-xs text-muted-foreground">{fmtTime(s.lastRunAt)}</TableCell>
                 <TableCell>
                   {canWrite ? (
                     <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => update.mutate({ id: s.id, patch: { enabled: !s.enabled } })}>

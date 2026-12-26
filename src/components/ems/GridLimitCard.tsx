@@ -6,6 +6,7 @@
 // column. Priority ascending, lowest curtailed first, stated plainly.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,8 +21,7 @@ import { toast } from "sonner";
 export function GridLimitCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = !me.data?.authRequired || me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
 
   const sites = trpc.sites.list.useQuery();
   const meters = trpc.meters.list.useQuery();
@@ -227,7 +227,14 @@ export function GridLimitCard() {
                   {(assets.data ?? []).map((a) => (
                     <TableRow key={a.id}>
                       <TableCell>{a.priority}</TableCell>
-                      <TableCell>{a.meterName ?? `#${a.meterId}`}</TableCell>
+                      <TableCell>
+                        {a.meterName ?? `#${a.meterId}`}
+                        {(!a.canBeLimited || !a.allowed) && (
+                          <p className="max-w-64 whitespace-normal text-xs first-letter:uppercase text-amber-700 dark:text-amber-400">
+                            {a.canBeLimited ? t.tariff.reasons.not_verified : t.grid.cannotBeLimited}
+                          </p>
+                        )}
+                      </TableCell>
                       <TableCell className="text-sm text-muted-foreground">{a.model}</TableCell>
                       <TableCell className="text-right">{a.ratedKw}</TableCell>
                       {canWrite && (

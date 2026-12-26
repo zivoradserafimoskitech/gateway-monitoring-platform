@@ -5,6 +5,7 @@
 // the exact same tRPC calls as the old ProfileCard.
 import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -278,8 +279,7 @@ function ProfileTableRow({
   // so a profile imported by mistake stayed in the model picker forever. The
   // server refuses while any device still uses the model, so the only failure
   // mode here is a message, never an orphaned device.
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = !me.data?.authRequired || me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
   const removeProfile = trpc.profiles.remove.useMutation({
     onSuccess: () => {

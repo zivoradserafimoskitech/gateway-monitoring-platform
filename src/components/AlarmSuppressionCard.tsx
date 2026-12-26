@@ -10,6 +10,7 @@
 // can explain is how an installation ends up permanently quiet.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useNow } from "@/hooks/use-now";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -34,8 +35,7 @@ function toDate(v: string): Date | null {
 export function AlarmSuppressionCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = !me.data?.authRequired || me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
 
   const rows = trpc.notifications.suppressions.useQuery();
   const rules = trpc.alarms.listRules.useQuery();

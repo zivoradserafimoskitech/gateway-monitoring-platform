@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
-import { StatusBadge, DeviceTypeBadge, fmt, fmtTime } from "@/components/shared";
+import { StatusBadge, DeviceTypeBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
 import { ControlPanel } from "@/components/ControlPanel";
-import { EmsPanel } from "@/components/EmsPanel";
-import { EmsPlanCard } from "@/components/EmsPlanCard";
+import { EmsPanel } from "@/components/ems/EmsPanel";
+import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
 import { METRIC_UNITS } from "@contracts/modbus";
 import { EXTENDED_METRIC_UNITS, PRIMARY_POWER_KEY } from "@contracts/devices";
 import type { DeviceType } from "@contracts/devices";
@@ -111,11 +111,11 @@ export default function MeterDetail() {
   ];
 
   const battP = g("batteryPowerKw");
-  const battState = battP === undefined ? "" : battP > 0.05 ? t.devices.discharging : battP < -0.05 ? t.devices.charging : t.devices.idle;
+  const battState = battP === undefined ? null : battP > 0.05 ? t.devices.discharging : battP < -0.05 ? t.devices.charging : t.devices.idle;
   const bessTiles = [
     { label: t.devices.soc, value: fmt(g("socPercent"), 1), unit: "%" },
     { label: t.devices.soh, value: fmt(g("sohPercent"), 1), unit: "%" },
-    { label: `${t.devices.batteryPower} (${battState})`, value: fmt(battP), unit: "kW" },
+    { label: battState ? `${t.devices.batteryPower} (${battState})` : t.devices.batteryPower, value: fmt(battP), unit: "kW" },
     { label: `${t.meters.voltage} / ${t.meters.current}`, value: g("batteryVoltageV") !== undefined ? `${fmt(g("batteryVoltageV"), 1)} V / ${fmt(g("batteryCurrentA"), 1)} A` : "—", unit: "" },
     { label: t.devices.cellTemps, value: g("cellTempMinC") !== undefined ? `${fmt(g("cellTempMinC"), 1)} / ${fmt(g("cellTempMaxC"), 1)}` : "—", unit: "°C" },
     { label: t.devices.cycles, value: fmt(g("cyclesCount"), 0), unit: "" },
@@ -249,7 +249,7 @@ export default function MeterDetail() {
                 <XAxis
                   dataKey="ts"
                   tickFormatter={(val: Date) =>
-                    new Date(val).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                    fmtClock(val)
                   }
                   fontSize={12}
                   stroke="currentColor"

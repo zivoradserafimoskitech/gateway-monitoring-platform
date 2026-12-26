@@ -62,3 +62,16 @@ export function inWindow(w: WeeklyWindow, dow: number, min: number): boolean {
   if (w.startMin < w.endMin) return on(dow) && min >= w.startMin && min < w.endMin;
   return min >= w.startMin ? on(dow) : min < w.endMin && on((dow + 6) % 7);
 }
+
+/**
+ * The instants at which the clocks of a zone show a local time, given as if it
+ * were UTC. Usually one; none for the hour skipped in spring, two for the one
+ * that comes back in autumn.
+ */
+export function instantsOf(tz: string, localMs: number): number[] {
+  const offsets = new Set([-1, 1].map((day) => tzOffsetMs(tz, new Date(localMs + day * 86_400_000))));
+  return [...offsets]
+    .map((offset) => localMs - offset)
+    .filter((ms) => ms + tzOffsetMs(tz, new Date(ms)) === localMs)
+    .sort((a, b) => a - b);
+}

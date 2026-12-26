@@ -8,7 +8,9 @@ import { env } from "./lib/env";
 import { startMqttService, getMqttStatus } from "./mqtt/service";
 import { startPollerService } from "./poller/service";
 import { startEscalationLoop } from "./alarms/notify";
+import { startOfflineLoop } from "./alarms/offline";
 import { databaseAnswers, metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
+import { standDown } from "./lib/leader";
 import { loopStates, startLoop } from "./lib/loops";
 import { installErrorHandlers } from "./lib/error-reporting";
 import crypto from "node:crypto";
@@ -48,7 +50,9 @@ if (process.env.VITE_API_TOKEN) {
 await startLoop("mqtt", startMqttService);
 // Direct-connected inverters / BESS. No-op when no device has a host/port.
 await startLoop("poller", startPollerService);
+await startLoop("offline-devices", startOfflineLoop);
 await startLoop("alarm-escalation", startEscalationLoop); // v7/C2
+await startLoop("lost-commands", async () => (await import("./control/execute")).startLostCommandLoop());
 // v7/C5: retention + downsampling (MySQL store only — TimescaleDB uses native
 // continuous aggregates + retention policies).
 if ((process.env.TELEMETRY_STORE || (process.env.TIMESCALE_URL ? "timescale" : "mysql")) !== "timescale") {
@@ -265,6 +269,7 @@ if (env.isProduction) {
   const closeListener = (sig: string) => {
     console.log(`[http] ${sig} received — no longer accepting new connections`);
     server.close();
+    void standDown();
   };
   process.once("SIGTERM", () => closeListener("SIGTERM"));
   process.once("SIGINT", () => closeListener("SIGINT"));

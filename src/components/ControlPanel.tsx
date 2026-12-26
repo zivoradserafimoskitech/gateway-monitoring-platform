@@ -3,6 +3,7 @@
 // command history for the device.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -32,8 +33,7 @@ interface ControllableDef {
 
 export function ControlPanel({ meterId }: { meterId: number }) {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const wl = trpc.control.controllableFor.useQuery({ meterId });
   // Wave 5 / T1: verification state of the meter's device profile — a draft
   // profile blocks control writes; the commissioning override must be visible.

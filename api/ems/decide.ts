@@ -14,7 +14,6 @@ import {
   type Decision,
   type GridBalance,
   type LastCommand,
-  type Source,
 } from "./arbiter";
 import { decideCeilings, heldBackKw, type CurtailAsset } from "./curtail";
 import type { ActivePlan, Snapshot } from "./load";
@@ -57,9 +56,9 @@ const lastCommand = (row: EmsDeviceState): LastCommand => ({
   target: row.target,
   // A write that failed has, as far as anybody knows, changed nothing.
   kw: row.status === "ok" ? row.target : (row.applied ?? 0),
-  source: row.source as Source,
+  source: row.source,
   ref: row.ref,
-  blocked: row.blocked as LastCommand["blocked"],
+  blocked: row.blocked,
   changedAt: row.changedAt.getTime(),
 });
 

@@ -1,7 +1,6 @@
-// v10/Модул A: EMS Control Center — fleet-level page. Until now EMS lived only
-// inside MeterDetail; this page adds the fleet "recent automatic commands" feed
-// (all org devices, no meterId filter) on top of the existing per-device
-// EmsPanel (schedules + peak shaving) and EmsPlanCard (optimizer plans).
+// EMS control center: what the controller is doing now and has done, over all
+// devices; what holds for a site or for the whole organisation; and below, the
+// settings of one battery.
 import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
@@ -12,20 +11,15 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ExternalLink } from "lucide-react";
-import { EmsPanel } from "@/components/EmsPanel";
-import { EmsPlanCard } from "@/components/EmsPlanCard";
-import { GridLimitCard } from "@/components/GridLimitCard";
-import { BatteryHealthCard } from "@/components/BatteryHealthCard";
-import { TariffCard } from "@/components/TariffCard";
-
-/** Origin attribution from the commands.result prefix (see api/ems/controller.ts tagLastCommand). */
-function originBadge(result: string | null, t: ReturnType<typeof useI18n>["t"]): { label: string; cls: string } {
-  const r = result ?? "";
-  if (r.startsWith("plan:")) return { label: t.emsPage.originPlan, cls: "bg-blue-100 text-blue-700" };
-  if (r.startsWith("peak:")) return { label: t.emsPage.originPeak, cls: "bg-amber-100 text-amber-700" };
-  if (r.startsWith("schedule:")) return { label: t.emsPage.originSchedule, cls: "bg-emerald-100 text-emerald-700" };
-  return { label: t.emsPage.originOther, cls: "bg-muted text-muted-foreground" };
-}
+import { sourceOf } from "@contracts/ems";
+import { BatteryHealthCard } from "@/components/ems/BatteryHealthCard";
+import { EmsPanel } from "@/components/ems/EmsPanel";
+import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
+import { GridLimitCard } from "@/components/ems/GridLimitCard";
+import { OptimizerCard } from "@/components/ems/OptimizerCard";
+import { SourceBadge } from "@/components/ems/parts";
+import { StateCard } from "@/components/ems/StateCard";
+import { TariffCard } from "@/components/ems/TariffCard";
 
 export default function Ems() {
   const { t } = useI18n();
@@ -47,6 +41,8 @@ export default function Ems() {
         <p className="text-sm text-muted-foreground">{t.emsPage.subtitle}</p>
       </div>
 
+      <StateCard />
+
       {/* §9.2: the connection limit outranks every other EMS decision, so it
           sits above them on the page as well as in the controller. */}
       <GridLimitCard />
@@ -57,6 +53,7 @@ export default function Ems() {
           health card — a tariff is a property of the contract, not of whichever
           battery happens to be selected below. */}
       <TariffCard />
+      <OptimizerCard />
 
       {/* ── Fleet commands (all org devices, live) ── */}
       <Card>
@@ -88,9 +85,7 @@ export default function Ems() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((c) => {
-                  const origin = originBadge(c.result, t);
-                  return (
+                {rows.map((c) => (
                     <TableRow key={c.id}>
                       <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{fmtTime(c.createdAt)}</TableCell>
                       <TableCell className="text-sm font-medium">{meterName(c.meterId)}</TableCell>
@@ -100,11 +95,10 @@ export default function Ems() {
                         {c.result ?? "—"}
                       </TableCell>
                       <TableCell>
-                        <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${origin.cls}`}>{origin.label}</span>
+                        <SourceBadge source={sourceOf(c.origin)} />
                       </TableCell>
                     </TableRow>
-                  );
-                })}
+                ))}
               </TableBody>
             </Table>
           )}

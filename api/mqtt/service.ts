@@ -9,9 +9,9 @@
 // topic (auto-provisions unknown gateways), then decoded as G30 JSON or C30 raw
 // Modbus RTU depending on the gateway's transport.
 import mqtt, { type MqttClient } from "mqtt";
-import { eq, and, exists, lt, inArray, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { gateways, meters, alarms, alarmRules, commands, deviceRegistrations } from "@db/schema";
+import { gateways, meters, alarmRules, commands, deviceRegistrations } from "@db/schema";
 import type { Gateway } from "@db/schema";
 import { defaultTopicPrefix, defaultTransport, downlinkTopic } from "@contracts/topics";
 import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache } from "./handlers";
@@ -21,14 +21,8 @@ import { readRequests, startC30Loop } from "./c30-loop";
 import { publishDownlink, setPublisher } from "./publish";
 import { getTelemetryStats } from "../telemetry";
 import { markGatewaySeen } from "./liveness";
-import { offlineThresholdMs } from "./offline";
-import { closeAlarms, openAlarm } from "../alarms/system";
-import { closeLostCommands } from "../control/execute";
 import { parseDefaultOrgId, resolveProvisionTarget } from "./provision-org";
 import { brokerUrls, configuredTopics, NOT_SUBSCRIBED, subscribeUplinks, type SubscriptionState } from "./subscribe";
-
-const OFFLINE_AFTER_MS = 120_000;
-const SWEEP_INTERVAL_MS = 30_000;
 
 interface MqttService {
   /** null until the database has answered once — see startMqttService. */
@@ -39,13 +33,13 @@ interface MqttService {
   lastMessageAt: Date | null;
   lastError: string | null;
   subscription: SubscriptionState;
+  /** Since when messages arrive here without a break; null while they do not. */
+  listeningSince: number | null;
 }
 
 declare global {
    
   var __enertrekMqtt: MqttService | undefined;
-   
-  var __enertrekSweep: NodeJS.Timeout | undefined;
 }
 
 // Gateway rows are cached — otherwise every MQTT message costs a lookup query.
@@ -204,82 +198,6 @@ async function onMessage(topic: string, payload: Buffer): Promise<void> {
   }
 }
 
-async function offlineSweep(): Promise<void> {
-  try {
-    const db = getDb();
-    const cutoff = new Date(Date.now() - OFFLINE_AFTER_MS);
-
-    // Gateways inherit the slowest poll interval of their meters (#2): a
-    // gateway whose devices report hourly must not flap at the 120 s floor.
-    const maxIntervalRows = await db
-      .select({ gatewayId: meters.gatewayId, maxInterval: sql<number>`max(${meters.pollIntervalSec})` })
-      .from(meters)
-      .groupBy(meters.gatewayId);
-    const gwMaxInterval = new Map<number, number>(
-      maxIntervalRows.map((r) => [r.gatewayId, Number(r.maxInterval) || 60]),
-    );
-    const onlineGateways = await db
-      .select()
-      .from(gateways)
-      .where(and(eq(gateways.status, "online"), lt(gateways.lastSeenAt, cutoff)));
-    const staleGateways = onlineGateways.filter(
-      (gw) =>
-        Date.now() - new Date(gw.lastSeenAt!).getTime() >
-        offlineThresholdMs(gwMaxInterval.get(gw.id) ?? 60),
-    );
-    for (const gw of staleGateways) {
-      await db.update(gateways).set({ status: "offline" }).where(eq(gateways.id, gw.id));
-      await openAlarm({
-        gatewayId: gw.id,
-        metric: "gatewayOffline",
-        severity: "critical",
-        message: `Gateway ${gw.name} (${gw.uid}) went offline`,
-      });
-    }
-
-    // Per-device thresholds (#2): a meter on a 3600 s poll interval must not
-    // flap offline at the 120 s floor — threshold = max(120s, 2.5×interval).
-    const onlineMeters = await db
-      .select({
-        id: meters.id,
-        name: meters.name,
-        gatewayId: meters.gatewayId,
-        lastSeenAt: meters.lastSeenAt,
-        pollIntervalSec: meters.pollIntervalSec,
-      })
-      .from(meters)
-      .where(eq(meters.status, "online"));
-    const nowMs = Date.now();
-    const staleMeters = onlineMeters.filter(
-      (m) =>
-        m.lastSeenAt !== null &&
-        nowMs - new Date(m.lastSeenAt).getTime() > offlineThresholdMs(m.pollIntervalSec),
-    );
-    const staleMeterIds = staleMeters.map((m) => m.id);
-    for (let i = 0; i < staleMeterIds.length; i += 500) {
-      const chunk = staleMeterIds.slice(i, i + 500);
-      await db.update(meters).set({ status: "offline" }).where(inArray(meters.id, chunk));
-    }
-
-    // A device that stops reporting is what operators most need to hear about.
-    for (const m of staleMeters) {
-      await openAlarm({
-        meterId: m.id,
-        gatewayId: m.gatewayId,
-        metric: "meterOffline",
-        severity: "warning",
-        message: `Device ${m.name} stopped reporting`,
-      });
-    }
-    // Over once they report again.
-    await closeAlarms("meterOffline", exists(db.select({ one: sql`1` }).from(meters).where(and(eq(meters.id, alarms.meterId), eq(meters.status, "online")))));
-    await closeAlarms("gatewayOffline", exists(db.select({ one: sql`1` }).from(gateways).where(and(eq(gateways.id, alarms.gatewayId), eq(gateways.status, "online")))));
-    await closeLostCommands();
-  } catch (err) {
-    console.error("[mqtt] offline sweep error:", err instanceof Error ? err.message : err);
-  }
-}
-
 // Seed sensible default alarm rules (EN 50160 voltage/frequency limits) on first run.
 async function ensureDefaultRules(): Promise<void> {
   const db = getDb();
@@ -346,12 +264,12 @@ function connectToBroker(svc: MqttService): void {
   svc.client = client;
   setPublisher(client);
 
-  // v8/D6: with an EXTERNAL broker (HA multi-replica), use a shared
-  // subscription so each telemetry message is delivered to exactly ONE app
-  // replica (EMQX supports $share). The dev broker (aedes) does not — keep the
-  // plain wildcard there; MQTT_SHARED_SUB=0 also forces it for external
-  // brokers without $share support.
-  const shared = !!externalUrl && process.env.MQTT_SHARED_SUB !== "0";
+  // v8/D6: a shared subscription gives each message to exactly one replica.
+  // It is part of MQTT 5; a broker that speaks only 3.1.1 usually accepts
+  // "$share/…" as an ordinary topic, on which nothing ever arrives.
+  // MQTT_SHARED_SUB=1 insists on it, 0 does without.
+  const sharing = process.env.MQTT_SHARED_SUB;
+  const shared = (): boolean => sharing === "1" || (sharing !== "0" && client.options.protocolVersion === 5);
   const topics = configuredTopics(process.env.MQTT_TOPICS);
 
   let subscribing = false;
@@ -360,9 +278,10 @@ function connectToBroker(svc: MqttService): void {
     subscribing = true;
     try {
       const before = svc.subscription.filters.join(" ");
-      svc.subscription = await subscribeUplinks(client, { shared, topics, prefixes: gatewayPrefixes });
+      svc.subscription = await subscribeUplinks(client, { shared: shared(), topics, prefixes: gatewayPrefixes });
       const now = svc.subscription.filters.join(" ");
       if (now !== before && now) console.log(`[mqtt] subscribed to ${now}`);
+      svc.listeningSince = now ? (svc.listeningSince ?? Date.now()) : null;
       if (svc.subscription.error) console.error(`[mqtt] ${svc.subscription.error}`);
     } finally {
       subscribing = false;
@@ -376,6 +295,7 @@ function connectToBroker(svc: MqttService): void {
   });
   client.on("close", () => {
     svc.subscription = NOT_SUBSCRIBED;
+    svc.listeningSince = null;
   });
   client.on("message", (topic, payload) => {
     void onMessage(topic, payload);
@@ -386,7 +306,10 @@ function connectToBroker(svc: MqttService): void {
     // A broker without MQTT 5 says so with 1 (3.1.1) or 132 (5).
     const code = (err as { code?: unknown }).code;
     if ((code === 1 || code === 132) && client.options.protocolVersion === 5) {
-      console.warn("[mqtt] the broker does not speak MQTT 5 — continuing with 3.1.1; setpoints will not expire on the broker");
+      console.warn(
+        "[mqtt] the broker does not speak MQTT 5 — continuing with 3.1.1: setpoints do not expire on the broker, " +
+          "and without shared subscriptions every replica receives every message, so run only one",
+      );
       client.options.protocolVersion = 4;
     }
   });
@@ -419,6 +342,7 @@ export function startMqttService(): MqttService {
     lastMessageAt: null,
     lastError: null,
     subscription: NOT_SUBSCRIBED,
+    listeningSince: null,
   };
   globalThis.__enertrekMqtt = svc;
 
@@ -439,12 +363,12 @@ export function startMqttService(): MqttService {
     svc.lastError = null;
     connectToBroker(svc);
     startC30Loop();
-    if (!globalThis.__enertrekSweep) {
-      globalThis.__enertrekSweep = setInterval(() => void offlineSweep(), SWEEP_INTERVAL_MS);
-    }
   })();
   return svc;
 }
+
+/** See api/alarms/offline.ts. */
+export const mqttListeningSince = (): number | null => globalThis.__enertrekMqtt?.listeningSince ?? null;
 
 export function getMqttStatus() {
   const svc = globalThis.__enertrekMqtt;

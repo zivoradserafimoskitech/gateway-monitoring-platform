@@ -3,7 +3,7 @@
 // what the controller is doing and has sent (commands with userId null).
 // Mutation audit rows come free via the RBAC middleware.
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, max } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { createRouter, authed, operator } from "../middleware";
 import { getDb } from "../queries/connection";
@@ -26,9 +26,8 @@ import {
   tariffs,
 } from "@db/schema";
 import { assertOrgRead, assertOrgWrite, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
-import type { ControllableMap } from "../control/encode";
+import { abilities, abilityColumns } from "../ems/abilities";
 import { optimizeBattery } from "../ems/optimizer";
-import { limitChannel, powerChannel } from "../ems/power";
 import { importPrices, MAX_PRICES } from "../ems/prices";
 import type { User } from "@db/schema";
 
@@ -252,20 +251,13 @@ export const emsRouter = createRouter({
       assertOrgRead(ctx.user, await siteOrg(input.siteId), "Site");
       const db = getDb();
       const rows = await db
-        .select({ asset: curtailmentAssets, meterName: meters.name, model: meters.model, controllable: deviceProfiles.controllable })
+        .select({ asset: curtailmentAssets, meterName: meters.name, model: meters.model, ...abilityColumns })
         .from(curtailmentAssets)
         .leftJoin(meters, eq(curtailmentAssets.meterId, meters.id))
         .leftJoin(deviceProfiles, eq(deviceProfiles.model, meters.model))
         .where(eq(curtailmentAssets.siteId, input.siteId))
-        .orderBy(asc(curtailmentAssets.priority));
-      return rows.map((r) => ({
-        ...r.asset,
-        meterName: r.meterName,
-        model: r.model,
-        // Without a register for it the device stays in the list and is never
-        // limited; better said here than found out on a sunny day.
-        canBeLimited: limitChannel((r.controllable ?? {}) as ControllableMap) !== null,
-      }));
+        .orderBy(asc(curtailmentAssets.priority), asc(curtailmentAssets.meterId));
+      return rows.map((r) => ({ ...r.asset, meterName: r.meterName, model: r.model, ...abilities(r) }));
     }),
 
     addAsset: operator.input(assetInput).mutation(async ({ input, ctx }) => {
@@ -322,28 +314,19 @@ export const emsRouter = createRouter({
     return rows.map((r) => ({ ...r.state, meterName: r.meterName, controlLockedAt: r.controlLockedAt }));
   }),
 
-  // What automation can do with a device, to say so where it is set up.
-  abilities: authed.input(z.object({ meterId: z.number() })).query(async ({ input, ctx }) => {
-    const [row] = await getDb()
-      .select({
-        orgId: meters.orgId,
-        controllable: deviceProfiles.controllable,
-        status: deviceProfiles.verificationStatus,
-        override: deviceProfiles.allowUnverifiedControl,
-      })
+  // Every battery with what can be commanded, its health, and what the
+  // optimizer needs — also those nobody has set up yet, because this is where
+  // they are set up.
+  batteries: authed.query(async ({ ctx }) => {
+    const rows = await getDb()
+      .select({ id: meters.id, name: meters.name, health: batteryHealth, economics: batteryEconomics, ...abilityColumns })
       .from(meters)
+      .leftJoin(batteryHealth, eq(batteryHealth.meterId, meters.id))
+      .leftJoin(batteryEconomics, eq(batteryEconomics.meterId, meters.id))
       .leftJoin(deviceProfiles, eq(deviceProfiles.model, meters.model))
-      .where(eq(meters.id, input.meterId))
-      .limit(1);
-    assertOrgRead(ctx.user, row?.orgId, "Device");
-    const map = (row.controllable ?? {}) as ControllableMap;
-    const power = powerChannel(map);
-    return {
-      power: power && { minKw: power.minKw, maxKw: power.maxKw },
-      limit: limitChannel(map) !== null,
-      /** Setpoints are refused while the profile has not been tried on a device. */
-      allowed: row.status !== null && (row.status !== "draft" || row.override === true),
-    };
+      .where(and(eq(meters.deviceType, "bess"), orgWhere(ctx.user, meters.orgId)))
+      .orderBy(asc(meters.name), asc(meters.id));
+    return rows.map((r) => ({ meterId: r.id, meterName: r.name, health: r.health, economics: r.economics, ...abilities(r) }));
   }),
 
   // Recent automatic commands — controller decisions land in the same commands
@@ -388,6 +371,8 @@ export const emsRouter = createRouter({
         validFrom: emsPlans.validFrom,
         validTo: emsPlans.validTo,
         setpoints: emsPlans.setpoints,
+        minSoc: emsPlans.minSoc,
+        maxSoc: emsPlans.maxSoc,
         status: emsPlans.status,
         createdAt: emsPlans.createdAt,
       })
@@ -403,17 +388,6 @@ export const emsRouter = createRouter({
   // cycles and retained capacity; before this the platform could report
   // neither.
   health: createRouter({
-    list: authed.query(async ({ ctx }) => {
-      const db = getDb();
-      const rows = await db
-        .select({ health: batteryHealth, meterName: meters.name })
-        .from(batteryHealth)
-        .innerJoin(meters, eq(batteryHealth.meterId, meters.id))
-        .where(orgWhere(ctx.user, batteryHealth.orgId))
-        .orderBy(meters.name);
-      return rows.map((r) => ({ ...r.health, meterName: r.meterName }));
-    }),
-
     // The nameplate is a fact about the hardware, not something telemetry can
     // reveal, and every derived figure is a ratio against it — so it is the one
     // input a human must supply.
@@ -476,9 +450,21 @@ export const emsRouter = createRouter({
       const periods = ids.length
         ? await db.select().from(tariffPeriods).where(inArray(tariffPeriods.tariffId, ids)).orderBy(asc(tariffPeriods.id))
         : [];
-      const byTariff = new Map<number, typeof periods>();
-      for (const p of periods) byTariff.set(p.tariffId, [...(byTariff.get(p.tariffId) ?? []), p]);
-      return rows.map((r) => ({ ...r.tariff, siteName: r.siteName, periods: byTariff.get(r.tariff.id) ?? [] }));
+      // How far the imported prices reach: an import that stopped coming is
+      // otherwise noticed only when the battery stops earning.
+      const imported = ids.length
+        ? await db
+            .select({ tariffId: tariffPrices.tariffId, last: max(tariffPrices.hourStart) })
+            .from(tariffPrices)
+            .where(inArray(tariffPrices.tariffId, ids))
+            .groupBy(tariffPrices.tariffId)
+        : [];
+      return rows.map((r) => ({
+        ...r.tariff,
+        siteName: r.siteName,
+        periods: periods.filter((p) => p.tariffId === r.tariff.id),
+        lastPriceAt: imported.find((p) => p.tariffId === r.tariff.id)?.last ?? null,
+      }));
     }),
 
     create: operator
@@ -598,17 +584,6 @@ export const emsRouter = createRouter({
 
   // Per-battery economics, and the planner that uses them.
   economics: createRouter({
-    list: authed.query(async ({ ctx }) => {
-      const db = getDb();
-      const rows = await db
-        .select({ econ: batteryEconomics, meterName: meters.name })
-        .from(batteryEconomics)
-        .innerJoin(meters, eq(batteryEconomics.meterId, meters.id))
-        .where(orgWhere(ctx.user, batteryEconomics.orgId))
-        .orderBy(meters.name);
-      return rows.map((r) => ({ ...r.econ, meterName: r.meterName }));
-    }),
-
     set: operator
       .input(
         z.object({

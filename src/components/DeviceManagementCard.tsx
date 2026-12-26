@@ -3,6 +3,7 @@
 // OTA job form + live job list with cancel. Operator-gated writes.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -16,8 +17,7 @@ import { toast } from "sonner";
 
 export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
 
   const diag = trpc.gateways.diagnostics.useQuery({ id: gatewayId }, { refetchInterval: 10000 });

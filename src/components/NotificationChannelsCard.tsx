@@ -3,6 +3,7 @@
 // carry secrets (bot tokens) → displayed truncated. Mutations are operator+.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -16,8 +17,7 @@ type ChannelType = "email" | "telegram" | "webhook";
 
 export function NotificationChannelsCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
   const channels = trpc.notifications.channels.useQuery();
   const [name, setName] = useState("");

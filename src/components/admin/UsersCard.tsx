@@ -4,6 +4,7 @@
 // because the query is already org-scoped server-side.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -29,7 +30,7 @@ export function UsersCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
   const me = trpc.auth.me.useQuery();
-  const isAdmin = !me.data?.authRequired || me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const users = trpc.auth.users.useQuery(undefined, { enabled: isAdmin });
   const orgs = trpc.orgs.list.useQuery(undefined, { enabled: me.data?.user?.isSuperadmin === true });
 

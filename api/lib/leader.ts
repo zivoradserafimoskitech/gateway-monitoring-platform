@@ -51,6 +51,7 @@ export async function otherReplicasAlive(): Promise<boolean> {
 export const DEFAULT_TTL_MS = 90_000;
 
 let ensured = false;
+let standingDown = false;
 
 async function ensureTable(): Promise<void> {
   if (ensured) return;
@@ -79,10 +80,13 @@ function affected(res: unknown): number {
  * holder's lease.
  */
 export async function acquireLease(name: string, ttlMs: number = DEFAULT_TTL_MS): Promise<boolean> {
+  if (standingDown) return false;
   try {
     await ensureTable();
     const db = getDb();
-    const expires = new Date(Date.now() + ttlMs);
+    // By the database's clock on both sides: with each replica's own, one that
+    // is a few minutes off would lead alongside the other.
+    const expires = sql`TIMESTAMPADD(SECOND, ${Math.ceil(ttlMs / 1000)}, CURRENT_TIMESTAMP)`;
 
     // First writer creates the row and is the leader by definition.
     const created = await db.execute(
@@ -104,14 +108,18 @@ export async function acquireLease(name: string, ttlMs: number = DEFAULT_TTL_MS)
   }
 }
 
-/** Release early so a redeploy hands over without waiting for the TTL. */
-export async function releaseLease(name: string): Promise<void> {
+/**
+ * This process is ending: give up every lease and take no new one. Another
+ * replica, or this one started anew, then acts at once — waiting for the leases
+ * to run out would leave batteries without control for up to two minutes at
+ * every deployment.
+ */
+export async function standDown(): Promise<void> {
+  standingDown = true;
   try {
-    await getDb().execute(
-      sql`DELETE FROM leader_leases WHERE name = ${name} AND holder = ${HOLDER_ID}`,
-    );
+    await getDb().execute(sql`DELETE FROM leader_leases WHERE holder = ${HOLDER_ID}`);
   } catch {
-    // Best effort: the lease expires on its own.
+    // Best effort: they expire on their own.
   }
 }
 

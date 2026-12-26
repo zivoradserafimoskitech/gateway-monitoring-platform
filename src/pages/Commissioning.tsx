@@ -13,6 +13,7 @@
 // person walked the site.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import type { Dictionary } from "@/i18n/en";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -27,8 +28,7 @@ import { toast } from "sonner";
 
 export default function Commissioning() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = !me.data?.authRequired || me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
   const sites = trpc.sites.list.useQuery();
   const [siteId, setSiteId] = useState<string>("");

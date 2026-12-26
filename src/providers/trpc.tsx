@@ -1,11 +1,14 @@
 import { createTRPCReact } from "@trpc/react-query";
 import { httpBatchLink } from "@trpc/client";
+import type { inferRouterOutputs } from "@trpc/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import superjson from "superjson";
 import type { AppRouter } from "../../api/router";
 import type { ReactNode } from "react";
 
 export const trpc = createTRPCReact<AppRouter>();
+/** What the API answers: Outputs["ems"]["batteries"]. */
+export type Outputs = inferRouterOutputs<AppRouter>;
 
 // v7 hotfix: cookie-independent session token for embedded contexts (platform
 // preview iframe blocks third-party cookies even with SameSite=None). The SPA

@@ -21,6 +21,7 @@
 //   is scale-exact within float precision.
 // - min/max on writable rows are NAMEPLATE limits (constraint #4), never the
 //   register's theoretical range — both are REQUIRED on writable rows.
+import { parseCsvText } from "@contracts/csv";
 import type { RegisterDef, RegisterType } from "@contracts/modbus";
 import { controllableProblem, setpointType, type ControllableDef, type ControllableMap } from "../control/encode";
 
@@ -87,55 +88,6 @@ export interface CsvRegisterRow {
 export interface ImportError {
   row: number; // 0 = whole-file error (header/columns)
   message: string;
-}
-
-// ─── Raw CSV text → string matrix (RFC-4180-ish: quotes, commas, CRLF) ──────
-export function parseCsvText(text: string): string[][] {
-  const rows: string[][] = [];
-  let field = "";
-  let row: string[] = [];
-  let inQuotes = false;
-  let i = 0;
-  const pushField = () => {
-    row.push(field);
-    field = "";
-  };
-  const pushRow = () => {
-    pushField();
-    rows.push(row);
-    row = [];
-  };
-  // Strip a BOM if present.
-  if (text.charCodeAt(0) === 0xfeff) i = 1;
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += c;
-      }
-    } else if (c === '"') {
-      inQuotes = true;
-    } else if (c === ",") {
-      pushField();
-    } else if (c === "\n") {
-      pushRow();
-    } else if (c === "\r") {
-      // handled by the \n branch (or ignored for a lone-CR file)
-    } else {
-      field += c;
-    }
-  }
-  // Last row (file not ending in newline)
-  if (field.length > 0 || row.length > 0) pushRow();
-  // Drop fully-empty trailing/blank lines
-  return rows.filter((r) => r.some((f) => f.trim() !== ""));
 }
 
 function normalizeHeader(h: string): string {

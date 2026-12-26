@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import { en, type Dictionary } from "./en";
 import { mk } from "./mk";
 
@@ -18,6 +18,10 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     const saved = localStorage.getItem("enertrek-lang");
     return saved === "mk" ? "mk" : "en";
   });
+  // For screen readers and hyphenation, and for fmt() and fmtTime().
+  useLayoutEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
   const setLang = (l: Lang) => {
     localStorage.setItem("enertrek-lang", l);
     setLangState(l);

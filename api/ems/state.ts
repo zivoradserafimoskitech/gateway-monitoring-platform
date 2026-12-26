@@ -9,17 +9,17 @@ import { emsDeviceState } from "@db/schema";
 import type { EmsDeviceState } from "@db/schema";
 import { getDb } from "../queries/connection";
 import type { ControllableMap } from "../control/encode";
-import type { Blocked, Source } from "./arbiter";
+import type { ControlSource, SocBlock } from "@contracts/ems";
 import { LIMIT_KEY, powerChannel } from "./power";
 
 export type Channel = "power" | "limit";
 
 export interface Want {
   target: number;
-  source: Source;
+  source: ControlSource;
   ref: string | null;
   reason: string | null;
-  blocked: Blocked | null;
+  blocked: SocBlock | null;
 }
 
 export type Step =

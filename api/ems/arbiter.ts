@@ -16,10 +16,8 @@
 //
 // Pure: the controller reads and writes, this decides. Tested as a closed loop
 // against a simulated site (arbiter.test.ts).
+import type { ControlSource, SocBlock } from "@contracts/ems";
 import type { Reading } from "../telemetry/types";
-
-export type Source = "grid" | "peak" | "plan" | "schedule" | "release" | "stop";
-export type Blocked = "low" | "high" | "unknown";
 
 export interface SocLimits {
   minSoc: number | null;
@@ -30,12 +28,12 @@ const NO_LIMITS: SocLimits = { minSoc: null, maxSoc: null };
 export interface Decision {
   /** Positive = discharge. */
   kw: number;
-  source: Source;
+  source: ControlSource;
   /** The plan's source, or the id of the schedule, peak or grid setting. */
   ref: string | null;
   reason: string | null;
   /** Kept at rest by a limit on the state of charge. */
-  blocked: Blocked | null;
+  blocked: SocBlock | null;
 }
 
 /** What the battery was last told, from ems_device_state. */
@@ -44,9 +42,9 @@ export interface LastCommand {
   target: number;
   /** What it is known to have taken over: the same, unless the write failed. */
   kw: number;
-  source: Source;
+  source: ControlSource;
   ref: string | null;
-  blocked: Blocked | null;
+  blocked: SocBlock | null;
   /** When it last changed, or may have, epoch ms. */
   changedAt: number;
 }
@@ -111,7 +109,7 @@ export function strictest(...all: SocLimits[]): SocLimits {
 }
 
 /** May the battery move in this direction (positive = discharge)? */
-export function socBlocks(kw: number, soc: number | null, limits: SocLimits, before: Blocked | null): Blocked | null {
+export function socBlocks(kw: number, soc: number | null, limits: SocLimits, before: SocBlock | null): SocBlock | null {
   if (kw === 0 || (limits.minSoc === null && limits.maxSoc === null)) return null;
   if (soc === null) return "unknown";
   if (kw > 0 && limits.minSoc !== null) {
@@ -123,13 +121,13 @@ export function socBlocks(kw: number, soc: number | null, limits: SocLimits, bef
   return null;
 }
 
-function blockedReason(blocked: Blocked, soc: number | null, limits: SocLimits): string {
+function blockedReason(blocked: SocBlock, soc: number | null, limits: SocLimits): string {
   if (blocked === "unknown") return "no recent state of charge";
   return blocked === "low" ? `charge ${soc} % at its minimum ${limits.minSoc} %` : `charge ${soc} % at its maximum ${limits.maxSoc} %`;
 }
 
 /** A wanted power inside what the battery can and may do. */
-function within(b: Battery, wanted: number, limits: SocLimits, source: Source, ref: string | null): Decision {
+function within(b: Battery, wanted: number, limits: SocLimits, source: ControlSource, ref: string | null): Decision {
   const kw = round(Math.min(b.maxKw, Math.max(b.minKw, wanted)));
   const blocked = socBlocks(kw, b.soc, limits, b.last?.blocked ?? null);
   if (blocked) return { kw: 0, source, ref, reason: blockedReason(blocked, b.soc, limits), blocked };
@@ -204,7 +202,7 @@ export function decideBatteries(input: {
       .filter((x): x is Battery => x !== undefined);
     const running = b.last?.source === "peak" && b.last.ref === String(c.id) ? b.last : null;
     const base = planned(b);
-    const raise = (kw: number, reason: string, blocked: Blocked | null = null): void => {
+    const raise = (kw: number, reason: string, blocked: SocBlock | null = null): void => {
       out.set(b.meterId, { kw: round(kw), source: "peak", ref: String(c.id), reason, blocked });
     };
 

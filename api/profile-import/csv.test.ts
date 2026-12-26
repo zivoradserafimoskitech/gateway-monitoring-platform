@@ -1,10 +1,10 @@
 // Wave 5 / T2: CSV parser + validation unit tests (no DB, no Modbus).
 import { test, expect } from "vitest";
+import { parseCsvText } from "@contracts/csv";
 import type { RegisterDef } from "@contracts/modbus";
 import type { ControllableMap } from "../control/encode";
 import {
   CANONICAL_COLUMNS,
-  parseCsvText,
   detectColumnMapping,
   parseProfileCsv,
   validateImportRows,

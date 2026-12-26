@@ -12,8 +12,8 @@ import { sellPrice, type Price, type PriceStep } from "./tariff";
 export interface BatteryLimits {
   /** What the battery holds between 0 and 100 %, kWh. */
   capacityKwh: number;
-  /** Maximum charge/discharge power, kW. */
-  maxPowerKw: number;
+  maxChargeKw: number;
+  maxDischargeKw: number;
   /** Round-trip efficiency, 0–1. */
   roundTripEfficiency: number;
   minSocPct: number;
@@ -57,13 +57,16 @@ export interface PlanResult {
   /** After wear. Never negative: doing nothing is always one of the choices. */
   netMargin: number;
   /** Why nothing is to be done, when that is the plan; or why there is none. */
-  reason: string | null;
+  reason: PlanReason | null;
 }
+
+/** Shown to people in their language: t.tariff.reasons. */
+export type PlanReason = "no_prices" | "no_capacity" | "no_usable_energy" | "not_worth_it";
 
 const HOUR_MS = 3_600_000;
 /** Steps of the state of charge between its limits. */
 const LEVELS = 200;
-/** The powers that are weighed, as parts of the greatest. */
+/** The powers that are weighed, as parts of the greatest; negative = charge. */
 const PARTS = [1, -1, 0.9, -0.9, 0.8, -0.8, 0.7, -0.7, 0.6, -0.6, 0.5, -0.5, 0.4, -0.4, 0.3, -0.3, 0.2, -0.2, 0.1, -0.1];
 /** Not worth moving the battery for (in the tariff's currency). */
 const TRIFLE = 1e-6;
@@ -74,13 +77,14 @@ const GENTLEST = 0.25;
 const clamp = (v: number, low: number, high: number): number => Math.min(high, Math.max(low, v));
 
 export function planBattery(steps: PriceStep[], limits: BatteryLimits, socPct: number): PlanResult {
-  const none = (reason: string): PlanResult => ({ blocks: [], setpoints: [], grossMargin: 0, wearCost: 0, netMargin: 0, reason });
+  const none = (reason: PlanReason): PlanResult => ({ blocks: [], setpoints: [], grossMargin: 0, wearCost: 0, netMargin: 0, reason });
   const prices = steps.map((s) => s.price).filter((p): p is Price => p !== null);
-  if (prices.length === 0) return none("no prices for the coming hours");
-  if (!(limits.capacityKwh > 0) || !(limits.maxPowerKw > 0)) return none("battery capacity or power not configured");
+  if (prices.length === 0) return none("no_prices");
+  const greatest = (discharge: boolean): number => Math.max(0, discharge ? limits.maxDischargeKw : limits.maxChargeKw);
+  if (!(limits.capacityKwh > 0) || !(greatest(true) + greatest(false) > 0)) return none("no_capacity");
   const lowest = clamp(limits.minSocPct, 0, 100);
   const usable = (limits.capacityKwh * (clamp(limits.maxSocPct, 0, 100) - lowest)) / 100;
-  if (!(usable > 0)) return none("SoC limits leave no usable energy");
+  if (!(usable > 0)) return none("no_usable_energy");
 
   // Half of the losses on the way in, half on the way out.
   const oneWay = Math.sqrt(clamp(limits.roundTripEfficiency, 0.01, 1));
@@ -113,7 +117,7 @@ export function planBattery(steps: PriceStep[], limits: BatteryLimits, socPct: n
     let top = { stored, worth: worthOf(worth[i + 1], stored) };
     if (price === null) return top;
     for (const part of PARTS) {
-      const to = after(stored, part * limits.maxPowerKw, hours[i]);
+      const to = after(stored, part * greatest(part > 0), hours[i]);
       const all = cash(price, to - stored) - wear(to - stored) + worthOf(worth[i + 1], to);
       if (all > top.worth + TRIFLE) top = { stored: to, worth: all };
     }
@@ -144,7 +148,7 @@ export function planBattery(steps: PriceStep[], limits: BatteryLimits, socPct: n
     if (price) grossMargin += cash(price, change);
     wearCost += wear(change);
     const kwh = change > 0 ? change / oneWay : -change * oneWay; // at the terminals
-    const pace = Math.max(kwh / hours.slice(i, end).reduce((n, h) => n + h, 0), GENTLEST * limits.maxPowerKw);
+    const pace = Math.max(kwh / hours.slice(i, end).reduce((n, h) => n + h, 0), GENTLEST * greatest(change < 0));
     let left = kwh;
     for (let k = i; k < end; k++) {
       const now = Math.min(left, pace * hours[k]);
@@ -166,6 +170,6 @@ export function planBattery(steps: PriceStep[], limits: BatteryLimits, socPct: n
     grossMargin,
     wearCost,
     netMargin: grossMargin - wearCost,
-    reason: idle ? "no difference in price covers the losses and the wear" : null,
+    reason: idle ? "not_worth_it" : null,
   };
 }

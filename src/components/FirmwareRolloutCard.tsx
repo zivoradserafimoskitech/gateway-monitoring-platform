@@ -12,6 +12,7 @@
 // same image again.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -25,8 +26,7 @@ import { toast } from "sonner";
 
 export function FirmwareRolloutCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
   const releases = trpc.ota.releases.useQuery();
   // A running rollout is a live thing: waves are dispatched by a server sweep,

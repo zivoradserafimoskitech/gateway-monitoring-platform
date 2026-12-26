@@ -10,13 +10,15 @@ const DAY = Date.parse("2026-03-10T00:00:00Z");
 
 const limits = (over: Partial<BatteryLimits> = {}): BatteryLimits => ({
   capacityKwh: 100,
-  maxPowerKw: 50,
+  maxChargeKw: 50,
+  maxDischargeKw: 50,
   roundTripEfficiency: 0.9,
   minSocPct: 10,
   maxSocPct: 90,
   cycleCost: 0,
   ...over,
 });
+const kw = (n: number) => ({ maxChargeKw: n, maxDischargeKw: n });
 /** One price per hour, from midnight; null = not known. */
 const day = (prices: Array<number | null>, from = 0): PriceStep[] =>
   priceCurve(DAY + from * H, DAY + prices.length * H, [], prices.flatMap((p, h) => (p === null ? [] : [{ startMs: DAY + h * H, importPrice: p, exportPrice: null }])));
@@ -60,7 +62,7 @@ describe("a two-price tariff", () => {
   });
 
   it("does not run an inverter far below its rating all night", () => {
-    const r = planBattery(day(tariff), limits({ maxPowerKw: 100 }), 80); // 10 kWh short of full
+    const r = planBattery(day(tariff), limits(kw(100)), 80); // 10 kWh short of full
     expect(moves(r)[0]).toEqual([0, 0.25, -25]);
     expect(moves(r)[1][0]).toBe(0.25);
     expect(moves(r)[1][1]).toBe(0.5);
@@ -70,7 +72,7 @@ describe("a two-price tariff", () => {
     const r = planBattery(day(tariff), limits({ cycleCost: 40 }), 50);
     expect(moves(r)).toEqual([]);
     expect(r.setpoints).toEqual([{ ts: "2026-03-10T00:00:00.000Z", kw: 0 }]);
-    expect(r).toMatchObject({ grossMargin: 0, wearCost: 0, netMargin: 0, reason: expect.stringContaining("the losses and the wear") });
+    expect(r).toMatchObject({ grossMargin: 0, wearCost: 0, netMargin: 0, reason: "not_worth_it" });
   });
 
   it("charges wear for every kWh taken out, and only takes it where it pays", () => {
@@ -101,7 +103,7 @@ describe("hourly market prices", () => {
   });
 
   it("makes room for hours with a negative price, and is paid for charging", () => {
-    const r = planBattery(day([0.1, 0.1, -0.05, -0.05, 0.12, 0.12]), limits({ maxPowerKw: 40 }), 60);
+    const r = planBattery(day([0.1, 0.1, -0.05, -0.05, 0.12, 0.12]), limits(kw(40)), 60);
     expect(moves(r)[0]).toEqual([0, 2, expect.any(Number)]);
     expect(moves(r)[0][2]).toBeGreaterThan(0);
     expect(r.blocks.find((b) => hour(b.to) === 4)!.socPct).toBeGreaterThan(80);
@@ -113,11 +115,11 @@ describe("hourly market prices", () => {
     expect(moves(r).map(([from, to]) => [from, to])).toEqual([[0, 2], [3, 5]]);
     expect(r.blocks.map((b) => b.price?.importPrice ?? null)).toEqual([0.1, null, 0.5]);
     expect(hour(r.blocks.at(-1)!.to)).toBe(5);
-    expect(planBattery(day([null, null]), limits(), 10).reason).toContain("no prices");
+    expect(planBattery(day([null, null]), limits(), 10).reason).toBe("no_prices");
   });
 
   it("starts with what is left of the current quarter of an hour", () => {
-    const r = planBattery(day([0.05, 0.5], 0.4), limits({ maxPowerKw: 100 }), 10);
+    const r = planBattery(day([0.05, 0.5], 0.4), limits(kw(100)), 10);
     expect(moves(r)[0][0]).toBeCloseTo(0.4, 9);
     expect(moves(r)[0][1]).toBe(1);
   });
@@ -130,11 +132,20 @@ describe("what the battery can do", () => {
     expect(planBattery(prices, limits(), 97).blocks[0]).toMatchObject({ kw: 0 }); // above its maximum: never charged
   });
 
+  it("plans only the direction in which it can be commanded", () => {
+    const prices = day([0.05, 0.05, 0.5, 0.5]);
+    const r = planBattery(prices, limits({ maxChargeKw: 0 }), 50);
+    expect(moves(r)).toEqual([[2, 4, expect.any(Number)]]);
+    expect(moves(r)[0][2]).toBeGreaterThan(0);
+    expect(planBattery(prices, limits({ maxChargeKw: 0 }), 10).reason).toBe("not_worth_it");
+    expect(moves(planBattery(prices, limits({ maxDischargeKw: 0 }), 50))).toEqual([]);
+  });
+
   it("says what is missing", () => {
     const prices = day([0.05, 0.5]);
-    expect(planBattery(prices, limits({ capacityKwh: 0 }), 50).reason).toContain("not configured");
-    expect(planBattery(prices, limits({ maxPowerKw: 0 }), 50).reason).toContain("not configured");
-    expect(planBattery(prices, limits({ minSocPct: 50, maxSocPct: 50 }), 50).reason).toContain("usable energy");
+    expect(planBattery(prices, limits({ capacityKwh: 0 }), 50).reason).toBe("no_capacity");
+    expect(planBattery(prices, limits(kw(0)), 50).reason).toBe("no_capacity");
+    expect(planBattery(prices, limits({ minSocPct: 50, maxSocPct: 50 }), 50).reason).toBe("no_usable_energy");
     expect(planBattery(prices, limits({ capacityKwh: 0 }), 50).setpoints).toEqual([]);
   });
 
@@ -146,14 +157,15 @@ describe("what the battery can do", () => {
     const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
     for (let n = 0; n < 40; n++) {
       const prices = Array.from({ length: 24 }, () => Math.round((0.05 + 0.4 * random()) * 1000) / 1000);
-      const l = limits({ maxPowerKw: 10 + 90 * random(), roundTripEfficiency: 0.8 + 0.18 * random(), cycleCost: 6 * random() });
+      const l = limits({ maxChargeKw: 10 + 90 * random(), maxDischargeKw: 10 + 90 * random(), roundTripEfficiency: 0.8 + 0.18 * random(), cycleCost: 6 * random() });
       const soc = 100 * random();
       const r = planBattery(day(prices), l, soc);
       const best = optimum(prices, l, soc);
       expect(r.netMargin).toBeGreaterThan(best * 0.99 - 0.02);
       expect(r.netMargin).toBeLessThan(best + 0.02);
       for (const b of r.blocks) {
-        expect(Math.abs(b.kw)).toBeLessThanOrEqual(l.maxPowerKw + 0.01);
+        expect(b.kw).toBeLessThanOrEqual(l.maxDischargeKw + 0.01);
+        expect(b.kw).toBeGreaterThanOrEqual(-l.maxChargeKw - 0.01);
         expect(b.socPct).toBeGreaterThanOrEqual(Math.min(soc, 10) - 0.1);
         expect(b.socPct).toBeLessThanOrEqual(Math.max(soc, 90) + 0.1);
       }
@@ -176,8 +188,8 @@ function optimum(prices: number[], l: BatteryLimits, socPct: number): number {
   let stairs: Stair[] = [{ kwh: usable, worth: refill }];
   let sure = 0; // worth of an empty store
   for (const p of [...prices].reverse()) {
-    const out = l.maxPowerKw / eta;
-    const inn = l.maxPowerKw * eta;
+    const out = l.maxDischargeKw / eta;
+    const inn = l.maxChargeKw * eta;
     const all = [...stairs, { kwh: out, worth: p * eta - wear }, { kwh: inn, worth: p / eta }].sort((a, b) => b.worth - a.worth);
     // The first `inn` kWh are bought at worst even by an empty store.
     let skip = inn;

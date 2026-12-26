@@ -10,6 +10,7 @@
 // Completion is ADMIN-ONLY and clears the commissioning override.
 import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -80,8 +81,7 @@ export function ProfileVerifyWizard({
   const { t } = useI18n();
   const s = t.settings;
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = !me.data?.user || me.data.user.role === "admin"; // logged-out demo mode = unrestricted
+  const { isAdmin } = useAccess();
 
   const [open, setOpen] = useState(false);
   const [deviceId, setDeviceId] = useState<number | null>(null);

@@ -105,13 +105,22 @@ export function StatCard({
   );
 }
 
+/** Numbers and times are written as the chosen language writes them. Chromium
+ *  does not know Macedonian; German writes digits and dates the same way.
+ *  English leaves it to the browser: it is what everybody else chooses too. */
+const locale = (): string[] | undefined => (document.documentElement.lang === "mk" ? ["mk-MK", "de-DE"] : undefined);
+
 export function fmt(n: number | null | undefined, digits = 2): string {
   if (n === null || n === undefined || Number.isNaN(n)) return "—";
-  return n.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return n.toLocaleString(locale(), { maximumFractionDigits: digits });
 }
 
 export function fmtTime(d: Date | string | null | undefined): string {
   if (!d) return "—";
-  const date = typeof d === "string" ? new Date(d) : d;
-  return date.toLocaleString();
+  return new Date(d).toLocaleString(locale());
+}
+
+/** Hours and minutes. */
+export function fmtClock(d: Date | string | number): string {
+  return new Date(d).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
 }

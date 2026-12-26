@@ -17,7 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fmtTime } from "@/components/shared";
+import { fmt, fmtTime } from "@/components/shared";
 import { Download, Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 
@@ -158,7 +158,7 @@ export function DataExportCard() {
                   </TableCell>
                   <TableCell className="text-sm">{fmtBytes(e.sizeBytes)}</TableCell>
                   <TableCell className="text-sm" title={JSON.stringify(counts)}>
-                    {total > 0 ? total.toLocaleString() : "—"}
+                    {total > 0 ? fmt(total) : "—"}
                   </TableCell>
                   <TableCell className="whitespace-nowrap text-xs">
                     {e.expiresAt ? fmtTime(e.expiresAt) : "—"}

@@ -13,6 +13,7 @@
 // rather than showing a confident percentage computed from a guess.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -27,16 +28,15 @@ const n1 = (v: number | null | undefined, digits = 1): string =>
 
 export function BatteryHealthCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
-  const health = trpc.ems.health.list.useQuery();
+  const batteries = trpc.ems.batteries.useQuery();
   const [draft, setDraft] = useState<Record<number, string>>({});
   const [openFor, setOpenFor] = useState<number | null>(null);
 
   const save = trpc.ems.health.setNameplate.useMutation({
     onSuccess: () => {
-      void utils.ems.health.list.invalidate();
+      void utils.ems.batteries.invalidate();
       toast.success(t.soh.nameplateSaved);
     },
     onError: (e) => toast.error(e.message),
@@ -46,7 +46,7 @@ export function BatteryHealthCard() {
     { enabled: openFor !== null },
   );
 
-  const rows = health.data ?? [];
+  const rows = batteries.data ?? [];
 
   return (
     <div className="space-y-6">
@@ -59,7 +59,7 @@ export function BatteryHealthCard() {
         </CardHeader>
         <CardContent>
           <Table>
-            <TableHeader>
+            <TableHeader className="[&_th]:whitespace-normal">
               <TableRow>
                 <TableHead>{t.soh.device}</TableHead>
                 <TableHead title={t.soh.nameplateHint}>{t.soh.nameplate}</TableHead>
@@ -71,16 +71,16 @@ export function BatteryHealthCard() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((r) => {
-                const raw = draft[r.meterId] ?? (r.nameplateKwh === null ? "" : String(r.nameplateKwh));
+              {rows.map(({ meterId, meterName, health: r }) => {
+                const raw = draft[meterId] ?? (r?.nameplateKwh == null ? "" : String(r.nameplateKwh));
                 const parsed = raw.trim() === "" ? null : Number(raw);
                 const valid = parsed === null || (Number.isFinite(parsed) && parsed > 0);
                 // Above nameplate is not an error to hide: it is the signal
                 // that the nameplate is wrong or the power sign is inverted.
-                const over = r.sohPct !== null && r.sohPct > 100;
+                const over = r?.sohPct != null && r.sohPct > 100;
                 return (
-                  <TableRow key={r.meterId}>
-                    <TableCell className="font-medium">{r.meterName}</TableCell>
+                  <TableRow key={meterId}>
+                    <TableCell className="font-medium">{meterName}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1.5">
                         <Input
@@ -88,26 +88,26 @@ export function BatteryHealthCard() {
                           value={raw}
                           disabled={!canWrite}
                           placeholder={t.soh.noNameplate}
-                          onChange={(e) => setDraft((d) => ({ ...d, [r.meterId]: e.target.value }))}
+                          onChange={(e) => setDraft((d) => ({ ...d, [meterId]: e.target.value }))}
                         />
                         {canWrite && (
                           <Button
                             size="sm"
                             variant="outline"
                             disabled={!valid || save.isPending}
-                            onClick={() => save.mutate({ meterId: r.meterId, nameplateKwh: parsed })}
+                            onClick={() => save.mutate({ meterId, nameplateKwh: parsed })}
                           >
                             {save.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : t.common.save}
                           </Button>
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="text-sm">{n1(r.efc, 2)}</TableCell>
+                    <TableCell className="text-sm">{n1(r?.efc, 2)}</TableCell>
                     <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
-                      {n1(r.throughputDischargedKwh, 0)} / {n1(r.throughputChargedKwh, 0)} kWh
+                      {n1(r?.throughputDischargedKwh, 0)} / {n1(r?.throughputChargedKwh, 0)} kWh
                     </TableCell>
                     <TableCell>
-                      {r.nameplateKwh === null ? (
+                      {r?.nameplateKwh == null ? (
                         <span className="text-xs text-muted-foreground">{t.soh.noNameplate}</span>
                       ) : r.sohPct === null ? (
                         <span className="text-xs text-muted-foreground" title={t.soh.pendingHint}>
@@ -129,13 +129,13 @@ export function BatteryHealthCard() {
                       )}
                     </TableCell>
                     <TableCell className="whitespace-nowrap text-xs">
-                      {r.lastEstimateAt ? fmtTime(r.lastEstimateAt) : "—"}
+                      {fmtTime(r?.lastEstimateAt)}
                     </TableCell>
                     <TableCell className="text-right">
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => setOpenFor((cur) => (cur === r.meterId ? null : r.meterId))}
+                        onClick={() => setOpenFor((cur) => (cur === meterId ? null : meterId))}
                       >
                         {t.soh.samples}
                       </Button>

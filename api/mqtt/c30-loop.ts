@@ -28,6 +28,10 @@ const states = new Map<number, PollState>();
 let devices: Meter[] = [];
 let refreshedAt = 0;
 let cleanedAt = 0;
+let polledSince: number | null = null;
+
+/** Since when this replica asks the devices; null = another one does. */
+export const busPolledSince = (): number | null => polledSince;
 
 /** One request per block of the device's register map. */
 export async function readRequests(meter: Meter, kind: RequestKind): Promise<NewRequest[]> {
@@ -103,8 +107,10 @@ export async function c30Tick(now = Date.now()): Promise<void> {
   try {
     if (!(await hasLease("c30-bus", LEASE_MS))) {
       states.clear();
+      polledSince = null;
       return;
     }
+    polledSince ??= now;
     if (process.env.C30_POLL !== "0") await pollDue(now);
     await Promise.all((await busyGateways()).map(pump));
     for (const batch of await endedBatches()) await storeC30Sample(batch);

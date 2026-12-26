@@ -4,6 +4,7 @@
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
+import { fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -158,12 +159,12 @@ export function ApiKeysCard() {
                 <TableCell className="font-mono text-xs">{k.prefix}…</TableCell>
                 <TableCell>{k.role}</TableCell>
                 <TableCell className="text-xs text-muted-foreground">
-                  {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "—"}
+                  {fmtTime(k.lastUsedAt)}
                 </TableCell>
                 <TableCell className="text-xs">
                   {k.expiresAt ? (
                     <span className="flex items-center gap-1">
-                      {new Date(k.expiresAt).toLocaleDateString()}
+                      {fmtTime(k.expiresAt)}
                       {new Date(k.expiresAt).getTime() <= keys.dataUpdatedAt && (
                         <Badge variant="destructive">{t.apiKeys.expiredStatus}</Badge>
                       )}

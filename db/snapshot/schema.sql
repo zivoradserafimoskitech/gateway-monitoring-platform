@@ -804,6 +804,7 @@ CREATE INDEX `alarm_supp_scope_idx` ON `alarm_suppressions` (`scope`,`ref_id`);
 CREATE INDEX `alarm_supp_org_idx` ON `alarm_suppressions` (`org_id`);
 CREATE INDEX `alarms_status_idx` ON `alarms` (`status`);
 CREATE INDEX `alarms_meter_idx` ON `alarms` (`meter_id`);
+CREATE INDEX `alarms_gateway_idx` ON `alarms` (`gateway_id`);
 CREATE INDEX `api_keys_org_idx` ON `api_keys` (`org_id`);
 CREATE INDEX `audit_created_idx` ON `audit_log` (`created_at`);
 CREATE INDEX `audit_org_idx` ON `audit_log` (`org_id`);

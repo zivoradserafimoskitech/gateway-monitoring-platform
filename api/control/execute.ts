@@ -27,6 +27,7 @@ import type { ModbusUnit } from "../lib/modbus-tcp";
 import { isModbusException, isRequestTimeout } from "../poller/backoff";
 import { emit } from "../webhooks/dispatch";
 import { noteManualWrite } from "../ems/state";
+import { guarded } from "../lib/error-reporting";
 import { withDevice } from "./device-link";
 import { encodeSetpoint, holdsSetpoint, type ControllableDef, type ControllableMap, type EncodedSetpoint } from "./encode";
 
@@ -323,4 +324,12 @@ export async function closeLostCommands(now = Date.now()): Promise<number> {
     })
     .where(and(eq(commands.status, "sent"), eq(commands.kind, "control"), lt(commands.createdAt, new Date(now - LOST_AFTER_MS))));
   return res.affectedRows;
+}
+
+let lostCommandTimer: NodeJS.Timeout | null = null;
+export function startLostCommandLoop(): void {
+  if (lostCommandTimer) return;
+  const tick = guarded("lost-commands", () => closeLostCommands());
+  lostCommandTimer = setInterval(() => void tick(), 30_000);
+  lostCommandTimer.unref();
 }

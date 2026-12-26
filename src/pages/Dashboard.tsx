@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
-import { StatCard, SeverityBadge, fmtTime } from "@/components/shared";
+import { StatCard, SeverityBadge, fmtClock, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Zap, Radio, Gauge, BellRing, Activity, Network } from "lucide-react";
@@ -83,7 +83,7 @@ export default function Dashboard() {
                 <XAxis
                   dataKey="ts"
                   tickFormatter={(v: Date) =>
-                    new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                    fmtClock(v)
                   }
                   fontSize={12}
                   stroke="currentColor"

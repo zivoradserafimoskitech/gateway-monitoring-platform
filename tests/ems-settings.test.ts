@@ -22,11 +22,11 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
     const org = await addOrg(db);
     const site = await addSite(db, "UTC", org);
     const gateway = await addGateway(db, "tcp", site, org);
-    const meter = (model: string) => addMeter(db, gateway, model, { orgId: org });
+    const meter = (model: string, over = {}) => addMeter(db, gateway, model, over);
     return {
       org,
       site,
-      battery: await meter("SIM-BESS"),
+      battery: await meter("SIM-BESS", { deviceType: "bess" }),
       grid: await meter("SIM-METER"),
       pv: await meter("SIM-PV"),
       operator: await addUser(db, org, "operator"),
@@ -102,14 +102,18 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
     await expect((await as(null)).ems.state()).rejects.toThrow("Login required");
 
     const viewer = await as(a.viewer);
-    expect(await viewer.ems.abilities({ meterId: a.battery.id })).toEqual({ power: { minKw: -40, maxKw: 40 }, limit: false, allowed: true });
-    expect(await viewer.ems.abilities({ meterId: a.pv.id })).toEqual({ power: null, limit: true, allowed: false });
-    await expect(viewer.ems.abilities({ meterId: b.battery.id })).rejects.toThrow("not found");
+    // Also a battery that nobody has set up: here is where it is done.
+    expect(await viewer.ems.batteries()).toEqual([
+      { meterId: a.battery.id, meterName: a.battery.name, health: null, economics: null, power: { minKw: -40, maxKw: 40 }, canBeLimited: false, allowed: true },
+    ]);
 
     const op = await as(a.operator);
-    await op.ems.gridLimits.addAsset({ siteId: a.site, meterId: a.pv.id, ratedKw: 10 });
+    await op.ems.gridLimits.addAsset({ siteId: a.site, meterId: a.pv.id, ratedKw: 10, priority: 1 });
     await op.ems.gridLimits.addAsset({ siteId: a.site, meterId: a.grid.id, ratedKw: 10 });
-    expect((await op.ems.gridLimits.assets({ siteId: a.site })).map((x) => x.canBeLimited).sort()).toEqual([false, true]);
+    expect(await op.ems.gridLimits.assets({ siteId: a.site })).toEqual([
+      expect.objectContaining({ meterId: a.pv.id, canBeLimited: true, allowed: false }),
+      expect.objectContaining({ meterId: a.grid.id, canBeLimited: false, allowed: true }),
+    ]);
   });
 
   it("switching the optimizer off takes its plan back at once", async () => {
@@ -123,7 +127,9 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
     expect(await op.ems.economics.set({ ...econ, optimizerEnabled: false })).toEqual({ ok: true, notPlanned: null });
     expect((await db.select().from(emsPlans)).map((p) => p.status)).toEqual(["superseded"]);
     // Switched on, it says at once what is missing.
-    expect(await op.ems.economics.set({ ...econ, optimizerEnabled: true })).toEqual({ ok: true, notPlanned: "battery nameplate not set" });
+    expect(await op.ems.economics.set({ ...econ, optimizerEnabled: true })).toEqual({ ok: true, notPlanned: "no_nameplate" });
+    await op.ems.health.setNameplate({ meterId: a.battery.id, nameplateKwh: 100 });
+    expect((await op.ems.batteries())[0]).toMatchObject({ health: { nameplateKwh: 100 }, economics: { optimizerEnabled: true, minSocPct: 10 } });
   });
 
   describe("over REST", () => {
@@ -143,6 +149,8 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
       const mine = await tariff(a.org);
       await tariff(b.org);
       expect((await rest(a.key, "GET", "/tariffs")).body.tariffs).toEqual([expect.objectContaining({ id: mine, name: "Market", timezone: "UTC" })]);
+      const listed = async () => (await (await as(a.viewer)).ems.tariffs.list()).map((t) => [t.id, t.lastPriceAt?.toISOString() ?? null]);
+      expect(await listed()).toEqual([[mine, null]]);
 
       const put = (body: unknown, key = a.key) => rest(key, "PUT", `/tariffs/${mine}/prices`, body);
       expect(await put(PRICES_EXAMPLE)).toEqual({ status: 200, body: { imported: 2 } });
@@ -151,6 +159,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
           p.hourStart.toISOString().slice(11, 16), p.importPrice, p.exportPrice, p.source,
         ]);
       expect(await stored()).toEqual([["00:00", 0.084, 0.061, "day-ahead"], ["01:00", 0.079, null, "day-ahead"]]);
+      expect(await listed()).toEqual([[mine, "2026-08-13T01:00:00.000Z"]]);
       const quarters = [0, 15, 30, 45].map((m) => ({ start: `2026-08-13T01:${String(m).padStart(2, "0")}:00Z`, importPrice: -m / 1000 }));
       expect((await put({ prices: quarters })).body).toEqual({ imported: 4 });
       expect(await stored()).toEqual([

@@ -205,7 +205,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     const plans = () => db.select().from(emsPlans).where(eq(emsPlans.meterId, bess.id)).orderBy(emsPlans.id);
     try {
       vi.setSystemTime(Date.parse("2026-12-01T00:00:00Z"));
-      expect((await optimizeBattery(bess.id)).skipped).toContain("no recent state of charge");
+      expect((await optimizeBattery(bess.id)).skipped).toBe("no_soc");
       let soc = 30;
       let bought = 0;
       let earned = 0;
@@ -233,17 +233,17 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
       // comes first; without the permission to plan nothing is left active.
       const active = async () => (await plans()).filter((p) => p.status === "active").map((p) => p.source);
       vi.setSystemTime(Date.now() + 20 * 60_000);
-      expect((await optimizeBattery(bess.id)).skipped).toContain("no recent state of charge");
+      expect((await optimizeBattery(bess.id)).skipped).toBe("no_soc");
       expect(await active()).toEqual(["tariff-optimizer"]);
       await db.insert(telemetry).values({ meterId: bess.id, ts: new Date(), valuesJson: { socPercent: 50 } });
       const hour = { validFrom: new Date(), validTo: new Date(Date.now() + 3_600_000) };
       await db.insert(emsPlans).values({ meterId: bess.id, orgId: 1, source: "erp", setpoints: [{ ts: new Date().toISOString(), kw: 5 }], ...hour });
-      expect((await optimizeBattery(bess.id)).skipped).toContain("plan from erp");
+      expect((await optimizeBattery(bess.id)).skipped).toBe("other_plan");
       expect(await active()).toEqual(["erp"]);
       await db.delete(emsPlans).where(eq(emsPlans.source, "erp"));
       expect((await optimizeBattery(bess.id)).skipped).toBeNull();
       await db.delete(tariffs);
-      expect((await optimizeBattery(bess.id)).skipped).toContain("no tariff");
+      expect((await optimizeBattery(bess.id)).skipped).toBe("no_tariff");
       expect(await active()).toEqual([]);
     } finally {
       for (const t of [tariffs, tariffPeriods, batteryHealth, batteryEconomics, emsPlans]) await db.delete(t);

@@ -2,6 +2,7 @@
 // OTA job table (create/cancel, operator-gated). SPEC-v10 §2 Ota.tsx.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { FirmwareRolloutCard } from "@/components/FirmwareRolloutCard";
 import { useI18n } from "@/i18n";
@@ -39,8 +40,7 @@ type JobType = "firmware" | "config";
 
 export default function Ota() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const canWrite = me.data?.user?.role === "admin" || me.data?.user?.role === "operator";
+  const { canWrite } = useAccess();
   const utils = trpc.useUtils();
 
   const gateways = trpc.gateways.list.useQuery();

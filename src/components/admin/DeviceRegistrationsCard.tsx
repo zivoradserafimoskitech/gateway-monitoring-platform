@@ -6,6 +6,7 @@
 // in advance and the gateway is stamped the moment it first publishes.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,7 +25,7 @@ export function DeviceRegistrationsCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
   const me = trpc.auth.me.useQuery();
-  const isAdmin = !me.data?.authRequired || me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const isSuper = me.data?.user?.isSuperadmin === true;
 
   const registrations = trpc.orgs.registrations.useQuery(undefined, { enabled: isAdmin });
