@@ -4,22 +4,22 @@
 //
 // Design notes:
 // - One TCP client per host:port, unit-ID addressing per device (Modbus TCP
-//   gateways commonly route multiple unit IDs over one socket).
+//   gateways commonly route multiple unit IDs over one socket); the same
+//   connection carries setpoint writes (api/lib/modbus-tcp.ts).
 // - Per-device independent poll loop at meters.pollIntervalSec with backoff.
 // - Registers are grouped into read blocks (same function code, gap ≤ 8,
 //   ≤ 120 words) so sparse vendor maps cost 1–3 round trips, not one per key.
 // - Decoded values go through the SAME hot path as gateway traffic
 //   (persistTelemetry → batch writer + liveness + alarm rules).
-import { hasLease } from "../lib/leader";
-import ModbusRTU from "modbus-serial";
+import { hasLease, otherReplicasAlive } from "../lib/leader";
+import { closeModbusConnections, withModbus } from "../lib/modbus-tcp";
 import { isNotNull } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { meters } from "@db/schema";
 import type { Meter } from "@db/schema";
 import { getRegisterMaps, persistTelemetry } from "../mqtt/handlers";
-import { decodeRegisters, buildBlocks } from "../modbus";
-import { shiftedAddress } from "@contracts/modbus";
-import { isTransportError, nextBackoffMs } from "./backoff";
+import { decodeRegisters, buildBlocks, busAddress, mapForUnit } from "../modbus";
+import { isModbusException, nextBackoffMs } from "./backoff";
 import { guarded } from "../lib/error-reporting";
 import { telemetryValueRejected } from "../lib/observability";
 
@@ -45,58 +45,16 @@ interface Task {
   stats: DeviceStats;
 }
 
-interface ConnEntry {
-  client: ModbusRTU;
-  busy: boolean;
-}
-
 const tasks = new Map<number, Task>();
-const conns = new Map<string, ConnEntry>();
 let refreshTimer: NodeJS.Timeout | null = null;
 let started = false;
 
-function connKey(host: string, port: number): string {
-  return `${host}:${port}`;
-}
-
-// In-flight connect attempts, keyed like `conns` — concurrent first polls of
-// devices sharing one host:port must await the SAME connect, not each open
-// their own socket (v4 finding #11: the losing socket leaked).
-const pendingConns = new Map<string, Promise<ConnEntry>>();
-
-async function getConn(host: string, port: number): Promise<ConnEntry> {
-  const key = connKey(host, port);
-  const existing = conns.get(key);
-  if (existing && existing.client.isOpen) return existing;
-  const inflight = pendingConns.get(key);
-  if (inflight) return inflight;
-  const attempt = (async (): Promise<ConnEntry> => {
-    const client = new ModbusRTU();
-    client.setTimeout(8000);
-    await client.connectTCP(host, { port });
-    const entry: ConnEntry = { client, busy: false };
-    conns.set(key, entry);
-    return entry;
-  })();
-  pendingConns.set(key, attempt);
-  try {
-    return await attempt;
-  } finally {
-    pendingConns.delete(key);
-  }
-}
-
-function dropConn(key: string): void {
-  const e = conns.get(key);
-  if (e) {
-    try {
-      e.client.close(() => undefined);
-    } catch {
-      /* ignore */
-    }
-    conns.delete(key);
-  }
-}
+/**
+ * Between polls the connection stays open, unless another replica is running:
+ * a device that accepts one client must then be free for the replica that has
+ * a setpoint to write.
+ */
+let keepConnections = true;
 
 async function pollDevice(task: Task): Promise<void> {
   const dev = task.device;
@@ -106,44 +64,41 @@ async function pollDevice(task: Task): Promise<void> {
   const maps = await getRegisterMaps();
   const map = maps.get(dev.model);
   if (!map || map.length === 0) throw new Error(`no register map for model '${dev.model}'`);
-  // Multi-object devices (e.g. ESMU ESBCM strings): shift block addresses per unit.
-  const unitId = dev.unitId ?? dev.modbusAddress;
-  const shifted = map.some((d) => d.addressStride)
-    ? map.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }))
-    : map;
-  const blocks = buildBlocks(shifted);
+  const unitId = busAddress(dev);
+  const blocks = buildBlocks(mapForUnit(map, dev));
 
-  const entry = await getConn(host, port);
-  // Serialize access per socket: wait for the slot, but bounded — a stuck
-  // holder must not spin us forever (v4 finding #12).
-  const busyDeadline = Date.now() + 15_000;
-  while (entry.busy) {
-    if (Date.now() > busyDeadline) throw new Error("socket busy >15s (concurrent poll stuck)");
-    await new Promise((r) => setTimeout(r, 50));
+  const { values, refused } = await withModbus(
+    { host, port, unitId },
+    async (unit) => {
+      const values: Record<string, number> = {};
+      const refused: string[] = [];
+      for (const block of blocks) {
+        let buffer: Buffer;
+        try {
+          buffer = await unit.read(block.functionCode, block.start, block.words);
+        } catch (err) {
+          // One range this firmware does not have must not silence the rest of
+          // the device. No answer at all is different: stop asking.
+          if (!isModbusException(err)) throw err;
+          refused.push(`registers ${block.start}–${block.start + block.words - 1}: ${(err as Error).message}`);
+          continue;
+        }
+        const decoded = decodeRegisters(block.defs, buffer, block.start);
+        Object.assign(values, decoded.values);
+        for (const r of decoded.rejected) telemetryValueRejected(r.key);
+      }
+      return { values, refused };
+    },
+    { keepOpen: keepConnections },
+  );
+  if (blocks.length > 0 && refused.length === blocks.length) throw new Error(refused.join("; "));
+  if (Object.keys(values).length > 0) {
+    await persistTelemetry(dev, values, { poller: "tcp", host, port });
   }
-  entry.busy = true;
-  try {
-    entry.client.setID(dev.unitId ?? dev.modbusAddress);
-    const values: Record<string, number> = {};
-    for (const block of blocks) {
-      const res =
-        block.functionCode === 3
-          ? await entry.client.readHoldingRegisters(block.start, block.words)
-          : await entry.client.readInputRegisters(block.start, block.words);
-      const decoded = decodeRegisters(block.defs, res.buffer, block.start);
-      Object.assign(values, decoded.values);
-      for (const r of decoded.rejected) telemetryValueRejected(r.key);
-    }
-    if (Object.keys(values).length > 0) {
-      await persistTelemetry(dev, values, { poller: "tcp", host, port });
-    }
-    task.stats.polls++;
-    task.stats.lastOkAt = new Date();
-    task.stats.lastError = null;
-    task.backoffMs = 0;
-  } finally {
-    entry.busy = false;
-  }
+  task.stats.polls++;
+  task.stats.lastOkAt = new Date();
+  task.stats.lastError = refused.length > 0 ? refused.join("; ") : null;
+  task.backoffMs = 0;
 }
 
 // Audit wave 4: runTask already catches device-level poll failures (backoff
@@ -167,13 +122,7 @@ async function runTask(task: Task): Promise<void> {
   } catch (err) {
     task.stats.failures++;
     task.stats.lastError = err instanceof Error ? err.message : String(err);
-    // Exponential backoff capped at 5 min. Drop the shared socket ONLY on
-    // transport-level failures — a device-level error (bad register, one dead
-    // unit) must not disconnect the other units sharing host:port (#10).
-    task.backoffMs = nextBackoffMs(task.backoffMs);
-    if (isTransportError(err)) {
-      dropConn(connKey(task.device.host!, task.device.port ?? 502));
-    }
+    task.backoffMs = nextBackoffMs(task.backoffMs); // capped at 5 min
   }
   scheduleNext(task);
 }
@@ -196,6 +145,7 @@ function stopAllTasks(): void {
     if (task.timer) clearTimeout(task.timer);
     tasks.delete(id);
   }
+  closeModbusConnections();
 }
 
 async function refreshDevices(): Promise<void> {
@@ -215,6 +165,7 @@ async function refreshDevices(): Promise<void> {
   let rows: Meter[] = [];
   try {
     rows = await db.select().from(meters).where(isNotNull(meters.host));
+    keepConnections = !(await otherReplicasAlive());
   } catch (err) {
     console.error("[poller] device refresh failed:", err instanceof Error ? err.message : err);
     return;
@@ -224,10 +175,8 @@ async function refreshDevices(): Promise<void> {
     seen.add(dev.id);
     const existing = tasks.get(dev.id);
     if (existing) {
-      if (!sameConfig(existing.device, dev)) {
-        existing.device = dev; // next poll picks up new config
-        existing.backoffMs = 0;
-      }
+      if (!sameConfig(existing.device, dev)) existing.backoffMs = 0;
+      existing.device = dev; // the next poll uses the row as it is now
     } else {
       const task: Task = {
         device: dev,
@@ -249,6 +198,7 @@ async function refreshDevices(): Promise<void> {
       tasks.delete(id);
     }
   }
+  closeModbusConnections(new Set(rows.map((d) => `${d.host}:${d.port ?? 502}`)));
 }
 
 export function startPollerService(): void {
@@ -272,7 +222,7 @@ export function getPollerStatus() {
       name: t.device.name,
       host: t.device.host,
       port: t.device.port ?? 502,
-      unitId: t.device.unitId ?? t.device.modbusAddress,
+      unitId: busAddress(t.device),
       model: t.device.model,
       intervalSec: t.device.pollIntervalSec,
       polls: t.stats.polls,

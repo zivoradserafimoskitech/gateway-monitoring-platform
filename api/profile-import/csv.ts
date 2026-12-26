@@ -5,11 +5,16 @@
 // adding a vendor becomes a data-entry task, not a code change.
 //
 // Canonical CSV shape (export writes exactly this header):
-//   key,address,fc,type,scale,unit,writable,min,max,description
+//   key,address,fc,type,scale,unit,writable,min,max,description,
+//   wordSwap,valueOffset,strideFirstUnit,stride
 //
 // - `fc` is 3|4 for read rows, 6|16 for write-only rows. A writable row with
 //   fc 3 is a holding register that is BOTH readable and writable: it lands in
-//   registerMap (fc 3) AND in the controllable whitelist (written via FC6).
+//   registerMap (fc 3) AND in the controllable whitelist (written via FC6, or
+//   FC16 when the value takes two registers). When a value is written
+//   somewhere else than it is read, its key has two rows.
+// - The last four are optional: 32-bit values with the low word first, an
+//   offset added after scaling, and the address step between equal units.
 // - `scale` means value = raw × scale (same as RegisterDef.scale). The
 //   controllable whitelist stores the INVERSE (register value = setpoint ×
 //   ControllableDef.scale), so export divides and import inverts — round-trip
@@ -17,7 +22,7 @@
 // - min/max on writable rows are NAMEPLATE limits (constraint #4), never the
 //   register's theoretical range — both are REQUIRED on writable rows.
 import type { RegisterDef, RegisterType } from "@contracts/modbus";
-import type { ControllableMap } from "../control/execute";
+import { controllableProblem, setpointType, type ControllableDef, type ControllableMap } from "../control/encode";
 
 export const CANONICAL_COLUMNS = [
   "key",
@@ -30,6 +35,10 @@ export const CANONICAL_COLUMNS = [
   "min",
   "max",
   "description",
+  "wordSwap",
+  "valueOffset", // not "offset", which in vendor tables is often an address
+  "strideFirstUnit",
+  "stride",
 ] as const;
 export type CanonicalColumn = (typeof CANONICAL_COLUMNS)[number];
 
@@ -46,10 +55,14 @@ const HEADER_SYNONYMS: Record<CanonicalColumn, string[]> = {
   min: ["min", "minimum", "minvalue", "low", "lowerlimit", "rangemin"],
   max: ["max", "maximum", "maxvalue", "high", "upperlimit", "rangemax"],
   description: ["description", "desc", "label", "comment", "comments", "notes", "note", "text"],
+  wordSwap: ["wordswap", "swap", "wordorder", "byteorder", "endian", "endianness"],
+  valueOffset: ["valueoffset", "bias"],
+  strideFirstUnit: ["stridefirstunit"],
+  stride: ["stride", "addressstride"],
 };
 
-// Columns a usable map cannot do without. unit/writable/min/max/description
-// may be absent (empty cells then apply: unit="", writable=false, no bounds).
+// Columns a usable map cannot do without. The others may be absent (empty
+// cells then apply: unit="", writable=false, no bounds, no word swap).
 const REQUIRED_COLUMNS: CanonicalColumn[] = ["key", "address", "fc", "type", "scale"];
 
 export type ColumnMapping = Partial<Record<CanonicalColumn, string>>;
@@ -66,6 +79,9 @@ export interface CsvRegisterRow {
   min?: number;
   max?: number;
   description: string;
+  wordSwap?: boolean;
+  offset?: number;
+  addressStride?: { firstUnit: number; stride: number };
 }
 
 export interface ImportError {
@@ -173,6 +189,9 @@ const TYPE_SYNONYMS: Record<string, RegisterType> = {
 const WRITABLE_TRUE = new Set(["true", "yes", "y", "1", "w", "rw", "write", "writable", "readwrite"]);
 const WRITABLE_FALSE = new Set(["", "false", "no", "n", "0", "r", "ro", "read", "readonly", "read only"]);
 
+const SWAPPED = new Set(["true", "yes", "y", "1", "cdab", "swapped", "lowwordfirst"]);
+const NOT_SWAPPED = new Set(["", "false", "no", "n", "0", "ab", "abcd", "big", "bigendian", "highwordfirst"]);
+
 function parseFc(raw: string): 3 | 4 | 6 | 16 | null {
   const digits = raw.toLowerCase().replace(/^(fc|0x)/, "").replace(/[^0-9].*$/, "");
   const n = Number(digits);
@@ -229,6 +248,10 @@ export function parseProfileCsv(text: string, mapping: ColumnMapping = {}): Pars
     min: colIndex("min"),
     max: colIndex("max"),
     description: colIndex("description"),
+    wordSwap: colIndex("wordSwap"),
+    valueOffset: colIndex("valueOffset"),
+    strideFirstUnit: colIndex("strideFirstUnit"),
+    stride: colIndex("stride"),
   };
   const cell = (fields: string[], i: number): string => (i === -1 ? "" : (fields[i] ?? "").trim());
 
@@ -283,6 +306,22 @@ export function parseProfileCsv(text: string, mapping: ColumnMapping = {}): Pars
       fail(`row '${key}': invalid max '${maxRaw}'`);
       return;
     }
+    const order = normalizeHeader(cell(fields, idx.wordSwap));
+    if (!SWAPPED.has(order) && !NOT_SWAPPED.has(order)) {
+      fail(`row '${key}': word order '${cell(fields, idx.wordSwap)}' is not supported (ABCD, or CDAB = low word first)`);
+      return;
+    }
+    const offset = parseNum(cell(fields, idx.valueOffset));
+    if (offset === null && cell(fields, idx.valueOffset) !== "") {
+      fail(`row '${key}': invalid offset '${cell(fields, idx.valueOffset)}'`);
+      return;
+    }
+    const stride = parseNum(cell(fields, idx.stride));
+    const firstUnit = parseNum(cell(fields, idx.strideFirstUnit)) ?? 1;
+    if (cell(fields, idx.stride) !== "" && (stride === null || !Number.isInteger(stride) || stride < 1 || !Number.isInteger(firstUnit) || firstUnit < 1)) {
+      fail(`row '${key}': stride and its first unit must be whole numbers from 1 up`);
+      return;
+    }
     rows.push({
       row: rowNo,
       key,
@@ -295,6 +334,9 @@ export function parseProfileCsv(text: string, mapping: ColumnMapping = {}): Pars
       min: min ?? undefined,
       max: max ?? undefined,
       description: cell(fields, idx.description),
+      ...(SWAPPED.has(order) ? { wordSwap: true } : {}),
+      ...(offset ? { offset } : {}),
+      ...(stride !== null ? { addressStride: { firstUnit, stride } } : {}),
     });
   });
   return { headers, mapping: resolved, rows, errors };
@@ -312,14 +354,18 @@ function wordsOfType(t: RegisterType): number {
  */
 export function validateImportRows(rows: CsvRegisterRow[]): ImportError[] {
   const errors: ImportError[] = [];
-  const byKey = new Map<string, CsvRegisterRow>();
+  // One row that is read and one that is only written may share a key: the
+  // value is then written somewhere else than it is read.
+  const writeOnly = (r: CsvRegisterRow): boolean => r.writable && r.fc !== 3;
+  const seen = new Map<string, CsvRegisterRow>();
   for (const r of rows) {
-    const dup = byKey.get(r.key);
+    const half = `${r.key} ${writeOnly(r) ? "write" : "read"}`;
+    const dup = seen.get(half) ?? (r.writable ? rows.find((o) => o.key === r.key && o !== r && o.row < r.row && o.writable) : undefined);
     if (dup) {
       errors.push({ row: r.row, message: `duplicate key '${r.key}' (first defined on line ${dup.row})` });
       continue;
     }
-    byKey.set(r.key, r);
+    seen.set(half, r);
 
     if (r.writable) {
       if (r.fc === 4) {
@@ -334,6 +380,13 @@ export function validateImportRows(rows: CsvRegisterRow[]): ImportError[] {
             `writable row '${r.key}' requires BOTH min and max — these are NAMEPLATE limits ` +
             `(e.g. ± rated power) that the control path clamps against, not the register's theoretical range`,
         });
+      } else if (r.min < r.max) {
+        const problem = r.offset
+          ? "a register with an offset cannot be written"
+          : r.addressStride
+            ? "a register whose address depends on the unit cannot be written"
+            : controllableProblem(toControllable(r));
+        if (problem) errors.push({ row: r.row, message: `writable row '${r.key}': ${problem}` });
       }
     } else if (r.fc === 6 || r.fc === 16) {
       errors.push({ row: r.row, message: `row '${r.key}': fc ${r.fc} is a write function code — mark the row writable=true` });
@@ -377,6 +430,21 @@ export function validateImportRows(rows: CsvRegisterRow[]): ImportError[] {
 // ─── Rows → device_profiles maps ────────────────────────────────────────────
 const invertScale = (s: number): number => Number((1 / s).toPrecision(12));
 
+function toControllable(r: CsvRegisterRow): ControllableDef {
+  return {
+    address: r.address,
+    // A readable register (fc 3) is written with the function its type needs.
+    fc: r.fc === 6 || r.fc === 16 ? r.fc : wordsOfType(r.type) === 2 ? 16 : 6,
+    min: r.min as number,
+    max: r.max as number,
+    scale: invertScale(r.scale),
+    type: r.type,
+    ...(r.wordSwap ? { wordSwap: true } : {}),
+    unit: r.unit || undefined,
+    description: r.description || undefined,
+  };
+}
+
 /**
  * Split validated rows into the registerMap (reads) and the controllable
  * whitelist (writes — the exact shape executeControl enforces).
@@ -386,15 +454,7 @@ export function rowsToProfileMaps(rows: CsvRegisterRow[]): { registerMap: Regist
   const controllable: ControllableMap = {};
   for (const r of rows) {
     if (r.writable) {
-      controllable[r.key] = {
-        address: r.address,
-        fc: r.fc === 16 ? 16 : 6, // a readable holding register (fc 3) is written via FC6; fc 4 writable is rejected by validation
-        min: r.min as number,
-        max: r.max as number,
-        scale: invertScale(r.scale),
-        unit: r.unit || undefined,
-        description: r.description || undefined,
-      };
+      controllable[r.key] = toControllable(r);
       // fc 6/16 write-only rows are not readable through the telemetry path.
       if (r.fc !== 3) continue;
     }
@@ -408,6 +468,9 @@ export function rowsToProfileMaps(rows: CsvRegisterRow[]): { registerMap: Regist
       unit: r.unit,
       ...(r.min !== undefined ? { min: r.min } : {}),
       ...(r.max !== undefined ? { max: r.max } : {}),
+      ...(r.wordSwap ? { wordSwap: true } : {}),
+      ...(r.offset ? { offset: r.offset } : {}),
+      ...(r.addressStride ? { addressStride: r.addressStride } : {}),
     });
   }
   return { registerMap, controllable };
@@ -420,48 +483,71 @@ function csvEscape(s: string): string {
 
 const restoreScale = (s: number): number => Number((1 / s).toPrecision(12));
 
+/** Can one row say how this key is read and how it is written? */
+function sameRegister(d: RegisterDef, c: ControllableDef): boolean {
+  return (
+    d.functionCode === 3 &&
+    d.address === c.address &&
+    d.type === setpointType(c) &&
+    (d.wordSwap ?? false) === (c.wordSwap ?? false) &&
+    d.scale === restoreScale(c.scale ?? 1) &&
+    (d.unit || "") === (c.unit || "") &&
+    d.min === c.min &&
+    d.max === c.max &&
+    !d.offset &&
+    !d.addressStride &&
+    (c.fc ?? 6) === (wordsOfType(d.type) === 2 ? 16 : 6)
+  );
+}
+
 /**
- * Flatten a profile back to the canonical CSV. Controllable keys become
- * writable=true rows; a key present in BOTH maps exports as a single writable
- * fc-3 row (the readable holding register case).
+ * Flatten a profile back to the canonical CSV: importing it gives the same
+ * maps. A key that is read and written in the same register is one writable
+ * fc-3 row; one that is written elsewhere has a row for each.
  */
 export function profileMapsToCsv(registerMap: RegisterDef[], controllable: ControllableMap | null | undefined): string {
   const lines: string[] = [CANONICAL_COLUMNS.join(",")];
+  const emit = (row: Partial<Record<CanonicalColumn, string | number | boolean | undefined>>): void => {
+    lines.push(CANONICAL_COLUMNS.map((col) => csvEscape(String(row[col] ?? ""))).join(","));
+  };
   const emitted = new Set<string>();
   for (const d of registerMap) {
     const c = controllable?.[d.key];
-    emitted.add(d.key);
-    lines.push(
-      [
-        csvEscape(d.key),
-        String(d.address),
-        String(d.functionCode),
-        d.type,
-        String(d.scale),
-        csvEscape(d.unit ?? ""),
-        c ? "true" : "false",
-        c ? String(c.min) : (d.min !== undefined ? String(d.min) : ""),
-        c ? String(c.max) : (d.max !== undefined ? String(d.max) : ""),
-        csvEscape(c?.description ?? d.label ?? ""),
-      ].join(","),
-    );
+    const both = c !== undefined && sameRegister(d, c);
+    if (both) emitted.add(d.key);
+    emit({
+      key: d.key,
+      address: d.address,
+      fc: d.functionCode,
+      type: d.type,
+      scale: d.scale,
+      unit: d.unit,
+      writable: both,
+      min: d.min,
+      max: d.max,
+      description: (both ? c.description : undefined) ?? d.label,
+      wordSwap: d.wordSwap || undefined,
+      valueOffset: d.offset || undefined,
+      strideFirstUnit: d.addressStride?.firstUnit,
+      stride: d.addressStride?.stride,
+    });
   }
   for (const [key, c] of Object.entries(controllable ?? {})) {
     if (emitted.has(key)) continue;
-    lines.push(
-      [
-        csvEscape(key),
-        String(c.address),
-        String(c.fc ?? 6),
-        "i16", // controllable defs carry no register type; writes are 16-bit
-        String(restoreScale(c.scale ?? 1)),
-        csvEscape(c.unit ?? ""),
-        "true",
-        String(c.min),
-        String(c.max),
-        csvEscape(c.description ?? ""),
-      ].join(","),
-    );
+    const type = setpointType(c);
+    emit({
+      key,
+      address: c.address,
+      fc: c.fc ?? (wordsOfType(type) === 2 ? 16 : 6),
+      type,
+      scale: restoreScale(c.scale ?? 1),
+      unit: c.unit,
+      writable: true,
+      min: c.min,
+      max: c.max,
+      description: c.description,
+      wordSwap: c.wordSwap || undefined,
+    });
   }
   return lines.join("\n") + "\n";
 }

@@ -112,7 +112,7 @@ async function main() {
       .where(and(eq(commands.meterId, esmuId), isNull(commands.userId), sql`id > ${cmdIdAfter}`))
       .orderBy(desc(commands.id));
 
-  // Current SoC from the telemetry store (what freshForControl will read).
+  // Current SoC from the telemetry store (what recentForControl will read).
   const socRow = (await db.execute(
     sql`select json_unquote(json_extract(values_json,'$.socPercent')) as soc from telemetry where meter_id = ${esmuId} order by ts desc limit 1`,
   ))[0] as unknown as Array<{ soc: string | null }>;

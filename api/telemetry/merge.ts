@@ -11,7 +11,7 @@
 // would weight a 1-sample part like a 3600-sample one), and the
 // counterReset / estimated flags are sticky. demandDerived is the opposite:
 // it only survives if BOTH parts derived their demand from active power.
-import type { DailyReportRow, EnergyIntervalBucket, HistoryPoint } from "./types";
+import type { DailyReportRow, EnergyIntervalBucket, HistoryPoint, Readings } from "./types";
 
 const round = (v: number, dp: number) => {
   const f = 10 ** dp;
@@ -120,3 +120,24 @@ export function mergeHistoryPoints(parts: HistoryPoint[][]): HistoryPoint[] {
   }
   return [...map.values()].sort((a, b) => a.ts.getTime() - b.ts.getTime());
 }
+
+/** Newest value per device and metric; for TelemetryStore.recentForControl. */
+export function newestReadings(
+  rows: Array<{ meterId: number; ts: Date; values: Record<string, unknown> }>,
+): Map<number, Readings> {
+  const out = new Map<number, Readings>();
+  for (const row of rows) {
+    const at = row.ts.getTime();
+    let readings = out.get(row.meterId);
+    if (!readings) out.set(row.meterId, (readings = {}));
+    for (const [key, value] of Object.entries(row.values)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      if (!readings[key] || readings[key].at <= at) readings[key] = { value, at };
+    }
+  }
+  return out;
+}
+
+/** Clocks of two replicas differ a little; a sample from the future beyond
+ *  that is a wrong clock, not news. */
+export const CLOCK_SKEW_MS = 5_000;

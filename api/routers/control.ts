@@ -7,6 +7,7 @@ import { createRouter, authed, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import { commands, meters } from "@db/schema";
 import { ControlError, controllableForModel, executeAndLog, executeControl, verificationForModel } from "../control/execute";
+import { emergencyStop, releaseStop } from "../control/stop";
 import { assertOrgRead, assertOrgWrite, meterOrg } from "../lib/org-scope";
 
 export const controlRouter = createRouter({
@@ -98,11 +99,8 @@ export const controlRouter = createRouter({
       }
     }),
 
-  // §9.4 emergency stop. Refusing every write to one device is a safety action,
-  // not a configuration change: with four automatic writers plus the watchdog
-  // now commanding plant, "stop touching this device" had no expression at all.
-  // The lock is read straight from the database inside executeControl, so it
-  // binds the next tick rather than the next cache expiry.
+  // §9.4 emergency stop (api/control/stop.ts): the lock at once, then zero.
+  // The answer says whether the device has confirmed it.
   setLock: operator
     .input(
       z.object({
@@ -117,40 +115,12 @@ export const controlRouter = createRouter({
       const meter = rows[0];
       if (!meter) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
       assertOrgWrite(ctx.user, meter.orgId, "Device");
-
-      if (input.locked) {
-        // Drive to a safe state BEFORE locking, not after: the lock refuses
-        // every write including this one, so the order is what decides whether
-        // an emergency stop actually stops anything. Best effort — a device
-        // that cannot be reached is exactly the case where the lock matters
-        // most, so failing to reach it must not prevent the lock.
-        let safeState = "no writable setpoint to zero";
-        try {
-          const allowed = await controllableForModel(meter.model);
-          const key = Object.keys(allowed).find((k) => allowed[k].min <= 0 && allowed[k].max >= 0);
-          if (key) {
-            const res = await executeAndLog(meter, key, 0, ctx.user?.id ?? null);
-            safeState = `${key} → 0 (${res.status})`;
-          }
-        } catch (err) {
-          safeState = `safe-state write failed: ${err instanceof Error ? err.message : String(err)}`;
-        }
-        await db
-          .update(meters)
-          .set({
-            controlLockedAt: new Date(),
-            controlLockedBy: ctx.user?.id ?? null,
-            controlLockReason: input.reason?.trim() || null,
-          })
-          .where(eq(meters.id, input.meterId));
-        return { ok: true, locked: true, safeState };
+      if (!input.locked) {
+        await releaseStop(meter.id);
+        return { ok: true, locked: false, stopped: false, safeState: null };
       }
-
-      await db
-        .update(meters)
-        .set({ controlLockedAt: null, controlLockedBy: null, controlLockReason: null })
-        .where(eq(meters.id, input.meterId));
-      return { ok: true, locked: false, safeState: null };
+      const res = await emergencyStop(meter, ctx.user?.id ?? null, input.reason?.trim() || null);
+      return { ok: true, locked: true, stopped: res.stopped, safeState: res.detail };
     }),
 
   history: authed

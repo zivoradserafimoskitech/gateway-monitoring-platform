@@ -231,7 +231,7 @@ test("exportCsv: viewer MAY export; returns canonical CSV with writable rows fla
   const res = await caller("viewer").exportCsv({ id: 7 });
   assert.equal(res.filename, "vendor-x-bess-100.csv");
   const lines = res.csv.trim().split("\n");
-  assert.equal(lines[0], HEADER);
+  assert.ok(lines[0].startsWith(HEADER));
   assert.ok(lines.some((l) => l.startsWith("activePowerSetpointKw,13051,6,i16,0.1,kW,true,-100,100")));
   // round-trip through the parser: the exported CSV re-imports cleanly
   const back = parseProfileCsv(res.csv);

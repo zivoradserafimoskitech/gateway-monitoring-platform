@@ -7,6 +7,7 @@ import {
   timestamp,
   bigint,
   int,
+  smallint,
   tinyint,
   double,
   boolean,
@@ -107,6 +108,9 @@ export const meters = mysqlTable(
     pollIntervalSec: int("poll_interval_sec").notNull().default(60),
     status: mysqlEnum("status", ["online", "offline"]).notNull().default("offline"),
     lastSeenAt: timestamp("last_seen_at"),
+    // C30: when it last sent something the platform had not asked for. A module
+    // that reads its bus by itself is not polled as well (api/mqtt/c30-loop.ts).
+    selfReportedAt: timestamp("self_reported_at"),
     // v8/D2: owning org.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
     createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -469,11 +473,59 @@ export const commands = mysqlTable(
     reqStart: int("req_start"),
     reqQuantity: int("req_quantity"),
     respondedAt: timestamp("responded_at"),
+    // Which strategy sent it (plan:<source>, peak:<id>, …); null = a person.
+    origin: varchar("origin", { length: 80 }),
   },
-  (t) => [index("commands_gateway_idx").on(t.gatewayId), index("commands_meter_idx").on(t.meterId)],
+  (t) => [
+    index("commands_gateway_idx").on(t.gatewayId),
+    index("commands_meter_idx").on(t.meterId),
+    index("commands_status_idx").on(t.status, t.createdAt),
+  ],
 );
 export type Command = typeof commands.$inferSelect;
 export type InsertCommand = typeof commands.$inferInsert;
+
+// Requests to devices behind transparent (C30) gateways, shared by all
+// replicas: whichever receives the answer finds the request here
+// (api/mqtt/c30-bus.ts). Rows are kept for an hour.
+export const c30Requests = mysqlTable(
+  "c30_requests",
+  {
+    id: bigint("id", { mode: "number", unsigned: true }).autoincrement().primaryKey(),
+    gatewayId: bigint("gateway_id", { mode: "number", unsigned: true }).notNull(),
+    // = gateway_id while waiting for the answer; unique, because the RS-485 bus
+    // behind a gateway carries one request at a time.
+    inflightGateway: bigint("inflight_gateway", { mode: "number", unsigned: true }),
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }),
+    kind: varchar("kind", { length: 8 }).notNull(), // write | verify | read | poll
+    priority: tinyint("priority").notNull(), // lower goes first
+    // The reads that make up one sample of a device.
+    batch: varchar("batch", { length: 32 }),
+    slave: smallint("slave").notNull(),
+    fc: smallint("fc").notNull(),
+    start: int("start").notNull(),
+    quantity: int("quantity").notNull(),
+    frame: varchar("frame", { length: 520 }).notNull(),
+    response: varchar("response", { length: 520 }),
+    status: varchar("status", { length: 8 }).notNull(), // queued | sent | done | refused | timeout | failed
+    error: varchar("error", { length: 255 }),
+    commandId: bigint("command_id", { mode: "number", unsigned: true }),
+    createdAt: timestamp("created_at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    // A setpoint that could not be sent by then must not be sent at all.
+    sendBy: timestamp("send_by", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    sentAt: timestamp("sent_at", { fsp: 3 }),
+    answerBy: timestamp("answer_by", { fsp: 3 }),
+    doneAt: timestamp("done_at", { fsp: 3 }),
+  },
+  (t) => [
+    uniqueIndex("c30_requests_inflight_unique").on(t.inflightGateway),
+    index("c30_requests_next_idx").on(t.gatewayId, t.status, t.priority, t.id),
+    index("c30_requests_status_idx").on(t.status, t.createdAt),
+    index("c30_requests_batch_idx").on(t.batch),
+    index("c30_requests_meter_idx").on(t.meterId, t.id),
+  ],
+);
+export type C30Request = typeof c30Requests.$inferSelect;
 
 // ─── Multi-tenancy (v8 D2) ───────────────────────────────────────────────────
 // Every tenant-owned row carries org_id (backfilled to "Default Org"). The
@@ -825,9 +877,8 @@ export const emsSchedules = mysqlTable(
 export type EmsSchedule = typeof emsSchedules.$inferSelect;
 export type InsertEmsSchedule = typeof emsSchedules.$inferInsert;
 
-// Automatic peak shaving: watch source_meter_id import power; when it exceeds
-// threshold_kw, discharge bess_meter_id at min(import − threshold, max_discharge_kw);
-// stop when import falls below threshold_kw − hysteresis_kw.
+// Automatic peak shaving: keep the import at source_meter_id below
+// threshold_kw by discharging bess_meter_id (api/ems/arbiter.ts).
 export const emsPeakShaving = mysqlTable(
   "ems_peak_shaving",
   {
@@ -838,6 +889,12 @@ export const emsPeakShaving = mysqlTable(
     thresholdKw: double("threshold_kw").notNull(),
     hysteresisKw: double("hysteresis_kw").notNull().default(0),
     maxDischargeKw: double("max_discharge_kw").notNull(),
+    // Never shave below this state of charge; null = only the limits set for
+    // the battery itself apply.
+    minSoc: double("min_soc"),
+    // The source is a grid meter, whose reading falls when the battery
+    // discharges. False for a meter that sees only the load.
+    sourceIncludesBess: boolean("source_includes_bess").notNull().default(true),
     enabled: boolean("enabled").notNull().default(true),
     // v8/D2: owning org.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
@@ -852,6 +909,38 @@ export const emsPeakShaving = mysqlTable(
 );
 export type EmsPeakShaving = typeof emsPeakShaving.$inferSelect;
 export type InsertEmsPeakShaving = typeof emsPeakShaving.$inferInsert;
+
+// What the energy controller wants from each device, and what the device has
+// confirmed. A row exists for as long as the platform is responsible for the
+// device's setpoint: it is deleted when nothing wants the device any more AND
+// the device has confirmed that it is back at rest (0 kW, or 100 % for a
+// production limit). See api/ems/state.ts.
+export const emsDeviceState = mysqlTable(
+  "ems_device_state",
+  {
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
+    channel: varchar("channel", { length: 8 }).notNull(), // power | limit
+    // kW with + = discharge, or % of rated power for a production limit.
+    target: double("target").notNull(),
+    // What the device last confirmed; null = unknown.
+    applied: double("applied"),
+    source: varchar("source", { length: 16 }).notNull(), // grid|peak|plan|schedule|release|stop
+    ref: varchar("ref", { length: 80 }),
+    reason: varchar("reason", { length: 255 }),
+    // Held at rest by a state-of-charge limit: low | high | unknown.
+    blocked: varchar("blocked", { length: 8 }),
+    // ok | failed (not reached) | rejected (refused before it was sent) |
+    // manual (a person has written to the device since)
+    status: varchar("status", { length: 8 }).notNull(),
+    attempts: int("attempts").notNull().default(0),
+    changedAt: timestamp("changed_at").notNull().defaultNow(),
+    sentAt: timestamp("sent_at"),
+    nextRetryAt: timestamp("next_retry_at"),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.meterId, t.channel] })],
+);
+export type EmsDeviceState = typeof emsDeviceState.$inferSelect;
 
 // ─── v9: externally-pushed EMS plans (Contract A, VoltTrade optimizer) ───────
 // Time-boxed setpoint series pushed via PUT /api/v1/devices/:id/ems-plan.

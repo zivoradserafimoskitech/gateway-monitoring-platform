@@ -1,6 +1,6 @@
 // Minimal Modbus RTU codec for the C30 transparent channel.
 // Frames travel as raw binary inside MQTT payloads (d2g/{uid} up, g2d/{uid} down).
-import type { RegisterDef } from "@contracts/modbus";
+import { shiftedAddress, type RegisterDef } from "@contracts/modbus";
 
 export function crc16(buf: Buffer): number {
   let crc = 0xffff;
@@ -31,11 +31,30 @@ export function buildReadRequest(
   return frame;
 }
 
+/** Write registers: fc 6 for one, fc 16 for several. */
+export function buildWriteRequest(slave: number, functionCode: 6 | 16, address: number, words: number[]): Buffer {
+  const body = Buffer.alloc(functionCode === 6 ? 6 : 7 + words.length * 2);
+  body.writeUInt8(slave, 0);
+  body.writeUInt8(functionCode, 1);
+  body.writeUInt16BE(address, 2);
+  if (functionCode === 6) body.writeUInt16BE(words[0], 4);
+  else {
+    body.writeUInt16BE(words.length, 4);
+    body.writeUInt8(words.length * 2, 6);
+    words.forEach((w, i) => body.writeUInt16BE(w, 7 + i * 2));
+  }
+  const crc = Buffer.alloc(2);
+  crc.writeUInt16LE(crc16(body));
+  return Buffer.concat([body, crc]);
+}
+
 export interface ParsedResponse {
   slave: number;
   functionCode: number;
   exception?: number;
   data?: Buffer; // register payload bytes (after byte-count)
+  /** Answer to a write: the address, and the value (fc 6) or count (fc 16). */
+  echo?: { address: number; value: number };
 }
 
 export function parseResponse(frame: Buffer): ParsedResponse | null {
@@ -48,6 +67,10 @@ export function parseResponse(frame: Buffer): ParsedResponse | null {
   const functionCode = frame.readUInt8(1);
   if (functionCode & 0x80) {
     return { slave, functionCode: functionCode & 0x7f, exception: frame.readUInt8(2) };
+  }
+  if (functionCode === 6 || functionCode === 16) {
+    if (frame.length !== 8) return null;
+    return { slave, functionCode, echo: { address: frame.readUInt16BE(2), value: frame.readUInt16BE(4) } };
   }
   const byteCount = frame.readUInt8(2);
   if (frame.length < 3 + byteCount + 2) return null;
@@ -66,6 +89,24 @@ export function registerSpan(map: RegisterDef[]): { start: number; quantity: num
   const quantity = end - start;
   if (quantity > 125) return null;
   return { start, quantity };
+}
+
+export interface DeviceAddress {
+  host: string | null;
+  unitId: number | null;
+  modbusAddress: number;
+}
+
+/** The address of a device on its bus or behind its host: a directly connected
+ *  one has only a slot number in modbus_address. */
+export const busAddress = (d: DeviceAddress): number => (d.host ? (d.unitId ?? d.modbusAddress) : d.modbusAddress);
+
+/** The register map of a device, at the addresses where its unit has them
+ *  (RegisterDef.addressStride). */
+export function mapForUnit(map: RegisterDef[], meter: DeviceAddress): RegisterDef[] {
+  if (!map.some((d) => d.addressStride)) return map;
+  const unitId = busAddress(meter);
+  return map.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }));
 }
 
 // ─── Read-block planning (shared by the TCP poller and the C30 path) ────────

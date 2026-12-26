@@ -157,6 +157,32 @@ CREATE TABLE `battery_health` (
 	CONSTRAINT `battery_health_meter_id` PRIMARY KEY(`meter_id`)
 );
 
+CREATE TABLE `c30_requests` (
+	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
+	`gateway_id` bigint unsigned NOT NULL,
+	`inflight_gateway` bigint unsigned,
+	`meter_id` bigint unsigned,
+	`kind` varchar(8) NOT NULL,
+	`priority` tinyint NOT NULL,
+	`batch` varchar(32),
+	`slave` smallint NOT NULL,
+	`fc` smallint NOT NULL,
+	`start` int NOT NULL,
+	`quantity` int NOT NULL,
+	`frame` varchar(520) NOT NULL,
+	`response` varchar(520),
+	`status` varchar(8) NOT NULL,
+	`error` varchar(255),
+	`command_id` bigint unsigned,
+	`created_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+	`send_by` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+	`sent_at` timestamp(3),
+	`answer_by` timestamp(3),
+	`done_at` timestamp(3),
+	CONSTRAINT `c30_requests_id` PRIMARY KEY(`id`),
+	CONSTRAINT `c30_requests_inflight_unique` UNIQUE(`inflight_gateway`)
+);
+
 CREATE TABLE `commands` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`gateway_id` bigint unsigned NOT NULL,
@@ -175,6 +201,7 @@ CREATE TABLE `commands` (
 	`req_start` int,
 	`req_quantity` int,
 	`responded_at` timestamp,
+	`origin` varchar(80),
 	CONSTRAINT `commands_id` PRIMARY KEY(`id`)
 );
 
@@ -263,6 +290,24 @@ CREATE TABLE `device_registrations` (
 	CONSTRAINT `device_reg_uid_unique` UNIQUE(`uid`)
 );
 
+CREATE TABLE `ems_device_state` (
+	`meter_id` bigint unsigned NOT NULL,
+	`channel` varchar(8) NOT NULL,
+	`target` double NOT NULL,
+	`applied` double,
+	`source` varchar(16) NOT NULL,
+	`ref` varchar(80),
+	`reason` varchar(255),
+	`blocked` varchar(8),
+	`status` varchar(8) NOT NULL,
+	`attempts` int NOT NULL DEFAULT 0,
+	`changed_at` timestamp NOT NULL DEFAULT (now()),
+	`sent_at` timestamp,
+	`next_retry_at` timestamp,
+	`updated_at` timestamp NOT NULL DEFAULT (now()),
+	CONSTRAINT `ems_device_state_meter_id_channel_pk` PRIMARY KEY(`meter_id`,`channel`)
+);
+
 CREATE TABLE `ems_peak_shaving` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`site_id` bigint unsigned,
@@ -271,6 +316,8 @@ CREATE TABLE `ems_peak_shaving` (
 	`threshold_kw` double NOT NULL,
 	`hysteresis_kw` double NOT NULL DEFAULT 0,
 	`max_discharge_kw` double NOT NULL,
+	`min_soc` double,
+	`source_includes_bess` boolean NOT NULL DEFAULT true,
 	`enabled` boolean NOT NULL DEFAULT true,
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
@@ -406,6 +453,7 @@ CREATE TABLE `meters` (
 	`poll_interval_sec` int NOT NULL DEFAULT 60,
 	`status` enum('online','offline') NOT NULL DEFAULT 'offline',
 	`last_seen_at` timestamp,
+	`self_reported_at` timestamp,
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `meters_id` PRIMARY KEY(`id`),
@@ -763,8 +811,13 @@ CREATE INDEX `battery_cap_meter_idx` ON `battery_capacity_estimates` (`meter_id`
 CREATE INDEX `battery_cap_org_idx` ON `battery_capacity_estimates` (`org_id`);
 CREATE INDEX `battery_econ_org_idx` ON `battery_economics` (`org_id`);
 CREATE INDEX `battery_health_org_idx` ON `battery_health` (`org_id`);
+CREATE INDEX `c30_requests_next_idx` ON `c30_requests` (`gateway_id`,`status`,`priority`,`id`);
+CREATE INDEX `c30_requests_status_idx` ON `c30_requests` (`status`,`created_at`);
+CREATE INDEX `c30_requests_batch_idx` ON `c30_requests` (`batch`);
+CREATE INDEX `c30_requests_meter_idx` ON `c30_requests` (`meter_id`,`id`);
 CREATE INDEX `commands_gateway_idx` ON `commands` (`gateway_id`);
 CREATE INDEX `commands_meter_idx` ON `commands` (`meter_id`);
+CREATE INDEX `commands_status_idx` ON `commands` (`status`,`created_at`);
 CREATE INDEX `commissioning_signoff_org_idx` ON `commissioning_signoffs` (`org_id`);
 CREATE INDEX `curtail_asset_site_idx` ON `curtailment_assets` (`site_id`);
 CREATE INDEX `data_exports_org_idx` ON `data_exports` (`org_id`);

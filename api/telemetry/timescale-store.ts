@@ -15,9 +15,9 @@ import type {
   DailyReportOpts,
   DailyReportRow,
   EnergyIntervalBucket,
-  FreshTelemetry,
   HistoryPoint,
   MetricSeriesBucket,
+  Readings,
   TelemetryRow,
   TelemetryStore,
   TrendPoint,
@@ -25,7 +25,7 @@ import type {
 import { COLUMN_BACKED_METRICS, assertValidMetricKeys } from "./types";
 import { env } from "../lib/env";
 import { aggregateUpperBound, retentionCutoff } from "./retention";
-import { mergeDayRows, mergeEnergyBuckets, mergeHistoryPoints } from "./merge";
+import { CLOCK_SKEW_MS, mergeDayRows, mergeEnergyBuckets, mergeHistoryPoints, newestReadings } from "./merge";
 
 const COLS = [
   "ts",
@@ -146,15 +146,18 @@ export class TimescaleTelemetryStore implements TelemetryStore {
     };
   }
 
-  // audit wave 6: same freshForControl contract as the MySQL store — one
-  // latest-style query, age against the app clock. ts here is timestamptz
-  // written from the app-supplied Date (writeBatch binds r.ts), so the age
-  // comparison is epoch-based and timezone-proof.
-  async freshForControl(meterId: number, maxAgeMs: number = env.controlTelemetryMaxAgeMs): Promise<FreshTelemetry> {
-    const row = await this.latest(meterId);
-    if (!row) return { row: null, fresh: false, ageMs: null };
-    const ageMs = Date.now() - row.ts.getTime();
-    return { row, fresh: ageMs <= maxAgeMs, ageMs };
+  async recentForControl(
+    meterIds: number[],
+    maxAgeMs: number = env.controlTelemetryMaxAgeMs,
+  ): Promise<Map<number, Readings>> {
+    if (meterIds.length === 0) return new Map();
+    const now = Date.now();
+    const { rows } = await this.pool.query<{ meter_id: number; ts: Date; values_json: Record<string, unknown> | null }>(
+      `select meter_id, ts, values_json from telemetry
+       where meter_id = any($1::bigint[]) and ts >= $2 and ts <= $3`,
+      [meterIds, new Date(now - maxAgeMs), new Date(now + CLOCK_SKEW_MS)],
+    );
+    return newestReadings(rows.map((r) => ({ meterId: r.meter_id, ts: r.ts, values: r.values_json ?? {} })));
   }
 
   async latestAll(): Promise<Map<number, TelemetryRow>> {

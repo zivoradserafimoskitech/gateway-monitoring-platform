@@ -21,12 +21,8 @@ import {
 } from "../profile-import/csv";
 import { readDeviceRegisters, type LiveValue } from "../profile-import/preview";
 import { computeReadFlags, hasPowerSetpoint, nameplateAbsMax } from "../profile-import/verify";
-import {
-  ControlError,
-  executeAndLog,
-  UNVERIFIED_OVERRIDE_WARNING,
-  type ControllableMap,
-} from "../control/execute";
+import { ControlError, executeAndLog, UNVERIFIED_OVERRIDE_WARNING } from "../control/execute";
+import { encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
 
 // v7/C8: reject non-IANA timezones at the API boundary (Intl is the validator).
 function assertValidTz(tz: string): void {
@@ -49,6 +45,9 @@ const registerDefSchema = z.object({
   // v3 codec extensions — MUST round-trip through the UI editor or ESMU-style
   // biased/strided maps silently break on save (v4 review finding #6).
   offset: z.number().optional(),
+  // Plausibility bounds: a value outside them is dropped, not stored.
+  min: z.number().optional(),
+  max: z.number().optional(),
   addressStride: z
     .object({
       firstUnit: z.number().int().min(1),
@@ -397,34 +396,28 @@ export const profilesRouter = createRouter({
       // Structured read-back: raw register + scaled value side by side, so a
       // wrong scale is visible (controllable scale is the INVERSE convention:
       // register value = setpoint × scale → engineering value = raw ÷ scale).
-      const scale = def.scale ?? 1;
-      const expectedRaw = Math.round(input.value * scale);
-      let readBack: { raw?: number; value?: number; error?: string } = { error: "read-back not available" };
-      if (meter.host) {
-        const rb = await readDeviceRegisters(meter, [
-          {
-            key: input.key,
-            label: input.key,
-            address: def.address,
-            functionCode: 3,
-            type: "u16",
-            scale: 1 / scale,
-            unit: def.unit ?? "",
-          },
-        ]);
-        const live = rb.values[input.key];
-        readBack = live?.error ? { error: live.error } : { raw: live?.raw, value: live?.value };
-        if (!rb.ok && !live) readBack = { error: rb.error ?? "read-back failed" };
-      } else {
-        readBack = { error: "bus device — read-back verified asynchronously via the downlink correlation (see command log)" };
-      }
+      const rb = await readDeviceRegisters(meter, [
+        {
+          key: input.key,
+          label: input.key,
+          address: def.address,
+          functionCode: 3,
+          type: setpointType(def),
+          wordSwap: def.wordSwap,
+          scale: 1 / (def.scale ?? 1),
+          unit: def.unit ?? "",
+        },
+      ]);
+      const live = rb.values[input.key];
+      const readBack: { raw?: number; value?: number; error?: string } =
+        live && !live.error ? { raw: live.raw, value: live.value } : { error: live?.error ?? rb.error ?? "read-back failed" };
       return {
         status: result.status,
         detail: result.detail,
         warning: result.detail.startsWith(UNVERIFIED_OVERRIDE_WARNING),
         key: input.key,
         written: input.value,
-        expectedRaw,
+        expectedRaw: encodeSetpoint(def, input.value).raw,
         readBack,
       };
     }),

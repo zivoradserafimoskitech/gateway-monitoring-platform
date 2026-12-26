@@ -216,6 +216,12 @@ jobs:
       - name: Timescale aggregates
         run: npx vitest run tests/timescale-aggregates.test.ts --reporter=verbose
 
+      - name: Devices behind a C30 (simulated bus)
+        run: npx vitest run tests/c30-bus.test.ts --reporter=verbose
+
+      - name: Energy management on a simulated site
+        run: npx vitest run tests/ems-live.test.ts --reporter=verbose
+
   images:
     name: Production image and compose stack
     runs-on: ubuntu-latest

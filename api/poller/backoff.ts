@@ -19,6 +19,17 @@ const TRANSPORT_CODES = new Set([
   "EAI_AGAIN",
 ]);
 
+/** A request that got no answer. modbus-serial labels it with the errno of a
+ *  dead TCP connection, which it is not. */
+export function isRequestTimeout(err: unknown): boolean {
+  return (err as { message?: string } | null)?.message === "Timed out";
+}
+
+/** The device answered, and refused (illegal address, busy, …). */
+export function isModbusException(err: unknown): boolean {
+  return typeof (err as { modbusCode?: unknown } | null)?.modbusCode === "number";
+}
+
 /**
  * Distinguish socket-level failures (drop + reconnect) from device-level
  * failures (Modbus exceptions, per-unit read timeouts). Dropping the shared
@@ -28,7 +39,7 @@ const TRANSPORT_CODES = new Set([
  * disconnect the healthy units sharing the socket.
  */
 export function isTransportError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
+  if (!err || typeof err !== "object" || isRequestTimeout(err)) return false;
   const e = err as { code?: string; errno?: string; message?: string };
   const code = e.code ?? e.errno;
   if (code && TRANSPORT_CODES.has(code)) return true;

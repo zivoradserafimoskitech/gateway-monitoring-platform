@@ -1,151 +1,145 @@
-// §9.2: site-level grid import/export limit with curtailment.
+// How far each inverter must be held back so that the site stays inside its
+// export limit.
 //
-// A grid connection agreement caps how much a site may draw and, more often
-// the binding one, how much it may push back. Exceeding it is a contractual
-// and in many markets a regulatory event, not an inconvenience — which is why
-// this has to hold without a human watching.
+// Too much PV going out is the one case that needs generation turned down.
+// The register takes a ceiling, in percent of rated power, and a ceiling only
+// does something once it is below what the inverter is producing: 100 kW of
+// panels giving 40 kW on a cloudy day and held to 60 % still give 40. So the
+// ceilings are worked out from the measured production, not from the nameplate.
 //
-// Peak shaving (already in the controller) is the neighbouring feature and not
-// this one: it discharges ONE battery above ONE threshold. A connection limit
-// binds on both directions, has to share the work across several assets in a
-// defined order, and its hardest case — too much PV going out — needs
-// generation turned DOWN, which nothing in the system could do before.
+// The loop changes the measurement it acts on, so it waits until the grid
+// meter has seen the last change, stays put inside a band below the limit, and
+// moves by a bounded step.
 //
-// ── Why this is a closed loop, and what that forces ──────────────────────────
-// Curtailing changes the very measurement that asked for it. Recomputing the
-// target from each new reading would therefore oscillate: curtail hard, see
-// the export collapse, release fully, see it breach again. So the controller
-// holds a total curtailment and NUDGES it — up by the overshoot, down by the
-// headroom, both bounded per tick. That is an integral controller with a
-// deadband, and the deadband is what stops it hunting around the limit.
-//
-// Every function here is pure. The controller owns the telemetry, the lease,
-// the writes and the durable state; this file owns only the arithmetic, so the
-// behaviour that matters can be driven exactly instead of waited for.
-
-export interface GridLimits {
-  /** Maximum kW drawn FROM the grid; null = no import limit. */
-  maxImportKw: number | null;
-  /** Maximum kW pushed TO the grid, as a positive magnitude; null = none. */
-  maxExportKw: number | null;
-  /** Release only once this far inside the limit, so the loop stops hunting. */
-  deadbandKw: number;
-  /** Most the total curtailment may move in one tick, in kW. */
-  maxStepKw: number;
-}
-
-export type GridState = "ok" | "over-import" | "over-export";
-
-export interface GridStatus {
-  state: GridState;
-  /** kW past the limit (0 when inside it). */
-  excessKw: number;
-  /** kW of room to the limit, past the deadband (0 when there is none). */
-  headroomKw: number;
-}
-
-/**
- * Where the site sits against its connection limits.
- *
- * `gridKw` is signed at the point of common coupling: positive is import,
- * negative is export — the same convention as the meter's activePowerKw, so
- * no sign juggling happens at the call site where it would be easy to invert
- * and curtail in the wrong direction.
- */
-export function gridStatus(gridKw: number, limits: GridLimits): GridStatus {
-  const { maxImportKw, maxExportKw, deadbandKw } = limits;
-  if (maxExportKw !== null && -gridKw > maxExportKw) {
-    return { state: "over-export", excessKw: -gridKw - maxExportKw, headroomKw: 0 };
-  }
-  if (maxImportKw !== null && gridKw > maxImportKw) {
-    return { state: "over-import", excessKw: gridKw - maxImportKw, headroomKw: 0 };
-  }
-  // Inside the limits: how much room is there beyond the deadband? That is
-  // what may be given back this tick, and no more.
-  let headroom = Infinity;
-  if (maxExportKw !== null) headroom = Math.min(headroom, maxExportKw - -gridKw - deadbandKw);
-  if (maxImportKw !== null) headroom = Math.min(headroom, maxImportKw - gridKw - deadbandKw);
-  return { state: "ok", excessKw: 0, headroomKw: Math.max(0, headroom === Infinity ? 0 : headroom) };
-}
-
-/**
- * Next total curtailment, in kW of generation held back.
- *
- * Rising is deliberately unbounded by headroom and falling is not: a breach is
- * happening now and must be answered now, while giving capacity back is
- * optional and can wait for the next tick. Both are still capped by
- * `maxStepKw`, so a spike in the measurement cannot slam every inverter shut
- * in one step.
- */
-export function stepCurtailment(currentKw: number, status: GridStatus, limits: GridLimits): number {
-  const step = Math.max(0, limits.maxStepKw);
-  if (status.state === "over-export") {
-    return currentKw + Math.min(status.excessKw, step);
-  }
-  if (status.state === "over-import") {
-    // Import is the other direction: generation is not the lever — holding
-    // LESS back is. Releasing here is bounded by the excess, not the headroom,
-    // because the site is over its limit and every kW returned helps.
-    return Math.max(0, currentKw - Math.min(status.excessKw, step));
-  }
-  if (currentKw <= 0) return 0;
-  return Math.max(0, currentKw - Math.min(status.headroomKw, step));
-}
+// Pure; tested as a closed loop in curtail.test.ts.
+import type { Reading } from "../telemetry/types";
+import { toLimitPct, type LimitChannel } from "./power";
 
 export interface CurtailAsset {
   meterId: number;
-  /** Lower number curtails first. */
+  /** The lowest number gives up production first. */
   priority: number;
-  /** Nameplate kW — the denominator when a limit register is a percentage. */
   ratedKw: number;
-  /** What it is producing right now; null when telemetry is missing. */
-  outputKw: number | null;
+  channel: LimitChannel;
+  /** Recent production; null = unknown. */
+  output: Reading | null;
+  /** What the inverter has confirmed; null = not limited by the platform. */
+  ceiling: { pct: number; changedAt: number } | null;
+  /** Its limit register has not been accepting writes. */
+  failing: boolean;
+  /** It has sent something recently, even if not its production. */
+  reachable: boolean;
 }
 
-export interface AssetShare {
-  meterId: number;
-  /** kW this asset must hold back. */
-  takeKw: number;
-  ratedKw: number;
+export interface CurtailInput {
+  /** Power at the connection point, positive = import; null = not recent. */
+  pcc: Reading | null;
+  /** A positive magnitude; null = no limit. */
+  maxExportKw: number | null;
+  /** Width of the band below the limit in which nothing is changed. */
+  deadbandKw: number;
+  /** The most that production may be moved in one step. */
+  maxStepKw: number;
+  assets: CurtailAsset[];
+  /** How much more the site's batteries are about to deliver than now. */
+  batteryChangeKw: number;
+  /** When a setpoint on this site last changed, epoch ms. */
+  lastChange: number;
+  settleMs: number;
 }
 
-/**
- * Split a total curtailment across assets in priority order.
- *
- * Greedy rather than proportional, because the priority column exists to be
- * obeyed: an operator who ranks the leased array above the owned one means
- * the leased one is curtailed to nothing before the owned one gives up a
- * kilowatt. Proportional sharing would quietly ignore that.
- *
- * An asset can only give back what it is making, so its share is capped by its
- * own output. Unknown output (no telemetry) is treated as zero available: the
- * remainder passes to the next asset instead of being assigned to one that
- * might not be running.
- */
-export function allocateCurtailment(totalKw: number, assets: CurtailAsset[]): AssetShare[] {
-  let remaining = Math.max(0, totalKw);
-  const ordered = [...assets].sort((a, b) => a.priority - b.priority || a.meterId - b.meterId);
-  return ordered.map((a) => {
-    const available = Math.max(0, a.outputKw ?? 0);
-    const take = Math.min(remaining, available);
-    remaining -= take;
-    return { meterId: a.meterId, takeKw: Math.round(take * 1000) / 1000, ratedKw: a.ratedKw };
-  });
+export interface CurtailResult {
+  /** The ceiling of every inverter that needs one. The others are released. */
+  ceilings: Map<number, number>;
+  /** kW over the limit now; 0 when inside it or unknown. */
+  overKw: number;
+  /** held: the grid meter says nothing (yet), so everything stays as it is. */
+  held: "blind" | "waiting" | null;
 }
 
-/**
- * A share expressed as the percentage an inverter's power-limit register wants.
- *
- * activePowerLimitPct is the established key for this (it is what the profile
- * importer and the control probes already use). A rated power of zero would be
- * a division by zero and means the profile is not configured for curtailment —
- * 100 (no limit) is the safe answer there, because inventing a limit for a
- * device whose rating is unknown is how a site loses generation it did not
- * have to.
- */
-export function limitPct(share: AssetShare): number {
-  if (!(share.ratedKw > 0)) return 100;
-  const allowedKw = Math.max(0, share.ratedKw - share.takeKw);
-  const pct = (allowedKw / share.ratedKw) * 100;
-  return Math.round(Math.min(100, Math.max(0, pct)) * 10) / 10;
+export function decideCeilings(input: CurtailInput): CurtailResult {
+  const { pcc, maxExportKw, settleMs } = input;
+  const assets = input.assets.filter((a) => a.ratedKw > 0);
+  const limited = assets.filter((a) => a.ceiling);
+  const asItIs = (): Map<number, number> => new Map(limited.map((a) => [a.meterId, a.ceiling!.pct]));
+  if (maxExportKw === null) return { ceilings: new Map(), overKw: 0, held: null };
+  // Releasing is what breaches the agreement, and curtailing more would invent
+  // a breach: without a measurement everything stays where it is.
+  if (!pcc) return { ceilings: asItIs(), overKw: 0, held: "blind" };
+  const band = Math.max(input.deadbandKw, 1);
+  const over = -pcc.value + input.batteryChangeKw - maxExportKw;
+  const overKw = Math.max(0, over);
+  if (pcc.at < input.lastChange + settleMs) return { ceilings: asItIs(), overKw: 0, held: "waiting" };
+  if (over <= 0 && (limited.length === 0 || over >= -band)) return { ceilings: asItIs(), overKw, held: null };
+
+  const kwOf = (a: CurtailAsset): number => (a.ceiling ? (a.ceiling.pct / 100) * a.ratedKw : a.ratedKw);
+  const settled = (a: CurtailAsset): boolean => !a.ceiling || a.output!.at >= a.ceiling.changedAt + settleMs;
+  const known = assets.filter((a) => a.output);
+  const unknown = assets.filter((a) => !a.output);
+  // Before its ceiling was lowered it produced more; that is safe to assume
+  // when cutting, but not a base for giving production back.
+  if (over < 0 && !known.every(settled)) return { ceilings: asItIs(), overKw, held: "waiting" };
+  const outputOf = (a: CurtailAsset): number => Math.max(0, settled(a) ? a.output!.value : Math.min(a.output!.value, kwOf(a)));
+
+  // How closely an inverter follows its limit; one that does not follow it at
+  // all, or cannot be told, produces what it produces and the others make up
+  // for it. It keeps being told: it may start to listen.
+  const slackOf = (a: CurtailAsset): number => 0.03 * a.ratedKw;
+  const ignoring = (a: CurtailAsset): boolean =>
+    a.failing || (a.ceiling !== null && settled(a) && outputOf(a) > kwOf(a) + slackOf(a));
+
+  const producing = known.reduce((n, a) => n + outputOf(a), 0);
+  const step = Math.max(-input.maxStepKw, Math.min(input.maxStepKw, -(over + band / 2)));
+  // Even with every inverter at its rated power the limit would hold: one that
+  // produces less than it may is then limited for nothing.
+  const harmless = unknown.length === 0 && known.reduce((n, a) => n + a.ratedKw - outputOf(a), 0) <= -(over + band / 2);
+  const ceilings = new Map<number, number>();
+  let left = Math.max(0, producing + step - known.filter(ignoring).reduce((n, a) => n + outputOf(a), 0));
+  for (const a of [...known].sort((x, y) => y.priority - x.priority || y.meterId - x.meterId)) {
+    const output = outputOf(a);
+    if (!a.ceiling && output <= left) {
+      if (!ignoring(a)) left -= output;
+      continue; // produces no more than there is room for: leave it alone
+    }
+    if (harmless && output < kwOf(a) - slackOf(a)) continue;
+    const share = Math.min(a.ratedKw, left);
+    const pct = toLimitPct(share, a.ratedKw, a.channel);
+    if (share < a.ratedKw && pct < a.channel.maxPct) ceilings.set(a.meterId, pct);
+    if (ignoring(a)) continue; // what it uses is already taken off
+    // At its ceiling it will use all it is given; below it the weather is the
+    // limit, and the rest is for the others.
+    left = Math.max(0, left - (a.ceiling && output >= kwOf(a) - slackOf(a) ? share : Math.min(output, share)));
+  }
+
+  // Inverters whose production is unknown keep their ceiling. They are cut
+  // only when the others have nothing left to give, and get back only what the
+  // others do not need. One that is silent altogether is asleep: it gets its
+  // production back in the morning, when it can be told so.
+  const exhausted = over > 0 && known.every((a) => ignoring(a) || outputOf(a) <= 0.5 || (a.ceiling && a.ceiling.pct <= a.channel.minPct));
+  let missing = exhausted ? Math.min(input.maxStepKw, over + band / 2) : 0;
+  const allFree = ceilings.size === 0;
+  for (const a of [...unknown].sort((x, y) => x.priority - y.priority || x.meterId - y.meterId)) {
+    let kw = kwOf(a);
+    if (missing > 0) {
+      const cut = Math.min(missing, kw);
+      kw -= cut;
+      missing -= cut;
+    } else if (a.ceiling && a.reachable && over < -band && allFree && left > 0) {
+      const back = Math.min(left, input.maxStepKw);
+      kw += back;
+      left -= back;
+    }
+    const pct = toLimitPct(kw, a.ratedKw, a.channel);
+    if (pct < a.channel.maxPct) ceilings.set(a.meterId, pct);
+  }
+  return { ceilings, overKw, held: null };
+}
+
+/** kW of rated power held back, for display. */
+export function heldBackKw(assets: Array<{ meterId: number; ratedKw: number }>, ceilings: Map<number, number>): number {
+  const kw = assets.reduce((n, a) => {
+    const pct = ceilings.get(a.meterId);
+    return pct === undefined ? n : n + a.ratedKw * (1 - pct / 100);
+  }, 0);
+  return Math.round(kw * 10) / 10;
 }

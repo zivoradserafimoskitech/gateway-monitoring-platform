@@ -17,7 +17,7 @@ export const env = {
   isProduction: process.env.NODE_ENV === "production",
   databaseUrl: required("DATABASE_URL"),
   // audit wave 6: max telemetry age accepted for EMS CONTROL decisions
-  // (TelemetryStore.freshForControl default). Read ONCE here at boot — never
+  // (TelemetryStore.recentForControl default). Read ONCE here at boot — never
   // per call. Dashboards/reads keep using latest() with no age bound.
   controlTelemetryMaxAgeMs: intWithDefault("CONTROL_TELEMETRY_MAX_AGE_MS", 120_000),
 };

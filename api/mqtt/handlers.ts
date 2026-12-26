@@ -2,19 +2,19 @@
 // into telemetry rows, and evaluate alarm rules.
 import { eq, and, inArray } from "drizzle-orm";
 import { getDb } from "../queries/connection";
+import { isDuplicateKey } from "../queries/errors";
 import { meters, alarmRules, alarms, alarmBreachState, deviceProfiles } from "@db/schema";
 import { getTelemetryWriter, getTelemetryStore } from "../telemetry";
 import { markMeterSeen } from "./liveness";
 import type { MetricKey, RegisterDef } from "@contracts/modbus";
 import { DEFAULT_REGISTER_MAPS, DEFAULT_METER_PHASES } from "@contracts/modbus";
-import { parseResponse, decodeRegisters, registerSpan, buildBlocks } from "../modbus";
-import { shiftedAddress } from "@contracts/modbus";
+import { parseResponse, decodeRegisters, registerSpan, buildBlocks, mapForUnit } from "../modbus";
 import { isInMaintenance, notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
 import { alarmTransition } from "../alarms/hysteresis";
 import { confirmStuck, stuckStep, type StuckRecord } from "../alarms/stuck";
 import { telemetryValueRejected, telemetryValueDecoded, c30FrameUndecodable } from "../lib/observability";
-import { matchOutstanding, stampResponded, confirmVerifiedWrite } from "./c30-outstanding";
-import type { Gateway, Meter } from "@db/schema";
+import { pump, takeAnswer, takeBatch } from "./c30-bus";
+import type { C30Request, Gateway, Meter } from "@db/schema";
 
 // ─── Register maps (DB-backed, seeded from defaults) ────────────────────────
 let profileCache: {
@@ -174,8 +174,9 @@ export async function persistTelemetry(
   meter: Meter,
   values: Record<string, number>,
   raw: unknown,
+  /** When the values were read, if that was not just now. */
+  now = new Date(),
 ): Promise<void> {
-  const now = new Date();
   getTelemetryWriter().push({ meterId: meter.id, ts: now, values, raw });
   await touchMeter(meter, now);
   await evaluateAlarmRules(meter, values);
@@ -195,17 +196,6 @@ async function getEnabledRules() {
   const rules = await db.select().from(alarmRules).where(eq(alarmRules.enabled, true));
   rulesCache = { at: Date.now(), rules };
   return rules;
-}
-
-// MySQL/TiDB duplicate-key error (1062) on the active_dedup_key unique index.
-export function isDuplicateKey(err: unknown): boolean {
-  const e = err as { code?: string; errno?: number; message?: string } | null;
-  return (
-    !!e &&
-    (e.errno === 1062 ||
-      e.code === "ER_DUP_ENTRY" ||
-      (e.message ?? "").includes("Duplicate entry"))
-  );
 }
 
 // Breach state per (ruleId, meterId): an alarm fires on the transition INTO
@@ -653,70 +643,83 @@ export async function handleG30Message(
 }
 
 // ─── C30 transparent Modbus uplink ───────────────────────────────────────────
-// A Modbus RTU response carries NO start address. Attribution order (T1):
-//  (a) a correlated outstanding read (same gateway+slave+fc, byteCount ===
-//      quantity*2) → decode against the REQUESTED base, which is known;
-//  (b) an unsolicited frame → accept only when EXACTLY ONE profile block
-//      matches the byte count, decode against that block's start;
-//  (c) otherwise DROP the frame and count it (c30_frames_undecodable_total).
-// Missing data is recoverable; silently mis-decoded data reaches billing.
-export async function handleC30Frame(
-  gateway: Gateway,
-  frame: Buffer,
-): Promise<{ decoded: boolean; exception?: number; baseAddress?: number }> {
+// A Modbus RTU response carries NO start address. A frame is attributed
+//  (a) to the request it answers (api/mqtt/c30-bus.ts), which names the
+//      registers it asked for;
+//  (b) when nobody asked, to the one block of the device's register map that
+//      has its size;
+//  (c) otherwise to nothing: it is dropped and counted
+//      (c30_frames_undecodable_total). Missing data can be read again; data
+//      decoded at the wrong address reaches billing.
+export async function handleC30Frame(gateway: Gateway, frame: Buffer): Promise<{ decoded: boolean; exception?: number }> {
   const parsed = parseResponse(frame);
-  if (!parsed || parsed.data === undefined) return { decoded: false };
+  if (!parsed) return { decoded: false };
+  const request = await takeAnswer(gateway.id, parsed);
+  if (request) {
+    // The bus is free: what waits goes out while this answer is being stored.
+    void pump(gateway.id).catch((err) => console.error("[c30] sending the next request failed:", err));
+    if (request.kind === "read" || request.kind === "poll") {
+      if (request.batch !== null) await storeC30Sample(request.batch);
+      else await storeC30Answers([request]); // came late: its sample has been stored
+    }
+    return { decoded: parsed.exception === undefined, exception: parsed.exception };
+  }
   if (parsed.exception !== undefined) return { decoded: false, exception: parsed.exception };
-  if (parsed.functionCode !== 3 && parsed.functionCode !== 4) return { decoded: false };
+  if (parsed.data === undefined || (parsed.functionCode !== 3 && parsed.functionCode !== 4)) return { decoded: false };
 
   const meter = await ensureMeter(gateway, parsed.slave);
-  const maps = await getRegisterMaps();
-  const baseMap =
-    maps.get(meter.model) ??
+  const map = await c30Map(meter);
+  const blocks = buildBlocks(map).filter((b) => b.functionCode === parsed.functionCode && b.words * 2 === parsed.data!.length);
+  if (blocks.length !== 1) {
+    c30FrameUndecodable(blocks.length > 1 ? "ambiguous" : registerSpan(map) === null ? "span_too_wide" : "no_match");
+    return { decoded: false };
+  }
+  await noteSelfReport(meter);
+  await persistC30(meter, map, [{ start: blocks[0].start, data: parsed.data }], new Date());
+  return { decoded: true };
+}
+
+async function c30Map(meter: Meter): Promise<RegisterDef[]> {
+  const map =
+    (await getRegisterMaps()).get(meter.model) ??
     (DEFAULT_REGISTER_MAPS as Record<string, RegisterDef[]>)[meter.model] ??
     DEFAULT_REGISTER_MAPS.PEM3000;
-  // v6/R9: mirror the poller — multi-unit devices (ESMU ESBCM strings) live at
-  // shifted address blocks per unit; the C30 path used the raw map and could
-  // only ever decode unit 1.
-  const unitId = meter.unitId ?? parsed.slave;
-  const map = baseMap.some((d) => d.addressStride)
-    ? baseMap.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }))
-    : baseMap;
+  return mapForUnit(map, meter);
+}
 
-  // (a) Correlated response to a read we issued (readNow / control read-back).
-  const matched = matchOutstanding(gateway.id, parsed.slave, parsed.functionCode, parsed.data.length);
-  let baseAddress: number;
-  if (matched) {
-    baseAddress = matched.start;
-    if (matched.commandId !== undefined) await stampResponded(matched.commandId);
-    if (matched.verifyExpected !== undefined) {
-      // T4: control write read-back — compare the first register and mark the
-      // control command row ok/failed. Telemetry decode below still runs.
-      await confirmVerifiedWrite(matched, parsed.data.readUInt16BE(0));
-    }
-  } else {
-    // (b) Unsolicited frame: attribute only when exactly one block of the
-    // profile matches the response's byte count — never guess.
-    const blocks = buildBlocks(map);
-    const candidates = blocks.filter(
-      (b) => b.functionCode === parsed.functionCode && b.words * 2 === parsed.data!.length,
-    );
-    if (candidates.length !== 1) {
-      c30FrameUndecodable(
-        candidates.length > 1 ? "ambiguous" : registerSpan(map) === null ? "span_too_wide" : "no_match",
-      );
-      return { decoded: false };
-    }
-    baseAddress = candidates[0].start;
+async function persistC30(meter: Meter, map: RegisterDef[], parts: Array<{ start: number; data: Buffer }>, at: Date): Promise<void> {
+  const values: Record<string, number> = {};
+  for (const { start, data } of parts) {
+    const decoded = decodeRegisters(map, data, start);
+    Object.assign(values, decoded.values);
+    for (const r of decoded.rejected) telemetryValueRejected(r.key);
   }
+  for (const key of Object.keys(values)) telemetryValueDecoded(key);
+  if (Object.keys(values).length === 0) return;
+  await persistTelemetry(meter, values, { hex: parts.map((p) => p.data.toString("hex")) }, at);
+}
 
-  const decoded = decodeRegisters(map, parsed.data, baseAddress);
-  for (const key of Object.keys(decoded.values)) telemetryValueDecoded(key);
-  for (const r of decoded.rejected) telemetryValueRejected(r.key);
-  if (Object.keys(decoded.values).length > 0) {
-    await persistTelemetry(meter, decoded.values, { hex: frame.toString("hex") });
-  }
-  // A correlated frame is "decoded" (attributed) even when no register of the
-  // profile landed inside the requested block — it was provably our response.
-  return { decoded: true, baseAddress };
+async function storeC30Answers(rows: C30Request[]): Promise<void> {
+  const done = rows.filter((r) => r.status === "done" && r.response);
+  if (done.length === 0 || done[0].meterId === null) return;
+  const [meter] = await getDb().select().from(meters).where(eq(meters.id, done[0].meterId)).limit(1);
+  if (!meter) return; // deleted meanwhile
+  const at = done[done.length - 1].doneAt ?? new Date();
+  await persistC30(meter, await c30Map(meter), done.map((r) => ({ start: r.start, data: Buffer.from(r.response!, "hex") })), at);
+}
+
+/** Store what a batch of reads has brought, as one sample. */
+export async function storeC30Sample(batch: string): Promise<void> {
+  const rows = await takeBatch(batch);
+  if (rows) await storeC30Answers(rows);
+}
+
+const selfReportNoted = new Map<number, number>();
+
+/** Remember that the module sends by itself, so that it is not polled too. */
+async function noteSelfReport(meter: Meter): Promise<void> {
+  const now = Date.now();
+  if (now - (selfReportNoted.get(meter.id) ?? 0) < 60_000) return;
+  selfReportNoted.set(meter.id, now);
+  await getDb().update(meters).set({ selfReportedAt: new Date(now) }).where(eq(meters.id, meter.id));
 }

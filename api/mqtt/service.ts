@@ -9,19 +9,21 @@
 // topic (auto-provisions unknown gateways), then decoded as G30 JSON or C30 raw
 // Modbus RTU depending on the gateway's transport.
 import mqtt, { type MqttClient } from "mqtt";
-import { eq, and, lt, inArray, sql } from "drizzle-orm";
+import { eq, and, exists, lt, inArray, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { gateways, meters, alarms, alarmRules, commands, deviceRegistrations } from "@db/schema";
 import type { Gateway } from "@db/schema";
 import { defaultTopicPrefix, defaultTransport, downlinkTopic } from "@contracts/topics";
-import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache, isDuplicateKey } from "./handlers";
-import { buildReadRequest, buildBlocks } from "../modbus";
-import { shiftedAddress } from "@contracts/modbus";
-import { registerOutstanding, sweepOutstanding } from "./c30-outstanding";
+import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache } from "./handlers";
+import { buildReadRequest } from "../modbus";
+import { ended, enqueue, pump } from "./c30-bus";
+import { readRequests, startC30Loop } from "./c30-loop";
+import { publishDownlink, setPublisher } from "./publish";
 import { getTelemetryStats } from "../telemetry";
 import { markGatewaySeen } from "./liveness";
 import { offlineThresholdMs } from "./offline";
-import { notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
+import { closeAlarms, openAlarm } from "../alarms/system";
+import { closeLostCommands } from "../control/execute";
 import { parseDefaultOrgId, resolveProvisionTarget } from "./provision-org";
 import { brokerUrls, configuredTopics, NOT_SUBSCRIBED, subscribeUplinks, type SubscriptionState } from "./subscribe";
 
@@ -227,42 +229,12 @@ async function offlineSweep(): Promise<void> {
     );
     for (const gw of staleGateways) {
       await db.update(gateways).set({ status: "offline" }).where(eq(gateways.id, gw.id));
-      // #7: an acknowledged alarm still represents an ongoing condition —
-      // count it as "existing" or a restart/ack would spawn duplicates.
-      const existing = await db
-        .select()
-        .from(alarms)
-        .where(
-          and(
-            eq(alarms.gatewayId, gw.id),
-            eq(alarms.metric, "gatewayOffline"),
-            inArray(alarms.status, ["active", "acknowledged"]),
-          ),
-        )
-        .limit(1);
-      if (!existing[0]) {
-        try {
-          const inserted = await db
-            .insert(alarms)
-            .values({
-              gatewayId: gw.id,
-              metric: "gatewayOffline",
-              severity: "critical",
-              message: `Gateway ${gw.name} (${gw.uid}) went offline`,
-              status: "active",
-              triggeredAt: new Date(),
-            })
-            .$returningId();
-          // The alarm row used to be the end of it: nothing was ever
-          // dispatched, so the single most important event on a monitoring
-          // platform — a device stopped reporting — reached nobody unless
-          // somebody happened to be looking at the dashboard.
-          if (inserted[0]?.id) void notifyAlarmBreach(inserted[0].id);
-        } catch (err) {
-          // #7: another sweep/evaluator won the race (unique active_dedup_key)
-          if (!isDuplicateKey(err)) throw err;
-        }
-      }
+      await openAlarm({
+        gatewayId: gw.id,
+        metric: "gatewayOffline",
+        severity: "critical",
+        message: `Gateway ${gw.name} (${gw.uid}) went offline`,
+      });
     }
 
     // Per-device thresholds (#2): a meter on a 3600 s poll interval must not
@@ -289,77 +261,20 @@ async function offlineSweep(): Promise<void> {
       await db.update(meters).set({ status: "offline" }).where(inArray(meters.id, chunk));
     }
 
-    // A device that stops reporting used to flip its status and nothing else:
-    // no alarm row, no notification. On a monitoring platform that is the
-    // event operators most need to hear about, so raise and dispatch it the
-    // same way a threshold breach is raised. The unique active_dedup_key
-    // (rule:meter:gateway:metric) keeps it to one open alarm per device.
+    // A device that stops reporting is what operators most need to hear about.
     for (const m of staleMeters) {
-      try {
-        const inserted = await db
-          .insert(alarms)
-          .values({
-            meterId: m.id,
-            gatewayId: m.gatewayId,
-            metric: "meterOffline",
-            severity: "warning",
-            message: `Device ${m.name} stopped reporting`,
-            status: "active",
-            triggeredAt: new Date(),
-          })
-          .$returningId();
-        if (inserted[0]?.id) void notifyAlarmBreach(inserted[0].id);
-      } catch (err) {
-        // Already open for this device, or another replica won the race.
-        if (!isDuplicateKey(err)) throw err;
-      }
+      await openAlarm({
+        meterId: m.id,
+        gatewayId: m.gatewayId,
+        metric: "meterOffline",
+        severity: "warning",
+        message: `Device ${m.name} stopped reporting`,
+      });
     }
-
-    // Clear device-offline alarms once the device reports again.
-    const metersBack = await db
-      .select({ alarmId: alarms.id })
-      .from(alarms)
-      .innerJoin(meters, eq(alarms.meterId, meters.id))
-      .where(
-        and(
-          eq(alarms.metric, "meterOffline"),
-          inArray(alarms.status, ["active", "acknowledged"]),
-          eq(meters.status, "online"),
-        ),
-      );
-    for (const a of metersBack) {
-      await db
-        .update(alarms)
-        .set({ status: "resolved", resolvedAt: new Date() })
-        .where(eq(alarms.id, a.alarmId));
-      void notifyAlarmResolved(a.alarmId);
-    }
-
-    // Auto-resolve offline alarms for gateways that are back online
-    // (#7: acknowledged ones too — the condition is over either way)
-    const backOnline = await db
-      .select({ alarmId: alarms.id })
-      .from(alarms)
-      .innerJoin(gateways, eq(alarms.gatewayId, gateways.id))
-      .where(
-        and(
-          eq(alarms.metric, "gatewayOffline"),
-          inArray(alarms.status, ["active", "acknowledged"]),
-          eq(gateways.status, "online"),
-        ),
-      );
-    for (const a of backOnline) {
-      await db
-        .update(alarms)
-        .set({ status: "resolved", resolvedAt: new Date() })
-        .where(eq(alarms.id, a.alarmId));
-      void notifyAlarmResolved(a.alarmId);
-    }
-
-    // Wave 4 / C30 T1+T4: expire outstanding reads; control writes whose
-    // read-back never arrived are marked failed ("no read-back within 30s")
-    // so a command never sits in "sent" forever.
-    await sweepOutstanding();
+    // Over once they report again.
+    await closeAlarms("meterOffline", exists(db.select({ one: sql`1` }).from(meters).where(and(eq(meters.id, alarms.meterId), eq(meters.status, "online")))));
+    await closeAlarms("gatewayOffline", exists(db.select({ one: sql`1` }).from(gateways).where(and(eq(gateways.id, alarms.gatewayId), eq(gateways.status, "online")))));
+    await closeLostCommands();
   } catch (err) {
     console.error("[mqtt] offline sweep error:", err instanceof Error ? err.message : err);
   }
@@ -423,9 +338,13 @@ function connectToBroker(svc: MqttService): void {
     reconnectPeriod: 5000,
     // Subscriptions are re-made in the connect handler, where refusals are seen.
     resubscribe: false,
+    // 5 lets a downlink expire on the broker and makes a refused publish
+    // visible. The development broker speaks only 3.1.1.
+    protocolVersion: externalUrl ? (5 as const) : (4 as const),
   };
   const client = servers ? mqtt.connect({ ...options, servers }) : mqtt.connect(urls[0], options);
   svc.client = client;
+  setPublisher(client);
 
   // v8/D6: with an EXTERNAL broker (HA multi-replica), use a shared
   // subscription so each telemetry message is delivered to exactly ONE app
@@ -464,6 +383,12 @@ function connectToBroker(svc: MqttService): void {
   client.on("error", (err) => {
     svc.lastError = err.message;
     console.error("[mqtt] client error:", err.message);
+    // A broker without MQTT 5 says so with 1 (3.1.1) or 132 (5).
+    const code = (err as { code?: unknown }).code;
+    if ((code === 1 || code === 132) && client.options.protocolVersion === 5) {
+      console.warn("[mqtt] the broker does not speak MQTT 5 — continuing with 3.1.1; setpoints will not expire on the broker");
+      client.options.protocolVersion = 4;
+    }
   });
   // Ask again while something is refused (the rules may have been fixed on the
   // broker), and whenever only known prefixes could be subscribed, because a
@@ -513,6 +438,7 @@ export function startMqttService(): MqttService {
     }
     svc.lastError = null;
     connectToBroker(svc);
+    startC30Loop();
     if (!globalThis.__enertrekSweep) {
       globalThis.__enertrekSweep = setInterval(() => void offlineSweep(), SWEEP_INTERVAL_MS);
     }
@@ -541,104 +467,52 @@ export function getMqttStatus() {
   };
 }
 
-const PUBLISH_TIMEOUT_MS = 10_000;
-
-/** Publish a downlink, or fail — never "later". */
-async function publishDownlink(topic: string, payload: Buffer | string, what: string): Promise<void> {
-  const svc = globalThis.__enertrekMqtt;
-  if (!svc) throw new Error("MQTT service not running");
-  const client = svc.client;
-  if (!client?.connected) throw new Error(`MQTT broker is not connected — cannot send ${what}`);
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      // An unacknowledged QoS 1 message stays in the client and is sent again
-      // on the next connection. For a setpoint that means a write the caller
-      // was told had failed, carried out minutes later.
-      if (id !== undefined) client.removeOutgoingMessage(id);
-      reject(new Error(`Timed out publishing ${what} (${PUBLISH_TIMEOUT_MS / 1000}s)`));
-    }, PUBLISH_TIMEOUT_MS);
-    client.publish(topic, payload, { qos: 1 }, (err) => {
-      clearTimeout(timer);
-      if (err) reject(err);
-      else resolve();
-    });
-    const id = client.getLastMessageId();
-  });
-}
-
-// v7/C12: publish a raw Modbus frame (e.g. FC6 control write) to a C30
-// gateway's downlink topic. Command logging is the caller's job
-// (control/execute.ts records user + result; sendReadNow logs its own).
-export async function sendControlFrame(gateway: Gateway, frame: Buffer): Promise<{ topic: string; hex: string }> {
-  const topic = downlinkTopic(gateway.uid);
-  await publishDownlink(topic, frame, "control frame");
-  return { topic, hex: frame.toString("hex") };
-}
+/** A gateway that was away gets a new attempt from the OTA manager instead. */
+const OTA_EXPIRY_S = 60;
 
 // v8/D5: publish an OTA cmd frame (JSON) on the gateway's downlink ota topic.
 // The device acks on d2g/<uid>/ota — handled by ota/manager.ts.
 export async function publishOtaCmd(gateway: Gateway, frame: Record<string, unknown>): Promise<{ topic: string }> {
   const topic = `g2d/${gateway.uid}/ota`;
-  await publishDownlink(topic, JSON.stringify(frame), "OTA frame");
+  await publishDownlink(topic, JSON.stringify(frame), "OTA frame", OTA_EXPIRY_S);
   return { topic };
 }
 
-// ─── Downlink commands (C30) ─────────────────────────────────────────────────
-// Wave 4 / C30 T1+T2: one read request PER BLOCK of the (stride-shifted)
-// register map — wide profiles (>125-register span) now work behind a C30, and
-// every request is registered in the outstanding-read registry so the response
-// is decoded against a KNOWN base address instead of a guessed one.
-export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ topic: string; hex: string }> {
+// ─── On-demand read (C30) ────────────────────────────────────────────────────
+/** Read a device now and wait for the result. */
+export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ parts: number; answered: number }> {
   if (gateway.transport !== "transparent") {
     throw new Error("On-demand reads are only available for C30 transparent gateways; G30 pushes JSON at its configured reporting interval.");
   }
   const db = getDb();
-  const meterRows = await db.select().from(meters).where(eq(meters.id, meterId)).limit(1);
-  const meter = meterRows[0];
+  const [meter] = await db.select().from(meters).where(eq(meters.id, meterId)).limit(1);
   if (!meter || meter.gatewayId !== gateway.id) throw new Error("Meter not found on this gateway");
+  const requests = await readRequests(meter, "read");
+  if (requests.length === 0) throw new Error(`Register map for model ${meter.model} has no readable block`);
 
-  const maps = await getRegisterMaps();
-  const baseMap = maps.get(meter.model);
-  if (!baseMap) throw new Error(`No register map for model ${meter.model}`);
-  // Mirror handleC30Frame/the poller: multi-unit devices live at shifted
-  // address blocks per unit (constraint #4 — addressStride must survive).
-  const unitId = meter.unitId ?? meter.modbusAddress;
-  const map = baseMap.some((d) => d.addressStride)
-    ? baseMap.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }))
-    : baseMap;
-  const blocks = buildBlocks(map);
-  if (blocks.length === 0) throw new Error(`Register map for model ${meter.model} has no readable block`);
-
+  // One row per request, so that the gateway's command list shows how each ended.
   const topic = downlinkTopic(gateway.uid);
-  const hexes: string[] = [];
-  for (const block of blocks) {
-    const frame = buildReadRequest(meter.modbusAddress, block.functionCode, block.start, block.words);
-    const hex = frame.toString("hex");
-    await publishDownlink(topic, frame, "on-demand read");
-    const inserted = await db
-      .insert(commands)
-      .values({
+  const logged = await db
+    .insert(commands)
+    .values(
+      requests.map((r) => ({
         gatewayId: gateway.id,
         meterId: meter.id,
         kind: "readNow",
-        payloadHex: hex,
+        payloadHex: buildReadRequest(r.slave, r.fc as 3 | 4, r.start, r.quantity).toString("hex"),
         topic,
-        status: "sent",
-        reqSlave: meter.modbusAddress,
-        reqFc: block.functionCode,
-        reqStart: block.start,
-        reqQuantity: block.words,
-      })
-      .$returningId();
-    registerOutstanding({
-      gatewayId: gateway.id,
-      slave: meter.modbusAddress,
-      fc: block.functionCode,
-      start: block.start,
-      quantity: block.words,
-      commandId: inserted[0]?.id,
-    });
-    hexes.push(hex);
-  }
-  return { topic, hex: hexes.join(" ") };
+        status: "sent" as const,
+        reqSlave: r.slave,
+        reqFc: r.fc,
+        reqStart: r.start,
+        reqQuantity: r.quantity,
+      })),
+    )
+    .$returningId();
+  const { ids } = await enqueue(requests.map((r, i) => ({ ...r, commandId: logged[i].id })), { batch: true });
+  await pump(gateway.id);
+  const rows = await ended(ids);
+  const answered = rows.filter((r) => r.status === "done").length;
+  if (answered === 0) throw new Error(rows.find((r) => r.error)?.error ?? "no answer from the device");
+  return { parts: ids.length, answered };
 }

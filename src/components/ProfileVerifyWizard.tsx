@@ -146,7 +146,7 @@ export function ProfileVerifyWizard({
         ...r,
         [res.key]: { status: res.status, detail: res.detail, expectedRaw: res.expectedRaw, raw: res.readBack.raw, scaled: res.readBack.value },
       }));
-      if (res.status === "ok" || res.status === "sent") {
+      if (res.status === "ok") {
         setRoundTripsOk((ks) => (ks.includes(res.key) ? ks : [...ks, res.key]));
       }
     },

@@ -1,134 +1,194 @@
-// v10/P1-9: pure EMS decision functions, mechanically extracted from
-// controller.ts so they can be unit-tested without a database. No behavior
-// change — controller.ts calls these and re-exports the ones that were
-// already part of its public surface.
-import type { EmsSchedule } from "@db/schema";
-import type { ControllableDef, ControllableMap } from "../control/execute";
+// From everything that is configured and measured to what each device should do
+// now. Pure: the controller loads and writes (load.ts, controller.ts).
+//
+// Two kinds of device: a battery has a power setpoint (channel "power",
+// arbiter.ts), an inverter has a production limit (channel "limit",
+// curtail.ts). The batteries go first, because what they are about to do
+// decides how much the inverters have to give up.
+import type { EmsDeviceState, EmsSchedule } from "@db/schema";
+import { localClock } from "../lib/tz";
+import {
+  batteryChangeKw,
+  decideBatteries,
+  type Battery,
+  type Decision,
+  type GridBalance,
+  type LastCommand,
+  type Source,
+} from "./arbiter";
+import { decideCeilings, heldBackKw, type CurtailAsset } from "./curtail";
+import type { ActivePlan, Snapshot } from "./load";
+import { limitChannel, powerChannel } from "./power";
+import type { Channel, Want } from "./state";
 
-// ─── Setpoint key selection ─────────────────────────────────────────────────
-// BESS profiles declare writable registers in device_profiles.controllable.
-// Preferred keys per mode; fall back to the first declared key so any
-// single-register BESS still works.
-const KEY_PREF: Record<"charge" | "discharge" | "idle", string[]> = {
-  discharge: ["dischargePowerKw", "chargeDischargePowerKw", "activePowerKw"],
-  charge: ["chargePowerKw", "chargeDischargePowerKw", "activePowerKw"],
-  idle: ["dischargePowerKw", "chargeDischargePowerKw", "activePowerKw"],
-};
-
-export type EmsMode = "charge" | "discharge" | "idle";
-
-export function pickSetpointKey(map: ControllableMap, mode: EmsMode): { key: string; def: ControllableDef } | null {
-  for (const k of KEY_PREF[mode]) {
-    if (map[k]) return { key: k, def: map[k] };
-  }
-  const first = Object.entries(map)[0];
-  return first ? { key: first[0], def: first[1] } : null;
+/** Is this the schedule's weekday and time? A window past midnight belongs to
+ *  the day on which it starts. */
+export function scheduleDue(s: Pick<EmsSchedule, "dayOfWeekMask" | "startMin" | "endMin">, dow: number, min: number): boolean {
+  const on = (day: number): boolean => ((s.dayOfWeekMask >> day) & 1) === 1;
+  if (s.startMin === s.endMin) return on(dow); // 00:00–00:00 = all day
+  if (s.startMin < s.endMin) return on(dow) && min >= s.startMin && min < s.endMin;
+  return min >= s.startMin ? on(dow) : min < s.endMin && on((dow + 6) % 7);
 }
 
-/** Setpoint value for a mode: idle → 0; charge → −t when the register is bipolar, else +t (dedicated charge register). */
-export function setpointValue(mode: EmsMode, def: ControllableDef, targetKw: number | null): number {
-  if (mode === "idle") return 0;
-  const t = targetKw ?? def.max;
-  return mode === "charge" && def.min < 0 ? -t : t;
-}
-
-// ─── Schedule windows ────────────────────────────────────────────────────────
-// localClock now lives in api/lib/tz.ts — the on-call rota reads the same
-// clock, and it is a timezone concern rather than an EMS one. Re-exported so
-// every existing caller (and its tests) keeps importing it from here.
-export { localClock } from "../lib/tz";
-
-export function scheduleDue(s: EmsSchedule, dow: number, min: number): boolean {
-  if (((s.dayOfWeekMask >> dow) & 1) === 0) return false;
-  if (s.startMin === s.endMin) return true; // 00:00–00:00 = all day
-  if (s.startMin < s.endMin) return min >= s.startMin && min < s.endMin;
-  return min >= s.startMin || min < s.endMin; // wraps midnight
-}
-
-// ─── Fail-closed SoC guard (audit wave 6) ────────────────────────────────────
-// Replaces the old fail-open socGuardBlocks (removed, no alias). The old guard
-// returned "not blocked" when SoC was unknown — a BESS could be discharged
-// below its safe minimum while telemetry was down. The new guard FAILS CLOSED:
-// once at least one SoC limit is configured, an unknown (missing or stale, see
-// freshForControl) SoC BLOCKS charge/discharge.
-export interface SocLimits {
-  minSoc: number | null;
-  maxSoc: number | null;
-}
-
-export interface SocGuardResult {
-  blocked: boolean;
-  reason: string | null;
-}
-
-/**
- * SoC guard decision. Rules (exact):
- *  1. idle → never blocked (vacuous).
- *  2. no limits configured (both null) → never blocked — unchanged legacy
- *     behavior for schedules without targetSoc and plans without min/maxSoc.
- *  3. at least one limit configured + soc unknown → BLOCKED (fail-closed).
- *  4. discharge with soc <= minSoc → BLOCKED (boundary inclusive).
- *  5. charge with soc >= maxSoc → BLOCKED (boundary inclusive).
- *  6. otherwise → not blocked.
- * Schedules map targetSoc → { minSoc: targetSoc, maxSoc: targetSoc } (same
- * at/under and at/above semantics as the legacy guard, plus rule 3).
- */
-export function socGuardDecision(
-  mode: EmsMode,
-  soc: number | null | undefined,
-  limits: SocLimits,
-): SocGuardResult {
-  if (mode === "idle") return { blocked: false, reason: null };
-  const { minSoc, maxSoc } = limits;
-  if (minSoc == null && maxSoc == null) return { blocked: false, reason: null };
-  if (soc == null) return { blocked: true, reason: "soc unknown (fail-closed)" };
-  if (mode === "discharge" && minSoc != null && soc <= minSoc) {
-    return { blocked: true, reason: `soc ${soc}% <= min ${minSoc}%` };
-  }
-  if (mode === "charge" && maxSoc != null && soc >= maxSoc) {
-    return { blocked: true, reason: `soc ${soc}% >= max ${maxSoc}%` };
-  }
-  return { blocked: false, reason: null };
-}
-
-// ─── Peak shaving ────────────────────────────────────────────────────────────
-/** Stop condition while a peak event is active: import dropped below threshold − hysteresis. */
-export function peakStopDue(importKw: number, thresholdKw: number, hysteresisKw: number): boolean {
-  return importKw < thresholdKw - hysteresisKw;
-}
-
-/** Discharge power when a peak event starts: min(import − threshold, maxDischargeKw, register max). */
-export function peakStartPower(importKw: number, thresholdKw: number, maxDischargeKw: number, registerMax: number): number {
-  return Math.min(importKw - thresholdKw, maxDischargeKw, registerMax);
-}
-
-/** Discharge power while riding an active peak event (floored at 0). */
-export function peakHoldPower(importKw: number, thresholdKw: number, maxDischargeKw: number, registerMax: number): number {
-  return Math.min(Math.max(importKw - thresholdKw, 0), maxDischargeKw, registerMax);
-}
-
-/** Minimum setpoint movement worth re-sending: max(1 kW, 10 % of maxDischargeKw) — telemetry wiggle must not spam the bus. */
-export function peakMinMoveKw(maxDischargeKw: number): number {
-  return Math.max(1, 0.1 * maxDischargeKw);
-}
-
-/** Re-trim only on a meaningful change (or when nothing has been sent yet). */
-export function peakRetrimDue(power: number, lastSent: number | null, minMoveKw: number): boolean {
-  return lastSent == null || Math.abs(power - lastSent) >= minMoveKw;
-}
-
-// ─── EMS plans (v9 Contract A) ───────────────────────────────────────────────
-/** Step function: kw of the last setpoint with ts ≤ now; null when none is due yet. */
-export function planKwAt(setpoints: Array<{ ts: string; kw: number }>, nowMs: number): number | null {
+/** kW of the last setpoint that is due; null before the first one. */
+export function planKwAt(setpoints: ActivePlan["setpoints"], now: number): number | null {
   let kw: number | null = null;
-  for (const sp of setpoints) {
-    if (Date.parse(sp.ts) <= nowMs) kw = sp.kw;
-    else break;
+  let from = -Infinity;
+  for (const s of setpoints) {
+    const at = Date.parse(s.ts);
+    if (at <= now && at >= from) {
+      kw = s.kw;
+      from = at;
+    }
   }
   return kw;
 }
 
-/** kw > 0 = discharge, kw < 0 = charge, 0 = idle. */
-export function kwToMode(kw: number): EmsMode {
-  return kw > 0 ? "discharge" : kw < 0 ? "charge" : "idle";
+export interface SiteGridState {
+  siteId: number;
+  pccMeterId: number;
+  /** kW by which the connection is over a limit now; null = cannot be told. */
+  overKw: number | null;
+  /** kW of inverter rating held back. */
+  curtailKw: number;
+  limit: "import" | "export" | null;
+}
+
+export interface Plan {
+  /** What is wanted of each device that somebody wants something of. */
+  wants: Map<string, { meterId: number; channel: Channel; want: Want }>;
+  sites: SiteGridState[];
+}
+
+export const deviceKey = (meterId: number, channel: Channel): string => `${meterId}:${channel}`;
+
+const lastCommand = (row: EmsDeviceState): LastCommand => ({
+  target: row.target,
+  // A write that failed has, as far as anybody knows, changed nothing.
+  kw: row.status === "ok" ? row.target : (row.applied ?? 0),
+  source: row.source as Source,
+  ref: row.ref,
+  blocked: row.blocked as LastCommand["blocked"],
+  changedAt: row.changedAt.getTime(),
+});
+
+function batteryOf(s: Snapshot, meterId: number, state: EmsDeviceState | undefined): Battery | null {
+  const meter = s.meters.get(meterId);
+  if (!meter) return null;
+  const profile = s.profiles.get(meter.model);
+  const channel = powerChannel(profile?.controllable ?? {});
+  const economics = s.economics.get(meterId);
+  const most = economics?.maxPowerKw ?? Infinity;
+  const readings = s.readings.get(meterId) ?? {};
+  const siteId = s.siteOf.get(meterId) ?? null;
+  const clock = localClock((siteId !== null ? s.timezones.get(siteId) : undefined) ?? "UTC", new Date(s.now));
+  const plan = s.plans.get(meterId);
+  const planKw = plan ? planKwAt(plan.setpoints, s.now) : null;
+  const schedule = s.schedules.find((x) => x.meterId === meterId && scheduleDue(x, clock.dow, clock.min));
+  return {
+    meterId,
+    minKw: channel ? Math.max(channel.minKw, -most) : 0,
+    maxKw: channel ? Math.min(channel.maxKw, most) : 0,
+    soc: readings.socPercent?.value ?? null,
+    limits: { minSoc: economics?.minSocPct ?? null, maxSoc: economics?.maxSocPct ?? null },
+    plan: plan && planKw !== null ? { kw: planKw, source: plan.source, minSoc: plan.minSoc, maxSoc: plan.maxSoc } : null,
+    schedule: schedule
+      ? { id: schedule.id, mode: schedule.mode, targetKw: schedule.targetKw, targetSoc: schedule.targetSoc }
+      : null,
+    // After a person's write the last command says nothing about the device.
+    last: state && state.status !== "manual" ? lastCommand(state) : null,
+    measured: profile?.signKnown ? (readings.batteryPowerKw ?? null) : null,
+  };
+}
+
+export function decide(s: Snapshot, settleMs: number): Plan {
+  const wants: Plan["wants"] = new Map();
+  const want = (meterId: number, channel: Channel, w: Want): void => {
+    wants.set(deviceKey(meterId, channel), { meterId, channel, want: w });
+  };
+  const states = new Map(s.states.map((r) => [deviceKey(r.meterId, r.channel as Channel), r]));
+  const power = (meterId: number) => s.readings.get(meterId)?.activePowerKw ?? null;
+  // An emergency stop takes the device out of every calculation: it is at
+  // rest, whatever is configured for it.
+  const locked = (meterId: number): boolean => s.meters.get(meterId)?.controlLockedAt != null;
+
+  const batteryIds = new Set([
+    ...s.peaks.map((p) => p.bessMeterId),
+    ...s.schedules.map((x) => x.meterId),
+    ...s.plans.keys(),
+    ...s.states.filter((r) => r.channel === "power").map((r) => r.meterId),
+  ]);
+  const batteries = [...batteryIds]
+    .filter((id) => !locked(id))
+    .map((id) => batteryOf(s, id, states.get(deviceKey(id, "power"))))
+    .filter((b): b is Battery => b !== null);
+  const atSite = (siteId: number): Battery[] => batteries.filter((b) => s.siteOf.get(b.meterId) === siteId);
+
+  const grids: GridBalance[] = s.grids.map((g) => ({
+    siteId: g.siteId,
+    pcc: power(g.pccMeterId),
+    maxImportKw: g.maxImportKw,
+    maxExportKw: g.maxExportKw,
+    deadbandKw: g.deadbandKw,
+    batteries: atSite(g.siteId).map((b) => b.meterId),
+  }));
+  const decisions: Map<number, Decision> = decideBatteries({ batteries, peaks: s.peaks, grids, reading: power, settleMs });
+  for (const [meterId, d] of decisions) {
+    want(meterId, "power", { target: d.kw, source: d.source, ref: d.ref, reason: d.reason, blocked: d.blocked });
+  }
+
+  const sites = s.grids.map((g): SiteGridState => {
+    const pcc = power(g.pccMeterId);
+    const site = atSite(g.siteId);
+    const assets: CurtailAsset[] = [];
+    let lastChange = Math.max(0, ...site.map((b) => b.last?.changedAt ?? 0));
+    for (const a of s.assets) {
+      const meter = s.meters.get(a.meterId);
+      if (a.siteId !== g.siteId || !meter || locked(a.meterId)) continue;
+      const row = states.get(deviceKey(a.meterId, "limit"));
+      if (row) lastChange = Math.max(lastChange, row.changedAt.getTime());
+      const channel = limitChannel(s.profiles.get(meter.model)?.controllable ?? {});
+      if (!channel) continue; // cannot be told anything; its production is in the grid reading
+      const readings = s.readings.get(a.meterId);
+      const pct = row?.status === "manual" ? null : (row?.applied ?? null);
+      assets.push({
+        meterId: a.meterId,
+        priority: a.priority,
+        ratedKw: a.ratedKw,
+        channel,
+        output: readings?.activePowerKw ?? null,
+        ceiling: row && pct !== null && pct < channel.maxPct ? { pct, changedAt: row.changedAt.getTime() } : null,
+        failing: row?.status === "failed" || row?.status === "rejected",
+        reachable: readings !== undefined,
+      });
+    }
+    const result = decideCeilings({
+      pcc,
+      maxExportKw: g.maxExportKw,
+      deadbandKw: g.deadbandKw,
+      maxStepKw: g.maxStepKw,
+      assets,
+      batteryChangeKw: batteryChangeKw(site, decisions, settleMs),
+      lastChange,
+      settleMs,
+    });
+    for (const [meterId, pct] of result.ceilings) {
+      want(meterId, "limit", {
+        target: pct,
+        source: "grid",
+        ref: String(g.siteId),
+        reason: result.held === "blind" ? "no recent reading from the grid meter" : `export limit ${g.maxExportKw} kW`,
+        blocked: null,
+      });
+    }
+    const overImport = pcc && g.maxImportKw !== null ? Math.max(0, pcc.value - g.maxImportKw) : 0;
+    return {
+      siteId: g.siteId,
+      pccMeterId: g.pccMeterId,
+      overKw: pcc === null || (result.held === "waiting" && overImport === 0) ? null : Math.max(result.overKw, overImport),
+      curtailKw: heldBackKw(assets, result.ceilings),
+      limit: overImport > 0 ? "import" : result.overKw > 0 ? "export" : null,
+    };
+  });
+  return { wants, sites };
 }

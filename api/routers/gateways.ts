@@ -6,7 +6,8 @@ import { gateways, meters, sites, commands, alarms } from "@db/schema";
 import { getTelemetryStore } from "../telemetry";
 import { defaultTopicPrefix, defaultTransport } from "@contracts/topics";
 import { sendReadNow, getMqttStatus, evictGatewayCache } from "../mqtt/service";
-import { clearMeterCache, isDuplicateKey } from "../mqtt/handlers";
+import { clearMeterCache } from "../mqtt/handlers";
+import { isDuplicateKey } from "../queries/errors";
 import { assertOrgRead, assertOrgWrite, gatewayOrg, orgWhere, stampOrg } from "../lib/org-scope";
 
 export const gatewaysRouter = createRouter({

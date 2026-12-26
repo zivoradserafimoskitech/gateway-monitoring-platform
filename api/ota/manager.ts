@@ -64,9 +64,13 @@ async function applyTcpConfig(gw: Gateway, job: OtaJob): Promise<void> {
   }
   try {
     const res = await executeAndLog(meter, p.controlKey, p.value, null);
+    if (res.status !== "ok") {
+      await failJob(job.id, res.detail);
+      return;
+    }
     await db.update(otaJobs).set({ status: "ack", ackAt: new Date(), attempts: job.attempts + 1, sentAt: new Date(), error: null }).where(eq(otaJobs.id, job.id));
     await db.update(gateways).set({ configVersion: sql`${gateways.configVersion} + 1` }).where(eq(gateways.id, gw.id));
-    console.log(`[ota] job ${job.id} TCP config applied: ${meter.name} ${p.controlKey}=${p.value} (${res.status})`);
+    console.log(`[ota] job ${job.id} TCP config applied: ${meter.name} ${p.controlKey}=${p.value}`);
   } catch (err) {
     await failJob(job.id, err instanceof ControlError ? err.message : `TCP config push failed: ${err instanceof Error ? err.message : err}`);
   }

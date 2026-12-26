@@ -1,16 +1,16 @@
 // MySQL telemetry store — keeps telemetry in the same database as metadata.
 // Suitable for small fleets (dev, pilots, up to ~50 gateways at 1 min reporting).
 // For 300–500 gateways use the TimescaleDB store.
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { getDb, createWriteDb } from "../queries/connection";
 import { telemetry } from "@db/schema";
 import type {
   DailyReportOpts,
   DailyReportRow,
   EnergyIntervalBucket,
-  FreshTelemetry,
   HistoryPoint,
   MetricSeriesBucket,
+  Readings,
   TelemetryRow,
   TelemetryStore,
   TrendPoint,
@@ -20,7 +20,7 @@ import { COLUMN_BACKED_METRICS, assertValidMetricKeys } from "./types";
 import { aggregateUpperBound, retentionCutoff } from "./retention";
 // v7/C5 merge semantics for ranges that straddle the retention cutoff; shared
 // with the Timescale store so the two cannot drift (see merge.ts).
-import { mergeDayRows, mergeEnergyBuckets, mergeHistoryPoints } from "./merge";
+import { CLOCK_SKEW_MS, mergeDayRows, mergeEnergyBuckets, mergeHistoryPoints, newestReadings } from "./merge";
 
 type WriteDb = ReturnType<typeof createWriteDb>;
 let writeDb: WriteDb | null = null;
@@ -97,17 +97,29 @@ export class MySqlTelemetryStore implements TelemetryStore {
     return { meterId: r.meterId, ts: r.ts, values };
   }
 
-  // audit wave 6: age-bounded read for EMS control decisions. One query (the
-  // same one as latest()), age measured against the APP clock. Safe because
-  // telemetry.ts is always written app-side (persistTelemetry: new Date();
-  // the column's defaultNow() never fires on the ingest path) and the write
-  // pool pins UTC on driver + session — verified against the dev TiDB:
-  // naive-UTC MAX(ts) tracks the app clock, not the shifted server clock.
-  async freshForControl(meterId: number, maxAgeMs: number = env.controlTelemetryMaxAgeMs): Promise<FreshTelemetry> {
-    const row = await this.latest(meterId);
-    if (!row) return { row: null, fresh: false, ageMs: null };
-    const ageMs = Date.now() - row.ts.getTime();
-    return { row, fresh: ageMs <= maxAgeMs, ageMs };
+  async recentForControl(
+    meterIds: number[],
+    maxAgeMs: number = env.controlTelemetryMaxAgeMs,
+  ): Promise<Map<number, Readings>> {
+    if (meterIds.length === 0) return new Map();
+    const now = Date.now();
+    const rows = await getDb()
+      .select({ meterId: telemetry.meterId, ts: telemetry.ts, values: telemetry.valuesJson })
+      .from(telemetry)
+      .where(
+        and(
+          inArray(telemetry.meterId, meterIds),
+          gte(telemetry.ts, new Date(now - maxAgeMs)),
+          lte(telemetry.ts, new Date(now + CLOCK_SKEW_MS)),
+        ),
+      );
+    return newestReadings(
+      rows.map((r) => ({
+        meterId: r.meterId,
+        ts: r.ts,
+        values: (typeof r.values === "string" ? JSON.parse(r.values) : (r.values ?? {})) as Record<string, unknown>,
+      })),
+    );
   }
 
   async latestAll(): Promise<Map<number, TelemetryRow>> {

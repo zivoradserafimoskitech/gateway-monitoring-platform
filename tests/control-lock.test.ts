@@ -1,107 +1,104 @@
-// §9.4: the emergency stop's contract, pinned where it can actually be
-// checked — at the chokepoint's own module boundary.
-//
-// The property that matters is not "a locked device is refused" (that is one
-// if-statement) but WHERE the check sits: executeControl is the single
-// function every writer passes through — manual control, the grid connection
-// limit, peak shaving, optimizer plans, schedules and the watchdog refresh.
-// A lock enforced in the router, or in each controller, would be inherited by
-// none of them and forgotten by the next one added. These tests read the
-// source to hold that structure in place, because no unit test of the happy
-// path can tell the difference.
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+// §9.4 emergency stop. That a stopped device is refused, however the command
+// comes, is tested in api/control/execute.test.ts and on a simulated site in
+// tests/ems-live.test.ts. Here: the order of things, and that there is no way
+// around the one function that asks for the lock.
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const execute = readFileSync("api/control/execute.ts", "utf8");
-const controller = readFileSync("api/ems/controller.ts", "utf8");
-const controlRouter = readFileSync("api/routers/control.ts", "utf8");
+const log = vi.hoisted(() => ({
+  steps: [] as string[],
+  controllable: {} as Record<string, unknown>,
+  write: async (_key: string): Promise<{ status: string; detail: string }> => ({ status: "ok", detail: "" }),
+}));
+vi.mock("../api/queries/connection", () => ({
+  getDb: () => ({
+    update: () => ({
+      set: (v: Record<string, unknown>) => ({ where: async () => void log.steps.push(v.controlLockedAt ? `lock (${v.controlLockReason})` : "unlock") }),
+    }),
+  }),
+}));
+vi.mock("../api/control/execute", () => {
+  class ControlError extends Error {}
+  return {
+    ControlError,
+    controllableForModel: async () => log.controllable,
+    executeAndLog: async (_m: unknown, key: string, value: number, userId: number, opts: { origin: string; stopping: boolean }) => {
+      log.steps.push(`${key}=${value} by ${userId}, ${opts.origin}${opts.stopping ? ", through the lock" : ""}`);
+      return log.write(key);
+    },
+  };
+});
+vi.mock("../api/ems/state", () => ({
+  recordStop: async (_id: number, channel: string, ok: boolean) => void log.steps.push(`${channel} ${ok ? "stopped" : "to be tried again"}`),
+}));
 
-describe("emergency stop enforcement", () => {
-  it("is enforced inside executeControl, not at a caller", () => {
-    const body = execute.slice(execute.indexOf("export async function executeControl"));
-    expect(body).toContain("controlLock(meter.id)");
-    // Before the transport branch: a lock that was checked after the write
-    // would be a report, not a stop.
-    expect(body.indexOf("controlLock(meter.id)")).toBeLessThan(body.indexOf("if (meter.host)"));
+import { emergencyStop, releaseStop } from "../api/control/stop";
+
+const meter = { id: 1, model: "M" } as never;
+const kw = (address: number) => ({ address, min: 0, max: 50, unit: "kW" });
+
+describe("pressing the emergency stop", () => {
+  beforeEach(() => {
+    log.steps = [];
+    log.write = async () => ({ status: "ok", detail: "" });
+    log.controllable = { chargePowerKw: kw(1), dischargePowerKw: kw(2), activePowerLimitPct: { address: 3, min: 0, max: 100 } };
   });
 
-  it("reads the lock from the database rather than the passed meter row", () => {
-    // Meter rows reach this function from caches with multi-minute lifetimes.
-    // A stop that takes effect in five minutes is not a stop.
-    expect(execute).toMatch(/async function controlLock[\s\S]*?\.from\(meters\)/);
-    expect(execute).not.toMatch(/meter\.controlLockedAt/);
+  it("locks first, so that nobody can command the device after the zero", async () => {
+    expect(await emergencyStop(meter, 7, "smoke")).toEqual({
+      stopped: true,
+      detail: "chargePowerKw → 0, dischargePowerKw → 0, activePowerLimitPct → 0",
+    });
+    expect(log.steps).toEqual([
+      "lock (smoke)",
+      "chargePowerKw=0 by 7, stop, through the lock",
+      "dischargePowerKw=0 by 7, stop, through the lock",
+      "activePowerLimitPct=0 by 7, stop, through the lock",
+      "power stopped",
+      "limit stopped",
+    ]);
+    await releaseStop(1);
+    expect(log.steps.at(-1)).toBe("unlock");
   });
 
-  it("lets a dry run through to report on the lock instead of refusing", () => {
-    // Describing a write is not performing one, and "what would happen here"
-    // is most useful precisely when the answer is "nothing, it is stopped".
-    expect(execute).toContain("opts.dryRun ? null : await controlLock(meter.id)");
+  it("holds the lock, says so and goes on trying when the device does not confirm", async () => {
+    log.write = async (key) => {
+      if (key === "chargePowerKw") throw new Error("no route to host");
+      return key === "dischargePowerKw" ? { status: "failed", detail: "did not answer" } : { status: "ok", detail: "" };
+    };
+    const r = await emergencyStop(meter, 7, null);
+    expect(r.stopped).toBe(false);
+    expect(r.detail).toBe("NOT confirmed at zero — chargePowerKw: no route to host; dischargePowerKw: did not answer");
+    expect(log.steps[0]).toBe("lock (null)");
+    expect(log.steps).toContain("power to be tried again");
+    // One register that fails does not keep the others from being set.
+    expect(log.steps.filter((s) => s.includes("=0"))).toHaveLength(3);
   });
 
-  it("keeps rehearsals out of the command audit trail", () => {
-    // The commands table is the record of what reached plant. A preview row in
-    // it would be indistinguishable from a real command in the one place an
-    // incident review looks.
-    //
-    // Asserted on the SIGNATURE and the call, not on the string "dryRun"
-    // appearing somewhere in the function: the first version of this test
-    // forbade the word outright and then failed on a comment explaining why
-    // the parameter is absent. A test that cannot tell code from prose about
-    // the code will keep costing a cycle for no finding.
-    const signature = execute.slice(
-      execute.indexOf("export async function executeAndLog"),
-      execute.indexOf("{", execute.indexOf("export async function executeAndLog")),
-    );
-    expect(signature).not.toContain("dryRun");
-    // ...and it calls executeControl with no options argument, so it cannot
-    // request a dry run even by accident.
-    const body = execute.slice(execute.indexOf("export async function executeAndLog"));
-    expect(body).toContain("await executeControl(meter, key, value)");
-  });
-
-  it("makes that a type rather than a convention", () => {
-    // "preview" sits outside LiveControlStatus, which is what the commands
-    // table accepts, so the compiler refuses the insert. Typecheck caught this
-    // when the status union first widened — the guard is what keeps it caught
-    // rather than a comment asking the next person to remember.
-    expect(execute).toContain('export type LiveControlStatus = "ok" | "sent" | "failed"');
-    expect(execute).toContain('status: LiveControlStatus | "preview"');
-    const log = execute.slice(execute.indexOf("export async function executeAndLog"));
-    expect(log).toContain('result.status === "preview"');
-  });
-
-  it("routes every EMS writer through the guarded chokepoint", () => {
-    // If a future controller writes with its own Modbus client, the lock stops
-    // applying to it and this test is how that gets noticed.
-    expect(controller).not.toMatch(/new ModbusRTU\(/);
-    expect(controller).toMatch(/executeAndLog|executeControl/);
-  });
-
-  it("gates the stop itself behind the operator role", () => {
-    const setLock = controlRouter.slice(controlRouter.indexOf("setLock:"));
-    expect(setLock.slice(0, 40)).toContain("operator");
+  it("does not claim that a device without setpoints has stopped", async () => {
+    log.controllable = {};
+    expect((await emergencyStop(meter, 7, null)).stopped).toBe(false);
+    expect(log.steps).toEqual(["lock (null)"]);
   });
 });
 
-describe("emergency stop ordering", () => {
-  it("drives the device to a safe state BEFORE engaging the lock", () => {
-    // The lock refuses every write including the safe-state one, so the order
-    // is what decides whether an emergency stop actually stops anything.
-    const setLock = controlRouter.slice(
-      controlRouter.indexOf("setLock:"),
-      controlRouter.indexOf("history: authed"),
-    );
-    const safeState = setLock.indexOf("executeAndLog(meter, key, 0");
-    const engage = setLock.indexOf("controlLockedAt: new Date()");
-    expect(safeState).toBeGreaterThan(-1);
-    expect(engage).toBeGreaterThan(-1);
-    expect(safeState).toBeLessThan(engage);
+describe("the one way to a device", () => {
+  const files = readdirSync("api", { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    .map((f) => ({ file: f.split(path.sep).join("/"), text: readFileSync(path.join("api", f), "utf8") }));
+  const using = (what: RegExp) => files.filter((f) => what.test(f.text)).map((f) => f.file).sort();
+
+  it("writes only in executeControl", () => {
+    // The lock, the whitelist and the range are checked there. A controller
+    // that opened a connection of its own would have none of them.
+    expect(using(/\bunit\.write\(/)).toEqual(["control/execute.ts"]);
+    expect(using(/new ModbusRTU\(/)).toEqual(["lib/modbus-tcp.ts"]);
+    expect(using(/buildWriteRequest\(/)).toEqual(["modbus.ts", "mqtt/c30-bus.ts"]);
   });
 
-  it("engages the lock even when the safe-state write fails", () => {
-    // A device that cannot be reached is exactly the case where the stop
-    // matters most; failing to reach it must not prevent the lock.
-    const setLock = controlRouter.slice(controlRouter.indexOf("setLock:"));
-    expect(setLock).toContain("safe-state write failed");
+  it("is reached by operators and administrators only", () => {
+    const router = files.find((f) => f.file === "routers/control.ts")!.text;
+    for (const name of ["execute", "preview", "setLock"]) expect(router).toMatch(new RegExp(`\\n  ${name}: operator\\b`));
   });
 });

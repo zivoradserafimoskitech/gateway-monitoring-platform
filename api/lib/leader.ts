@@ -22,11 +22,28 @@
 // Single-instance deployments are unaffected: the only replica always wins.
 import { randomBytes } from "node:crypto";
 import os from "node:os";
-import { sql } from "drizzle-orm";
+import { and, gte, ne, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
+import { replicaHeartbeats } from "@db/schema";
 
 /** Identifies this process for the lifetime of the process. */
 export const HOLDER_ID = `${os.hostname()}:${process.pid}:${randomBytes(4).toString("hex")}`;
+
+/** A replica that has not reported for this long no longer counts. */
+export const HEARTBEAT_FRESH_MS = 3 * 60_000;
+
+/** Is another replica running on this database? Each one reports once a minute
+ *  (api/lib/observability.ts), whatever it does. */
+export async function otherReplicasAlive(): Promise<boolean> {
+  const rows = await getDb()
+    .select({ holder: replicaHeartbeats.holder })
+    .from(replicaHeartbeats)
+    .where(
+      and(ne(replicaHeartbeats.holder, HOLDER_ID), gte(replicaHeartbeats.updatedAt, new Date(Date.now() - HEARTBEAT_FRESH_MS))),
+    )
+    .limit(1);
+  return rows.length > 0;
+}
 
 /** Default lease length. Renewal happens every tick, so this only has to
  *  outlast a slow tick — long enough to avoid flapping, short enough that a

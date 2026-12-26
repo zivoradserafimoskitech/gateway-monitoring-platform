@@ -111,6 +111,27 @@ d("TimescaleDB continuous aggregates", () => {
     expect((await store.latestAll()).has(METER)).toBe(true);
   });
 
+  it("gives control decisions the newest reading of each metric, none that is old", async () => {
+    const other = METER + 1;
+    const now = Date.now();
+    const at = (s: number) => new Date(now + s * 1000);
+    try {
+      await store.writeBatch([
+        { meterId: other, ts: at(-300), values: { socPercent: 10, dcVoltage: 700 }, raw: null },
+        { meterId: other, ts: at(-60), values: { socPercent: 55, activePowerKw: 1 }, raw: null },
+        { meterId: other, ts: at(-10), values: { activePowerKw: 2 }, raw: null },
+        { meterId: other, ts: at(600), values: { activePowerKw: 99 }, raw: null }, // a wrong clock
+      ]);
+      const readings = (await store.recentForControl([other], 120_000)).get(other);
+      expect(readings).toEqual({
+        socPercent: { value: 55, at: at(-60).getTime() },
+        activePowerKw: { value: 2, at: at(-10).getTime() },
+      });
+    } finally {
+      await pool.query("delete from telemetry where meter_id = $1", [other]);
+    }
+  });
+
   it("materializes one aggregate row per hour", async () => {
     const { rows } = await pool.query(
       "select count(*)::int as n from telemetry_hourly_energy where meter_id = $1",

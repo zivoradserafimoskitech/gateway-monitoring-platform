@@ -57,9 +57,10 @@ export function ControlPanel({ meterId }: { meterId: number }) {
     onSuccess: (r) => {
       void utils.control.controllableFor.invalidate({ meterId });
       void utils.control.history.invalidate({ meterId });
+      void utils.control.profileStatus.invalidate({ meterId });
       setFeedback({
-        ok: true,
-        text: r.locked ? `${t.control.stopEngaged} (${r.safeState})` : t.control.stopReleased,
+        ok: !r.locked || r.stopped,
+        text: !r.locked ? t.control.stopReleased : `${r.stopped ? t.control.stopEngaged : t.control.stopUnconfirmed} (${r.safeState})`,
       });
     },
     onError: (e) => setFeedback({ ok: false, text: e.message }),
@@ -234,7 +235,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
             <h3 className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.control.history}</h3>
             <div className="space-y-1 text-sm">
               {(history.data ?? []).map((c) => (
-                <div key={c.id} className="flex items-center justify-between border-b border-border py-1">
+                <div key={c.id} title={c.result ?? undefined} className="flex items-center justify-between border-b border-border py-1">
                   <span className="font-mono text-xs">
                     {c.controlKey ?? c.kind}
                     {c.controlValue !== null && c.controlValue !== undefined ? ` = ${c.controlValue}` : ""}

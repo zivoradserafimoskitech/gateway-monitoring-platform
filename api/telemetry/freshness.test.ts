@@ -1,115 +1,60 @@
-// audit wave 6: TelemetryStore.freshForControl — the age-bounded read used by
-// EMS control decisions only. latest() stays unbounded (dashboards/reads).
-// Everything external (metadata DB pool) is mocked — no real database.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+// recentForControl: what a control decision may be based on. Both stores give
+// the newest value of each metric with its own time, and nothing that is too
+// old, or from the future. The databases are stand-ins; the queries run for
+// real in tests/ems-live.test.ts and tests/timescale-aggregates.test.ts.
+import { describe, expect, it, vi } from "vitest";
 
-const state = vi.hoisted(() => ({
-  db: null as unknown,
-  latestRows: [] as Array<Record<string, unknown>>,
-}));
+const state = vi.hoisted(() => ({ rows: [] as Array<Record<string, unknown>>, queries: [] as unknown[][] }));
+vi.mock("../queries/connection", () => {
+  const db = { select: () => ({ from: () => ({ where: async () => state.rows }) }) };
+  return { getDb: () => db, createWriteDb: () => db };
+});
 
-vi.mock("../queries/connection", () => ({
-  getDb: () => state.db,
-  createWriteDb: () => state.db,
-}));
-
+import { newestReadings } from "./merge";
 import { MySqlTelemetryStore } from "./mysql-store";
 import { TimescaleTelemetryStore } from "./timescale-store";
 
-/** select() chain resolving to state.latestRows (mirrors drizzle's chaining). */
-function fakeSelectDb(): unknown {
-  const q = {
-    where: () => q,
-    orderBy: () => q,
-    limit: () => q,
-    then: (onF: (v: unknown) => unknown, onR?: (e: unknown) => unknown) =>
-      Promise.resolve(state.latestRows).then(onF, onR),
-  };
-  return { select: () => ({ from: () => q }) };
-}
+const T = Date.parse("2026-12-01T10:00:00Z");
+const at = (s: number) => new Date(T + s * 1000);
 
-const NULL_COLS = {
-  voltageL1: null, voltageL2: null, voltageL3: null,
-  currentL1: null, currentL2: null, currentL3: null,
-  activePowerKw: null, reactivePowerKvar: null, apparentPowerKva: null,
-  powerFactor: null, frequencyHz: null,
-  energyImportKwh: null, energyExportKwh: null, demandKw: null,
-};
-
-function mysqlRow(ts: Date): Record<string, unknown> {
-  return { id: 1, meterId: 1, ts, ...NULL_COLS, valuesJson: { socPercent: 55 }, raw: null };
-}
-
-beforeEach(() => {
-  state.db = fakeSelectDb();
-  state.latestRows = [];
-});
-
-describe("MySqlTelemetryStore.freshForControl", () => {
-  it("fresh row → fresh=true with ageMs and the row (values merged as in latest())", async () => {
-    state.latestRows = [mysqlRow(new Date(Date.now() - 5_000))];
-    const store = new MySqlTelemetryStore();
-    const r = await store.freshForControl(1);
-    expect(r.fresh).toBe(true);
-    expect(r.row?.values.socPercent).toBe(55);
-    expect(r.ageMs).not.toBeNull();
-    expect(r.ageMs!).toBeGreaterThanOrEqual(5_000);
-    expect(r.ageMs!).toBeLessThan(120_000);
+describe("the newest reading of each metric", () => {
+  it("may come from different samples of a device that reports in parts", () => {
+    const r = newestReadings([
+      { meterId: 1, ts: at(0), values: { socPercent: 55, activePowerKw: 10 } },
+      { meterId: 1, ts: at(30), values: { activePowerKw: 12 } },
+      { meterId: 1, ts: at(20), values: { socPercent: 56 } },
+      { meterId: 2, ts: at(5), values: { activePowerKw: -3 } },
+    ]);
+    expect(r.get(1)).toEqual({ socPercent: { value: 56, at: T + 20_000 }, activePowerKw: { value: 12, at: T + 30_000 } });
+    expect(r.get(2)).toEqual({ activePowerKw: { value: -3, at: T + 5_000 } });
   });
 
-  it("stale row (ts = now−10min, default maxAge 2min) → fresh=false but the row is STILL returned", async () => {
-    const tenMinAgo = new Date(Date.now() - 10 * 60_000);
-    state.latestRows = [mysqlRow(tenMinAgo)];
-    const store = new MySqlTelemetryStore();
-    const r = await store.freshForControl(1);
-    expect(r.fresh).toBe(false);
-    expect(r.row).not.toBeNull(); // stale row is still returned — the caller decides
-    expect(r.row!.ts.getTime()).toBe(tenMinAgo.getTime());
-    expect(r.ageMs!).toBeGreaterThanOrEqual(10 * 60_000);
-  });
-
-  it("explicit maxAgeMs overrides the boot-time default in both directions", async () => {
-    state.latestRows = [mysqlRow(new Date(Date.now() - 5_000))];
-    const store = new MySqlTelemetryStore();
-    expect((await store.freshForControl(1, 1_000)).fresh).toBe(false); // 1s bound → stale
-    expect((await store.freshForControl(1, 60_000)).fresh).toBe(true); // 1min bound → fresh
-  });
-
-  it("no row → row=null, fresh=false, ageMs=null", async () => {
-    state.latestRows = [];
-    const store = new MySqlTelemetryStore();
-    expect(await store.freshForControl(1)).toEqual({ row: null, fresh: false, ageMs: null });
+  it("is a number, or nothing", () => {
+    const r = newestReadings([
+      { meterId: 1, ts: at(0), values: { socPercent: 55 } },
+      { meterId: 1, ts: at(1), values: { socPercent: null, status: "ok", power: NaN } },
+    ]);
+    expect(r.get(1)).toEqual({ socPercent: { value: 55, at: T } });
   });
 });
 
-describe("TimescaleTelemetryStore.freshForControl (contract parity)", () => {
-  function tsStore(rows: Array<Record<string, unknown>>): TimescaleTelemetryStore {
-    const store = new TimescaleTelemetryStore("postgres://unused:5432/unused");
-    // Swap the pool before any connection is opened — latest() is one query.
-    (store as unknown as { pool: unknown }).pool = { query: async () => ({ rows }) };
-    return store;
-  }
+describe("both stores", () => {
+  it("read the same way, and ask nothing for no devices", async () => {
+    const values = { socPercent: 55 };
+    state.rows = [{ meterId: 1, ts: at(0), values: JSON.stringify(values) }];
+    const mysql = new MySqlTelemetryStore();
+    expect((await mysql.recentForControl([1])).get(1)).toEqual({ socPercent: { value: 55, at: T } });
 
-  const tsRow = (ts: Date) => ({
-    ts, meter_id: 1,
-    voltage_l1: null, voltage_l2: null, voltage_l3: null,
-    current_l1: null, current_l2: null, current_l3: null,
-    active_power_kw: null, reactive_power_kvar: null, apparent_power_kva: null,
-    power_factor: null, frequency_hz: null,
-    energy_import_kwh: null, energy_export_kwh: null, demand_kw: null,
-    raw: null, values_json: { socPercent: 55 },
-  });
-
-  it("fresh / stale / no-row semantics match the MySQL store", async () => {
-    const fresh = await tsStore([tsRow(new Date())]).freshForControl(1);
-    expect(fresh.fresh).toBe(true);
-    expect(fresh.row?.values.socPercent).toBe(55);
-
-    const stale = await tsStore([tsRow(new Date(Date.now() - 10 * 60_000))]).freshForControl(1);
-    expect(stale.fresh).toBe(false);
-    expect(stale.row).not.toBeNull();
-    expect(stale.ageMs!).toBeGreaterThanOrEqual(10 * 60_000);
-
-    expect(await tsStore([]).freshForControl(1)).toEqual({ row: null, fresh: false, ageMs: null });
+    const timescale = new TimescaleTelemetryStore("postgres://unused:5432/unused");
+    (timescale as unknown as { pool: unknown }).pool = {
+      query: async (...args: unknown[]) => {
+        state.queries.push(args);
+        return { rows: [{ meter_id: 1, ts: at(0), values_json: values }] };
+      },
+    };
+    expect((await timescale.recentForControl([1])).get(1)).toEqual({ socPercent: { value: 55, at: T } });
+    state.queries = [];
+    expect((await timescale.recentForControl([])).size).toBe(0);
+    expect(state.queries).toEqual([]);
   });
 });

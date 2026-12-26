@@ -1,51 +1,39 @@
-// v7/C12: active control — write validated setpoints to devices.
+// Active control: write validated setpoints to devices.
 //
-// Safety model:
-//  1. WHITELIST: only keys declared in device_profiles.controllable for the
-//     device's model can be written — everything else is rejected before any
-//     bus traffic.
-//  2. VERIFICATION (Wave 5 / T1): a profile whose register map is still
-//     "draft" blocks ALL writes — even whitelisted keys — until verified
-//     against real hardware. The admin-only allowUnverifiedControl override
-//     exists for commissioning; every write under it is logged with a
-//     WARNING marker. Reads are never gated (reading is how you verify).
-//  3. RANGE: values are clamp-checked against the key's min/max.
-//  4. RBAC: the tRPC layer restricts execution to operator/admin (C1).
-//  5. AUDIT: every attempt (success AND failure) writes a commands row with
-//     userId, and the tRPC audit middleware logs the mutation.
+// This is the one place every writer passes through — a person, the grid
+// limit, peak shaving, plans, schedules, the watchdog refresh, OTA — so the
+// rules are enforced here and nowhere else:
 //
-// Execution paths:
-//  - TCP devices (meter.host): throwaway Modbus connection, FC6 write of the
-//    scaled value, then a read-back verification (status "ok" only when the
-//    register reads back the written value).
-//  - C30 transparent-bus devices: FC6 frame published to the gateway downlink
-//    topic, then an FC3 read of the same register registered in the C30
-//    outstanding-read registry (Wave 4 / T4). Status stays "sent" while the
-//    bus has not answered; the correlated response flips the commands row to
-//    "ok"/"failed", and the outstanding sweep fails rows with no read-back
-//    within 30s.
-//  - G30 JSON gateways: rejected (no downlink control channel).
-import ModbusRTU from "modbus-serial";
-import { eq } from "drizzle-orm";
+//  1. EMERGENCY STOP: a device that somebody has stopped is not written to,
+//     except to bring it to zero.
+//  2. WHITELIST: only keys declared in device_profiles.controllable for the
+//     device's model.
+//  3. VERIFICATION: a profile whose register map is still "draft" blocks all
+//     writes until it has been checked against real hardware. The admin-only
+//     allowUnverifiedControl override exists for commissioning; everything
+//     written under it is logged with a WARNING. Reads are never blocked —
+//     reading is how a map is verified.
+//  4. RANGE: the value lies within the key's min/max and fits the register.
+//  5. CONFIRMATION: "ok" means that the register was read back and holds the
+//     value, or that the device acknowledged it and cannot be read back.
+//  6. AUDIT: every attempt has a row in `commands`, written before it starts.
+//
+// Role checks are the callers' (tRPC: operator or admin).
+import { and, eq, lt } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { commands, deviceProfiles, gateways, meters } from "@db/schema";
-import { crc16, buildReadRequest } from "../modbus";
-import { registerOutstanding, attachVerifyCommand } from "../mqtt/c30-outstanding";
+import { commands, deviceProfiles, meters } from "@db/schema";
 import type { Meter } from "@db/schema";
+import type { ModbusUnit } from "../lib/modbus-tcp";
+import { isModbusException, isRequestTimeout } from "../poller/backoff";
 import { emit } from "../webhooks/dispatch";
+import { noteManualWrite } from "../ems/state";
+import { withDevice } from "./device-link";
+import { encodeSetpoint, holdsSetpoint, type ControllableDef, type ControllableMap, type EncodedSetpoint } from "./encode";
 
-export interface ControllableDef {
-  address: number;
-  fc?: 6 | 16; // only 6 supported for now (single register); 16 reserved
-  min: number;
-  max: number;
-  scale?: number; // register value = round(setpoint × scale), e.g. 10 → 0.1 units
-  unit?: string;
-  description?: string;
-}
+export type { ControllableDef, ControllableMap } from "./encode";
 
-export type ControllableMap = Record<string, ControllableDef>;
-
+/** The command was refused before anything was sent, and will be again until
+ *  somebody changes the profile, the value or the lock. */
 export class ControlError extends Error {}
 
 export async function controllableForModel(model: string): Promise<ControllableMap> {
@@ -80,34 +68,17 @@ export async function verificationForModel(model: string): Promise<ProfileVerifi
  *  under the allowUnverifiedControl commissioning override. */
 export const UNVERIFIED_OVERRIDE_WARNING = "WARNING: commissioning override (allowUnverifiedControl) active — ";
 
-function buildWriteRequest(slave: number, address: number, value: number): Buffer {
-  const body = Buffer.alloc(6);
-  body.writeUInt8(slave, 0);
-  body.writeUInt8(6, 1); // FC6 — write single holding register
-  body.writeUInt16BE(address, 2);
-  body.writeUInt16BE(value & 0xffff, 4);
-  const crc = crc16(body);
-  const frame = Buffer.alloc(8);
-  body.copy(frame, 0);
-  frame.writeUInt16LE(crc, 6);
-  return frame;
-}
-
-/** The statuses the commands audit table can hold — what actually reached plant. */
-export type LiveControlStatus = "ok" | "sent" | "failed";
+/** How a command that really was sent has ended. */
+export type LiveControlStatus = "ok" | "failed";
 
 export interface ControlResult {
   // "preview" is a dry run: everything up to the bus write happened, nothing
   // was written. It is a distinct status rather than an "ok" with a prefix so
   // no caller can mistake a rehearsal for a command that reached the plant —
   // and because it is OUTSIDE LiveControlStatus, the compiler refuses to let
-  // one be inserted into the commands table. The invariant is the type, not a
-  // comment asking people to remember it.
+  // one be recorded in the commands table.
   status: LiveControlStatus | "preview";
   detail: string;
-  /** Wave 4 / T4: C30 writes carry the outstanding read-back registration so
-   *  executeAndLog can link the control commands row once inserted. */
-  verify?: { gatewayId: number; slave: number; fc: 3 | 4 };
 }
 
 export interface ExecuteOptions {
@@ -118,57 +89,90 @@ export interface ExecuteOptions {
    * would be worth less than no rehearsal at all.
    */
   dryRun?: boolean;
+  /** Part of an emergency stop. Goes through the lock, and only to zero. */
+  stopping?: boolean;
 }
 
 /**
  * §9.4 emergency stop. Read straight from the database rather than trusting
  * the Meter row the caller is holding: those rows come from caches with
  * multi-minute lifetimes, and a stop that takes effect in five minutes is not
- * a stop. One small query on a path that is about to talk to plant anyway.
+ * a stop.
  */
-async function controlLock(
-  meterId: number,
-): Promise<{ at: Date; by: number | null; reason: string | null } | null> {
+async function controlLock(meterId: number): Promise<{ at: Date; reason: string | null } | null> {
   const rows = await getDb()
-    .select({
-      at: meters.controlLockedAt,
-      by: meters.controlLockedBy,
-      reason: meters.controlLockReason,
-    })
+    .select({ at: meters.controlLockedAt, reason: meters.controlLockReason })
     .from(meters)
     .where(eq(meters.id, meterId))
     .limit(1);
   const row = rows[0];
-  return row?.at ? { at: row.at, by: row.by ?? null, reason: row.reason ?? null } : null;
+  return row?.at ? { at: row.at, reason: row.reason ?? null } : null;
 }
 
+async function refuseIfLocked(meter: Meter): Promise<void> {
+  const lock = await controlLock(meter.id);
+  if (!lock) return;
+  throw new ControlError(
+    `${meter.name} is under an emergency stop since ${lock.at.toISOString()}` +
+      (lock.reason ? ` (${lock.reason})` : "") +
+      ". Release it before commanding this device.",
+  );
+}
+
+const READ_BACK_TRIES = 3;
+/** Some devices show a new setpoint only after a moment. */
+const READ_BACK_WAIT_MS = 400;
+
+const text = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 /**
- * Validate + execute a setpoint write. Throws ControlError for validation
- * failures (not whitelisted / out of range / unsupported transport) — those
- * are logged as failed commands by the caller path via executeAndLog.
- *
- * This is the one chokepoint every writer passes through: manual control, the
- * grid connection limit, peak shaving, optimizer plans, schedules and the
- * watchdog refresh. The §9.4 lock is enforced here for exactly that reason —
- * a controller added later inherits it rather than having to remember it.
+ * Write a setpoint and see that the device has it. May run twice (see
+ * withModbus), which is harmless: it always writes the same value.
  */
+async function writeAndConfirm(unit: ModbusUnit, def: ControllableDef, want: EncodedSetpoint): Promise<ControlResult> {
+  const at = `register ${def.address}`;
+  let unanswered = false;
+  try {
+    await unit.write(want.fc, def.address, want.words);
+  } catch (err) {
+    if (isModbusException(err)) return { status: "failed", detail: `the device refused ${at} = ${want.raw}: ${text(err)}` };
+    if (!isRequestTimeout(err)) throw err;
+    // The answer may have been lost after the write was carried out. Reading
+    // the register tells.
+    unanswered = true;
+  }
+  for (let attempt = 1; ; attempt++) {
+    let got: number[];
+    try {
+      const buf = await unit.read(3, def.address, want.words.length);
+      got = want.words.map((_, i) => buf.readUInt16BE(i * 2));
+    } catch (err) {
+      if (unanswered) return { status: "failed", detail: `the device did not answer (${at} = ${want.raw})` };
+      if (isModbusException(err)) return { status: "ok", detail: `${at} = ${want.raw} accepted by the device, which does not let it be read back` };
+      if (isRequestTimeout(err)) return { status: "failed", detail: `${at} = ${want.raw} was accepted, but the device did not answer the check` };
+      throw err;
+    }
+    if (holdsSetpoint(def, want, got)) return { status: "ok", detail: `${at} = ${want.raw}, verified by read-back` };
+    if (attempt >= READ_BACK_TRIES) {
+      return { status: "failed", detail: `read-back mismatch: wrote ${want.words.join(", ")} but ${at} reads ${got.join(", ")}` };
+    }
+    await new Promise((r) => setTimeout(r, READ_BACK_WAIT_MS));
+  }
+}
+
+/** Write one setpoint. Throws ControlError when it must not be sent at all;
+ *  everything that goes wrong afterwards is a result with status "failed". */
 export async function executeControl(
   meter: Meter,
   key: string,
   value: number,
   opts: ExecuteOptions = {},
 ): Promise<ControlResult> {
-  // The lock comes first and is absolute: a device someone has stopped is not
-  // written to, whatever the reason and whichever controller is asking. A dry
-  // run is allowed through to report on it — describing a write is not one.
-  const lock = opts.dryRun ? null : await controlLock(meter.id);
-  if (lock) {
-    throw new ControlError(
-      `${meter.name} is under an emergency stop since ${lock.at.toISOString()}` +
-        (lock.reason ? ` (${lock.reason})` : "") +
-        ". Release it before commanding this device.",
-    );
-  }
+  // The lock comes first and is absolute, whichever controller is asking. A
+  // dry run is allowed through to report on it — describing a write is not one.
+  const pastLock = opts.stopping === true && value === 0;
+  if (!opts.dryRun && !pastLock) await refuseIfLocked(meter);
+
   const allowed = await controllableForModel(meter.model);
   const def = allowed[key];
   if (!def) {
@@ -177,202 +181,146 @@ export async function executeControl(
         (Object.keys(allowed).length ? ` (allowed: ${Object.keys(allowed).join(", ")})` : " (model has no writable registers)"),
     );
   }
-  // Wave 5 / T1: verification gate — AFTER the whitelist lookup, BEFORE any
-  // bus traffic. A draft (unverified) register map blocks even a whitelisted
-  // key: an unreviewed address on a write path can hit a protection threshold
-  // or calibration constant on a live battery. Reads are unaffected.
+  // After the whitelist, before any bus traffic. An unreviewed address on a
+  // write path can hit a protection threshold or calibration constant on a
+  // live battery.
   const verification = await verificationForModel(meter.model);
-  const draftOverride =
-    verification !== null && verification.verificationStatus === "draft" && verification.allowUnverifiedControl;
-  if (verification !== null && verification.verificationStatus === "draft" && !verification.allowUnverifiedControl) {
+  const draft = verification?.verificationStatus === "draft";
+  if (draft && !verification.allowUnverifiedControl) {
     throw new ControlError(
       `Profile "${meter.model}" is unverified. Control is blocked until the register ` +
         `map has been verified against real hardware (Settings → Device profiles → Verify).`,
     );
   }
-  // Under the commissioning override the write proceeds but every logged
-  // command row carries a clearly visible WARNING marker.
-  const withWarn = (r: ControlResult): ControlResult =>
-    draftOverride ? { ...r, detail: UNVERIFIED_OVERRIDE_WARNING + r.detail } : r;
+  const withWarn = (r: ControlResult): ControlResult => (draft ? { ...r, detail: UNVERIFIED_OVERRIDE_WARNING + r.detail } : r);
   if (!Number.isFinite(value) || value < def.min || value > def.max) {
     throw new ControlError(`value ${value} out of range for '${key}' [${def.min}..${def.max}]`);
   }
-  if (def.fc && def.fc !== 6) throw new ControlError(`fc${def.fc} writes not supported yet (FC6 only)`);
-  const scale = def.scale ?? 1;
-  const registerValue = Math.round(value * scale);
-  if (registerValue < 0 || registerValue > 0xffff) {
-    throw new ControlError(`scaled value ${registerValue} does not fit a 16-bit register`);
+  let want: EncodedSetpoint;
+  try {
+    want = encodeSetpoint(def, value);
+  } catch (err) {
+    throw new ControlError(`'${key}': ${text(err)}`);
   }
+  const shown = `${value}${def.unit ? ` ${def.unit}` : ""}`;
 
   if (opts.dryRun) {
-    // Everything above this line is the real path: whitelist, verification
-    // gate, range check, FC support and scaling all ran exactly as they would
-    // have. Only the bus write is skipped.
+    // Everything above this line is the real path. Only the write is skipped.
     const stopped = await controlLock(meter.id);
     return withWarn({
       status: "preview",
       detail:
-        `would write ${value}${def.unit ? ` ${def.unit}` : ""} to register ${def.address} ` +
-        `(scaled ${registerValue}) on ${meter.name}` +
+        `would write ${shown} to register ${def.address} (fc${want.fc}, ${want.type} = ${want.raw}) on ${meter.name}` +
         (stopped
           ? ` — BUT the device is under an emergency stop${stopped.reason ? ` (${stopped.reason})` : ""}, so a real command would be refused`
           : ""),
     });
   }
 
-  const db = getDb();
-  if (meter.host) {
-    // Direct TCP device: write + read-back verify on a throwaway connection.
-    const client = new ModbusRTU();
-    const port = meter.port ?? 502;
-    const unitId = meter.unitId ?? meter.modbusAddress;
-    try {
-      await client.connectTCP(meter.host, { port });
-      client.setID(unitId);
-      client.setTimeout(8000);
-      await client.writeRegister(def.address, registerValue);
-      const read = await client.readHoldingRegisters(def.address, 1);
-      const actual = read.data?.[0];
-      if (actual !== registerValue) {
-        return withWarn({ status: "failed", detail: `read-back mismatch: wrote ${registerValue} but register ${def.address} reads ${actual}` });
-      }
-      return withWarn({ status: "ok", detail: `wrote ${value}${def.unit ? ` ${def.unit}` : ""} (register ${def.address} = ${registerValue}) — verified by read-back` });
-    } catch (err) {
-      return withWarn({ status: "failed", detail: err instanceof Error ? err.message : String(err) });
-    } finally {
-      try {
-        await client.close(() => undefined);
-      } catch {
-        /* connection already gone */
-      }
-    }
+  const write = async (unit: ModbusUnit): Promise<ControlResult> => {
+    // Asked again: the wait for the connection may have taken longer than
+    // somebody needs to press the emergency stop.
+    if (!pastLock) await refuseIfLocked(meter);
+    return writeAndConfirm(unit, def, want);
+  };
+  let result: ControlResult;
+  try {
+    result = await withDevice(meter, write, { attempts: 3 });
+  } catch (err) {
+    if (err instanceof ControlError) throw err;
+    result = { status: "failed", detail: text(err) };
   }
-
-  // Bus device behind a gateway: only C30 transparent has a downlink channel.
-  const gwRows = await db.select().from(gateways).where(eq(gateways.id, meter.gatewayId)).limit(1);
-  const gateway = gwRows[0];
-  if (!gateway) return withWarn({ status: "failed", detail: `gateway ${meter.gatewayId} not found` });
-  if (gateway.transport !== "transparent") {
-    return withWarn({ status: "failed", detail: `model ${meter.model} is behind a ${gateway.model} gateway which has no downlink control channel (C30 transparent only)` });
-  }
-  const { sendControlFrame } = await import("../mqtt/service");
-  const slave = meter.unitId ?? meter.modbusAddress;
-  if (slave < 1 || slave > 255) return withWarn({ status: "failed", detail: `bus address ${slave} out of Modbus range` });
-  const frame = buildWriteRequest(slave, def.address, registerValue);
-  await sendControlFrame(gateway, frame);
-  // Wave 4 / T4: read-back verification through the T1 correlation machinery.
-  // The FC6 echo alone proves nothing on a transparent bus — issue an FC3 read
-  // of the written register and register it as outstanding; the correlated
-  // response (or the 30 s sweep) flips the commands row to ok/failed.
-  const readFrame = buildReadRequest(slave, 3, def.address, 1);
-  await sendControlFrame(gateway, readFrame);
-  registerOutstanding({
-    gatewayId: gateway.id,
-    slave,
-    fc: 3,
-    start: def.address,
-    quantity: 1,
-    verifyExpected: registerValue,
-  });
-  return withWarn({
-    status: "sent",
-    detail: `FC6 frame sent to ${gateway.uid} downlink (register ${def.address} = ${registerValue}) — read-back verification pending (30s)`,
-    verify: { gatewayId: gateway.id, slave, fc: 3 },
-  });
+  return withWarn({ ...result, detail: `${shown}: ${result.detail}` });
 }
 
-/** Execute + ALWAYS log to commands (audit trail), rethrowing ControlError. */
+export interface LogOptions {
+  /** Which strategy is writing (plan:<source>, peak:<id>, …). Without one it
+   *  is a person, or something acting for one. */
+  origin?: string;
+  stopping?: boolean;
+}
+
 /**
- * executeControl + an audit row. Deliberately has no dry-run parameter: the
- * commands table is the record of what was sent to plant, and a rehearsal that
- * left a row there would be indistinguishable from the real thing in the one
- * place an incident review looks. Previews go through executeControl directly.
+ * executeControl with a row in `commands`. Deliberately has no dry-run
+ * parameter: that table is the record of what was sent to plant, and a
+ * rehearsal in it would be indistinguishable from the real thing in the one
+ * place an incident review looks.
+ *
+ * The row is there before the device is written to, as "sent": a process that
+ * dies in between leaves a trace of what it was doing.
  */
-// §9.15: one place that turns a control outcome into a webhook event, so the
-// success and rejection paths above cannot describe the same write
-// differently.
-async function emitControl(
+export async function executeAndLog(
   meter: Meter,
   key: string,
   value: number,
   userId: number | null,
-  status: LiveControlStatus,
-  detail: string,
-  commandId: number | null,
-): Promise<void> {
-  await emit(
-    "command.executed",
-    {
-      commandId,
-      meterId: meter.id,
-      meterName: meter.name,
-      gatewayId: meter.gatewayId,
-      key,
-      value,
-      status,
-      detail,
-      userId,
-    },
-    meter.orgId ?? null,
-  );
-}
-
-export async function executeAndLog(meter: Meter, key: string, value: number, userId: number | null): Promise<ControlResult> {
+  { origin, stopping = false }: LogOptions = {},
+): Promise<ControlResult & { status: LiveControlStatus }> {
   const db = getDb();
+  const [{ id: commandId }] = await db
+    .insert(commands)
+    .values({
+      gatewayId: meter.gatewayId,
+      meterId: meter.id,
+      kind: "control",
+      payloadHex: "-",
+      topic: `control:${meter.model}`,
+      status: "sent",
+      userId,
+      controlKey: key,
+      controlValue: value,
+      origin: origin ?? null,
+    })
+    .$returningId();
+  const close = async (status: LiveControlStatus, detail: string): Promise<void> => {
+    await db
+      .update(commands)
+      .set({ status, result: `${origin ? `${origin} ` : ""}${detail}`.slice(0, 500), respondedAt: new Date() })
+      .where(eq(commands.id, commandId));
+    // §9.15: the event an auditor asks for, emitted where the audit row is
+    // written so the two cannot disagree. A refused write is the interesting
+    // one for an integration: it is how an emergency stop or a failed
+    // verification gate becomes visible outside this system.
+    void emit(
+      "command.executed",
+      { commandId, meterId: meter.id, meterName: meter.name, gatewayId: meter.gatewayId, key, value, status, detail, userId, origin: origin ?? null },
+      meter.orgId ?? null,
+    );
+  };
   try {
-    const result = await executeControl(meter, key, value);
+    const result = await executeControl(meter, key, value, { stopping });
     if (result.status === "preview") {
-      // Unreachable: this function never asks for a dry run, and that is the
-      // point — the narrowing below is what lets the insert typecheck, so the
-      // day someone adds a dryRun parameter here they get a compile error
-      // rather than rehearsals quietly logged as real commands.
+      // Unreachable: this function never asks for a dry run. The narrowing is
+      // what lets the status be recorded, so the day someone adds a dryRun
+      // parameter here they get a compile error.
       throw new Error("internal: preview result returned from a live control write");
     }
-    const inserted = await db
-      .insert(commands)
-      .values({
-        gatewayId: meter.gatewayId,
-        meterId: meter.id,
-        kind: "control",
-        payloadHex: "-",
-        topic: `control:${meter.model}`,
-        status: result.status,
-        userId,
-        controlKey: key,
-        controlValue: value,
-        result: result.detail,
-      })
-      .$returningId();
-    // Wave 4 / T4: link the audit row to the outstanding read-back so the
-    // correlated response (or sweep) can update THIS row.
-    const controlCommandId = inserted[0]?.id;
-    if (result.verify && controlCommandId !== undefined) {
-      attachVerifyCommand(result.verify.gatewayId, result.verify.slave, result.verify.fc, controlCommandId);
-    }
-    // §9.15: publish what went to plant. This is the event an auditor asks
-    // for, and it is emitted from the same place the audit row is written so
-    // the two cannot disagree. Queue-only — nothing here waits on a receiver.
-    void emitControl(meter, key, value, userId, result.status, result.detail, controlCommandId ?? null);
-    return result;
+    await close(result.status, result.detail);
+    // Whoever commands a device by hand takes it over from the EMS, which must
+    // then not mistake its own last setpoint for the one in the device.
+    if (origin === undefined) await noteManualWrite(meter.id, key, await controllableForModel(meter.model));
+    return { ...result, status: result.status };
   } catch (err) {
-    if (err instanceof ControlError) {
-      await db.insert(commands).values({
-        gatewayId: meter.gatewayId,
-        meterId: meter.id,
-        kind: "control",
-        payloadHex: "-",
-        topic: `control:${meter.model}`,
-        status: "failed",
-        userId,
-        controlKey: key,
-        controlValue: value,
-        result: `rejected: ${err.message}`,
-      });
-      // A refused write is the interesting one for an integration: it is how
-      // an emergency stop, a failed verification gate or an out-of-range
-      // setpoint becomes visible outside this system.
-      void emitControl(meter, key, value, userId, "failed", `rejected: ${err.message}`, null);
-    }
+    await close("failed", err instanceof ControlError ? `rejected: ${err.message}` : text(err));
     throw err;
   }
+}
+
+/** Longer than any command can take, waiting for a busy bus included. */
+const LOST_AFTER_MS = 5 * 60_000;
+
+/**
+ * Commands whose process ended before it could note the outcome. "Sent" would
+ * otherwise stand there for good, and nobody would go and look at the device.
+ */
+export async function closeLostCommands(now = Date.now()): Promise<number> {
+  const [res] = await getDb()
+    .update(commands)
+    .set({
+      status: "failed",
+      result: "no result was recorded: the server stopped while the command was running. The device may have carried it out.",
+      respondedAt: new Date(now),
+    })
+    .where(and(eq(commands.status, "sent"), eq(commands.kind, "control"), lt(commands.createdAt, new Date(now - LOST_AFTER_MS))));
+  return res.affectedRows;
 }

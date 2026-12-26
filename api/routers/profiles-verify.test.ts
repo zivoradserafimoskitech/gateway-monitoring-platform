@@ -1,7 +1,7 @@
 // Wave 5 / T3: endpoint tests for the bench-verification workflow —
 // profiles.verifyRead / verifySign / verifyControlRoundTrip /
 // completeBenchVerification. DB is faked (drizzle-shaped), the live Modbus
-// read and the MQTT downlink are mocked — no device, no DB, no bus traffic.
+// read and the way to the device are mocked — no device, no DB, no bus traffic.
 // Pins: read flags (out_of_range, implausible_soc, implausible_voltage,
 // beyond_nameplate), sign recording, the round-trip RESPECTING the T1 draft
 // gate (blocked without override; proceeds with WARNING under it), admin-only
@@ -29,29 +29,18 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../queries/connection", () => ({ getDb: () => state.db }));
 vi.mock("../mqtt/handlers", () => ({ invalidateProfileCache: () => undefined }));
-vi.mock("../mqtt/service", () => ({
-  sendControlFrame: async (_gw: { uid: string }, frame: Buffer) => ({ topic: "mock", hex: frame.toString("hex") }),
-}));
 vi.mock("../profile-import/preview", () => ({
   readDeviceRegisters: async () => state.live,
 }));
-// Deterministic TCP control path: the mocked client accepts the write and
-// reads back exactly the written register value.
-vi.mock("modbus-serial", () => ({
-  default: class {
-    private lastWritten: number | undefined;
-    setTimeout() {}
-    setID() {}
-    async connectTCP() {}
-    async writeRegister(_addr: number, value: number) {
-      this.lastWritten = value;
-    }
-    async readHoldingRegisters() {
-      return { data: [this.lastWritten], buffer: Buffer.alloc(2) };
-    }
-    close(cb: () => void) {
-      cb();
-    }
+vi.mock("../ems/state", () => ({ noteManualWrite: async () => undefined }));
+// The device takes what it is told, and reads it back.
+vi.mock("../control/device-link", () => ({
+  withDevice: async (_meter: unknown, fn: (unit: unknown) => Promise<unknown>) => {
+    let held = 0;
+    return fn({
+      write: async (_fc: number, _address: number, words: number[]) => void (held = words[0]),
+      read: async () => Buffer.from([held >> 8, held & 0xff]),
+    });
   },
 }));
 
@@ -78,7 +67,10 @@ function fakeDb(): void {
     }),
     update: () => ({
       set: (v: Record<string, unknown>) => {
-        state.updates.push(v);
+        // The outcome of a command goes into its audit row, the rest is what
+        // the router under test has changed.
+        if ("respondedAt" in v) Object.assign(commandRows().at(-1)!, v);
+        else state.updates.push(v);
         return { where: () => Promise.resolve([{ affectedRows: 1 }]) };
       },
     }),
@@ -228,18 +220,17 @@ test("round-trip: DRAFT profile WITH override → proceeds, WARNING marker on re
     key: "activePowerSetpointKw",
     value: 5,
   });
-  assert.equal(res.status, "sent"); // C30 bus path: read-back pending
+  assert.equal(res.status, "ok");
   assert.equal(res.warning, true);
   assert.ok(res.detail.startsWith(UNVERIFIED_OVERRIDE_WARNING));
   assert.equal(res.expectedRaw, 50); // 5 kW × scale 10
-  assert.match(res.readBack.error ?? "", /bus device/);
+  assert.equal(res.readBack.error, "read-back failed"); // the live read has nothing for it
   const logRow = commandRows().find((c) => c.controlKey === "activePowerSetpointKw")!;
   assert.match(String(logRow.result), /^WARNING/);
 });
 
-test("round-trip: bench_verified profile → no WARNING; TCP read-back returns raw + scaled side by side", async () => {
+test("round-trip: bench_verified profile → no WARNING; read-back returns raw + scaled side by side", async () => {
   state.profiles = [profileRow({ verificationStatus: "bench_verified" })];
-  state.meters = [{ ...BUS_METER, host: "192.0.2.99", port: 502 }]; // mocked modbus-serial client
   state.live.values = { activePowerSetpointKw: { key: "activePowerSetpointKw", raw: 50, value: 5 } };
   const res = await caller("operator").verifyControlRoundTrip({
     profileId: 1,
@@ -247,7 +238,7 @@ test("round-trip: bench_verified profile → no WARNING; TCP read-back returns r
     key: "activePowerSetpointKw",
     value: 5,
   });
-  assert.equal(res.status, "ok"); // mocked client echoes the write on read-back
+  assert.equal(res.status, "ok");
   assert.equal(res.warning, false);
   assert.equal(res.expectedRaw, 50);
   assert.equal(res.readBack.raw, 50);

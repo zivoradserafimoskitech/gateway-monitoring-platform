@@ -2,15 +2,14 @@
 // middleware, and a platform watchdog that raises (and auto-resolves) alarms
 // when ingestion itself is unhealthy (MQTT disconnected, poller stalled).
 // Watchdog alarms flow through the normal C2 notification path.
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { gte, lt, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { alarms, replicaHeartbeats } from "@db/schema";
+import { replicaHeartbeats } from "@db/schema";
 import { getTelemetryStats } from "../telemetry";
 import { getMqttStatus } from "../mqtt/service";
 import { getPollerStatus } from "../poller/service";
-import { isDuplicateKey } from "../mqtt/handlers";
-import { notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
-import { HOLDER_ID } from "./leader";
+import { closeAlarms, openAlarm } from "../alarms/system";
+import { HEARTBEAT_FRESH_MS, HOLDER_ID } from "./leader";
 import { loopStates } from "./loops";
 
 const bootAt = Date.now();
@@ -263,9 +262,6 @@ const WATCHDOG_METRICS = {
 } as const;
 type Component = keyof typeof WATCHDOG_METRICS;
 
-/** A replica that has not reported for this long no longer counts. */
-const HEARTBEAT_FRESH_MS = 3 * 60_000;
-
 export interface Heartbeat {
   component: string;
   ok: boolean;
@@ -318,40 +314,8 @@ function ownBeats(): Heartbeat[] {
 }
 
 async function setWatchdogCondition(metric: string, down: Heartbeat | null): Promise<void> {
-  const db = getDb();
-  if (down) {
-    try {
-      const inserted = await db
-        .insert(alarms)
-        .values({
-          ruleId: null,
-          meterId: null,
-          gatewayId: null,
-          metric,
-          severity: "critical",
-          message: `Platform watchdog: ${down.detail ?? "failing"}`.slice(0, 500),
-          status: "active",
-          triggeredAt: new Date(),
-        })
-        .$returningId();
-      if (inserted[0]?.id) void notifyAlarmBreach(inserted[0].id);
-    } catch (err) {
-      if (!isDuplicateKey(err)) throw err; // already active — dedup key did its job
-    }
-    return;
-  }
-  const open = await db
-    .select({ id: alarms.id })
-    .from(alarms)
-    .where(and(eq(alarms.metric, metric), inArray(alarms.status, ["active", "acknowledged"])));
-  for (const { id } of open) {
-    const res = await db
-      .update(alarms)
-      .set({ status: "resolved", resolvedAt: new Date() })
-      .where(and(eq(alarms.id, id), inArray(alarms.status, ["active", "acknowledged"])));
-    // Only the replica whose update changed the row tells people it is over.
-    if (Number((res[0] as { affectedRows?: number }).affectedRows ?? 0) > 0) void notifyAlarmResolved(id);
-  }
+  if (down) await openAlarm({ metric, severity: "critical", message: `Platform watchdog: ${down.detail ?? "failing"}` });
+  else await closeAlarms(metric);
 }
 
 // Exported for the C9 probe (scripts/probe-v7-observability.ts).

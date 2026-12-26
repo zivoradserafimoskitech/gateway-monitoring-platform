@@ -64,7 +64,9 @@ export default function GatewayDetail() {
   const readNow = trpc.gateways.readNow.useMutation({
     onSuccess: (r) => {
       utils.gateways.get.invalidate({ id: gatewayId });
-      toast.success(`${t.gateways.commandSent}: ${r.topic}`);
+      const text = t.gateways.readDone.replace("{n}", String(r.answered)).replace("{total}", String(r.parts));
+      if (r.answered === r.parts) toast.success(text);
+      else toast.warning(text);
     },
     onError: (e) => toast.error(e.message),
   });

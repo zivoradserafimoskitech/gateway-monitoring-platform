@@ -1,6 +1,9 @@
 // Wave 5 / T2: CSV parser + validation unit tests (no DB, no Modbus).
 import { test, expect } from "vitest";
+import type { RegisterDef } from "@contracts/modbus";
+import type { ControllableMap } from "../control/encode";
 import {
+  CANONICAL_COLUMNS,
   parseCsvText,
   detectColumnMapping,
   parseProfileCsv,
@@ -159,7 +162,7 @@ test("export → import round-trip preserves keys, addresses, scales and bounds"
   expect(validateImportRows(first.rows)).toEqual([]);
   const maps = rowsToProfileMaps(first.rows);
   const csvOut = profileMapsToCsv(maps.registerMap, maps.controllable);
-  expect(csvOut.split("\n")[0]).toBe(HEADER); // exact canonical header
+  expect(csvOut.split("\n")[0]).toBe(CANONICAL_COLUMNS.join(",")); // exact canonical header
 
   const second = parseProfileCsv(csvOut);
   expect(second.errors).toEqual([]);
@@ -184,4 +187,55 @@ test("export: commas/quotes in description are escaped", () => {
   expect(csv).toContain('"SOC, ""main"""');
   const back = parseProfileCsv(csv);
   expect(back.rows[0].description).toBe('SOC, "main"');
+});
+
+// ─── What a control write needs to know ──────────────────────────────────────
+const row = (cells: string) => parseProfileCsv(`key,address,fc,type,scale,unit,writable,min,max,wordSwap,valueOffset,strideFirstUnit,stride\n${cells}`);
+const problems = (cells: string) => {
+  const r = row(cells);
+  return [...r.errors, ...validateImportRows(r.rows)].map((e) => e.message).join("; ");
+};
+
+test("a setpoint keeps its type: 32-bit values are written with fc16, in the right word order", () => {
+  const { registerMap, controllable } = rowsToProfileMaps(row("p,100,3,i32,0.1,kW,true,-50,50,CDAB").rows);
+  expect(controllable.p).toMatchObject({ address: 100, fc: 16, type: "i32", wordSwap: true, scale: 10, min: -50, max: 50 });
+  expect(registerMap[0]).toMatchObject({ type: "i32", wordSwap: true });
+  expect(rowsToProfileMaps(row("p,100,6,u16,0.1,kW,true,0,50").rows).controllable.p).toMatchObject({ fc: 6, type: "u16" });
+});
+
+test("a setpoint that its register cannot hold is refused at import, not when it is needed", () => {
+  expect(problems("p,100,6,u16,0.1,kW,true,-50,50")).toContain("does not fit a u16 register");
+  expect(problems("p,100,6,i16,0.001,kW,true,0,50")).toContain("does not fit a i16 register");
+  expect(problems("p,100,6,float32,1,kW,true,0,50")).toContain("needs fc16");
+  expect(problems("p,100,3,u16,1,kW,true,0,50,,-40")).toContain("offset cannot be written");
+  expect(problems("p,100,3,u16,1,kW,true,0,50,,,2,100")).toContain("cannot be written");
+  expect(problems("p,100,3,u32,1,kW,false,,,DCBA")).toContain("word order 'DCBA' is not supported");
+  expect(problems("p,100,6,i16,-0.1,kW,true,-50,50")).toBe(""); // counts the other way round
+});
+
+test("a value may be written somewhere else than it is read, but not twice in one place", () => {
+  const twoRows = "p,100,3,u16,1,kW,false,,\np,200,6,u16,1,kW,true,0,50";
+  expect(problems(twoRows)).toBe("");
+  const maps = rowsToProfileMaps(row(twoRows).rows);
+  expect([maps.registerMap[0].address, maps.controllable.p.address]).toEqual([100, 200]);
+  expect(problems("p,100,3,u16,1,kW,true,0,50\np,200,6,u16,1,kW,true,0,50")).toContain("duplicate key 'p'");
+  expect(problems("p,100,3,u16,1,kW,false,,\np,200,4,u16,1,kW,false,,")).toContain("duplicate key 'p'");
+});
+
+test("export and import lose nothing of a profile", () => {
+  const registerMap: RegisterDef[] = [
+    { key: "socPercent", label: "SoC", address: 10, functionCode: 4, type: "u16", scale: 0.1, unit: "%", min: 0, max: 100 },
+    { key: "cellTemp", label: "Cell", address: 20, functionCode: 3, type: "i16", scale: 1, unit: "°C", offset: -40, addressStride: { firstUnit: 2, stride: 100 } },
+    { key: "energyKwh", label: "E", address: 30, functionCode: 3, type: "u32", scale: 0.01, unit: "kWh", wordSwap: true },
+    { key: "powerKw", label: "P", address: 40, functionCode: 3, type: "i16", scale: 0.1, unit: "kW" },
+    { key: "limitPct", label: "Limit", address: 50, functionCode: 3, type: "u16", scale: 1, unit: "%", min: 0, max: 100 },
+  ];
+  const controllable: ControllableMap = {
+    powerKw: { address: 400, fc: 6, type: "i16", scale: -10, min: -50, max: 50, unit: "kW" }, // written elsewhere, the other way round
+    limitPct: { address: 50, fc: 6, type: "u16", scale: 1, min: 0, max: 100, unit: "%", description: "Limit" },
+    targetKw: { address: 60, fc: 16, type: "float32", scale: 1, min: -50, max: 50, unit: "kW", wordSwap: true },
+  };
+  const back = parseProfileCsv(profileMapsToCsv(registerMap, controllable));
+  expect([...back.errors, ...validateImportRows(back.rows)]).toEqual([]);
+  expect(rowsToProfileMaps(back.rows)).toEqual({ registerMap, controllable });
 });
