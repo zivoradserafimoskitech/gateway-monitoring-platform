@@ -122,17 +122,25 @@ throw away.
 
 Loops that command plant hold a lease in the `leader_leases` table before
 acting (`api/lib/leader.ts`). Exactly one replica wins; the others skip the
-tick. The lease is renewed every tick and expires after 90 s, so a replica that
-dies hands over rather than blocking control indefinitely.
+tick. The lease is renewed every tick and expires after 90 s (two minutes for the
+energy controller), by the clock of the database, so a replica that dies hands
+over rather than blocking control indefinitely. One that is stopped (SIGTERM, as
+in every deployment) gives its leases up at once, and the next one goes on from
+what `ems_device_state` says each device was told.
 
 The database is already a hard dependency, so this needs no Redis. It
 generalises the conditional UPDATE the report scheduler was already using.
 
 | Lease | Held by |
 | --- | --- |
-| `ems-controller` | the EMS tick (schedules, plans, peak shaving, watchdog refresh) |
-| `ota-manager` | OTA dispatch and the ack-timeout sweep |
+| `ems-controller` | the EMS tick (connection limit, peak shaving, plans, schedules, watchdog refresh) |
+| `tariff-optimizer` | a new plan for each battery with a tariff, every 15 minutes |
+| `battery-soh` | capacity estimates from finished discharges |
 | `modbus-poller` | the direct-TCP poll loop |
+| `c30-bus` | polling behind transparent gateways, and the answers' time limits |
+| `ota-manager` | OTA dispatch and the ack-timeout sweep |
+| `webhook-dispatch` | webhook deliveries and their retries |
+| `data-export`, `org-deletion` | organisation exports and deletions; held for as long as one takes |
 
 A failure to reach the database means **not** the leader. Failing closed is
 correct: each of these loops reads its instructions from that same database, so

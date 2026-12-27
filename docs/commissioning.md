@@ -15,9 +15,8 @@ match the app sidebar; script/env names match this repo.
 
 ## 1. Create the site
 
-Gateways page → **Sites** → New site: name + timezone. Day bucketing is UTC
-server-side; the timezone is used for display (see README "day/timezone
-policy").
+Gateways page → **Sites** → New site: name + timezone. The timezone decides
+where a day begins in reports, and when schedules and tariff periods run.
 
 ## 2. Register the gateway
 
@@ -125,10 +124,28 @@ userId in `commands`). For external integrations create **API keys**
 ## 7. Control readiness (optional)
 
 Only models whose profile declares a `controllable` whitelist accept
-setpoints (e.g. `activePowerLimitPct` for SunSpec model 123 curtailment).
-Direct TCP writes are verified by read-back; C30 downlink is asynchronous
-("sent", no read-back); G30 has no downlink. Test curtailment once on a
-non-critical inverter before relying on it.
+setpoints (e.g. `activePowerLimitPct` for curtailment of SunSpec inverters), and
+only after the profile has been verified on a real device (Settings → Device
+profiles → Verify). For batteries read `docs/profiles-bess.md` first.
+
+Every setpoint is read back and compared, directly over Modbus TCP and through a
+C30 alike; "ok" means that the device holds it. A device behind a G30 takes no
+setpoints.
+
+Before you hand over, with somebody at the device:
+
+1. **Emergency stop** (device page) while the battery runs: it goes to zero and
+   nothing can start it until the stop is lifted. If zero was not confirmed, the
+   page says so — then switch the battery off by hand.
+2. **Pull the network cable** while the battery runs. A battery with a watchdog
+   (`docs/profiles-bess.md` §4.5) stops by itself; one without keeps its last
+   setpoint until the connection is back. Write down which one yours is.
+3. **Connection limit** (EMS page): set it a few kW below the present exchange and
+   watch the inverters being limited, then set the real value.
+
+Deleting a device brings it to rest first. Something else that depends on it —
+a connection limit it measures, peak shaving that follows it — has to be changed
+before.
 
 ## 8. Handover checklist
 

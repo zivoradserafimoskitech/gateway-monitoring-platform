@@ -749,9 +749,9 @@ export const en = {
     verifyFlagImplausibleVoltage: "voltage > 1000 V — scaling error?",
     verifyFlagBeyondNameplate: "beyond nameplate rating",
     verifyStepSign: "Step 2 — Sign convention",
-    verifySignHint:
-      "The draft gate blocks writes: an admin must enable the commissioning override first. Then command a small discharge (5 % of rating) through the normal control path, and look at the battery itself.",
-    verifyEnableOverride: "Enable commissioning override",
+    verifyDraftHint: "Nothing is written through an unverified profile until an administrator allows it for this test.",
+    verifySignHint: "Command a small discharge (5 % of rating) and look at the battery itself.",
+    verifyEnableOverride: "Allow commands for this test",
     verifyCommandDischarge: "Command 5 % discharge",
     verifyStopDischarge: "Stop",
     verifySignQuestion: "What does the battery do now, by its own display or a clamp meter?",

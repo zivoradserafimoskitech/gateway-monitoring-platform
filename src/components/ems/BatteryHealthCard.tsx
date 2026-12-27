@@ -19,12 +19,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fmtTime } from "@/components/shared";
+import { fmt, fmtTime } from "@/components/shared";
 import { BatteryCharging, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-
-const n1 = (v: number | null | undefined, digits = 1): string =>
-  v === null || v === undefined ? "—" : v.toFixed(digits);
 
 export function BatteryHealthCard() {
   const { t } = useI18n();
@@ -102,9 +99,9 @@ export function BatteryHealthCard() {
                         )}
                       </div>
                     </TableCell>
-                    <TableCell className="text-sm">{n1(r?.efc, 2)}</TableCell>
+                    <TableCell className="text-sm">{fmt(r?.efc, 2)}</TableCell>
                     <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
-                      {n1(r?.throughputDischargedKwh, 0)} / {n1(r?.throughputChargedKwh, 0)} kWh
+                      {fmt(r?.throughputDischargedKwh, 0)} / {fmt(r?.throughputChargedKwh, 0)} kWh
                     </TableCell>
                     <TableCell>
                       {r?.nameplateKwh == null ? (
@@ -124,7 +121,7 @@ export function BatteryHealthCard() {
                           }
                           title={over ? t.soh.overCapacity : `${r.sohSamples} ${t.soh.samples}`}
                         >
-                          {n1(r.sohPct)}%
+                          {fmt(r.sohPct, 1)}%
                         </span>
                       )}
                     </TableCell>
@@ -177,11 +174,11 @@ export function BatteryHealthCard() {
                   <TableRow key={e.id}>
                     <TableCell className="whitespace-nowrap text-xs">{fmtTime(e.endedAt)}</TableCell>
                     <TableCell className="text-sm">
-                      {n1(e.socStart, 0)}% → {n1(e.socEnd, 0)}%
+                      {fmt(e.socStart, 0)}% → {fmt(e.socEnd, 0)}%
                     </TableCell>
-                    <TableCell className="text-sm">{n1(e.dischargedKwh, 1)} kWh</TableCell>
-                    <TableCell className="text-sm">{n1(e.estimatedKwh, 1)} kWh</TableCell>
-                    <TableCell className="text-sm">{n1(e.sohPct)}%</TableCell>
+                    <TableCell className="text-sm">{fmt(e.dischargedKwh, 1)} kWh</TableCell>
+                    <TableCell className="text-sm">{fmt(e.estimatedKwh, 1)} kWh</TableCell>
+                    <TableCell className="text-sm">{fmt(e.sohPct, 1)}%</TableCell>
                   </TableRow>
                 ))}
                 {(estimates.data ?? []).length === 0 && (

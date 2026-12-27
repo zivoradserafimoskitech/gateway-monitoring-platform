@@ -176,8 +176,17 @@ export function ProfileVerifyWizard({
   const stepClass = (available: boolean, done: boolean) =>
     "rounded-md border p-3 space-y-2 " + (done ? "border-emerald-300 bg-emerald-50/50" : available ? "border-border" : "border-border opacity-60 pointer-events-none");
 
+  const testPower = (run: boolean) => deviceId != null && signTest.mutate({ profileId: id, deviceId, run });
+  const needsOverride = verificationStatus === "draft" && !allowUnverifiedControl;
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o && running) testPower(false); // nobody would stop it afterwards
+        setOpen(o);
+      }}
+    >
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="gap-2">
           <ClipboardCheck className="h-4 w-4" /> {s.verifyButton}
@@ -276,23 +285,26 @@ export function ProfileVerifyWizard({
             <>
               {needsSign && (
                 <>
-                  <p className="text-xs text-muted-foreground">{s.verifySignHint}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {needsOverride && `${s.verifyDraftHint} `}
+                    {s.verifySignHint}
+                  </p>
                   <div className="flex flex-wrap items-center gap-2">
-                    {isAdmin &&
-                      (allowUnverifiedControl ? (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
-                          ⚠ {s.commissioningOverride}
-                        </span>
-                      ) : (
-                        <Button variant="outline" size="sm" disabled={setOverride.isPending} onClick={() => setOverride.mutate({ id, allowUnverifiedControl: true })}>
-                          {s.verifyEnableOverride}
-                        </Button>
-                      ))}
+                    {allowUnverifiedControl && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
+                        ⚠ {s.commissioningOverride}
+                      </span>
+                    )}
+                    {isAdmin && needsOverride && (
+                      <Button variant="outline" size="sm" disabled={setOverride.isPending} onClick={() => setOverride.mutate({ id, allowUnverifiedControl: true })}>
+                        {s.verifyEnableOverride}
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={deviceId == null || (verificationStatus === "draft" && !allowUnverifiedControl) || signTest.isPending}
-                      onClick={() => deviceId != null && signTest.mutate({ profileId: id, deviceId, run: !running })}
+                      disabled={deviceId == null || needsOverride || signTest.isPending}
+                      onClick={() => testPower(!running)}
                     >
                       {running ? s.verifyStopDischarge : s.verifyCommandDischarge}
                     </Button>

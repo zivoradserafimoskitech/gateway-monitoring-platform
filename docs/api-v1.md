@@ -1,7 +1,8 @@
 # Public REST API v1 (v7/C11)
 
-Read-only JSON API for external integrations (dashboards, SCADA bridges,
-billing, fleet tooling). Authentication: **Bearer API key** — keys are created
+JSON API for external integrations (dashboards, SCADA bridges, billing, fleet
+tooling, optimizers). Everything can be read; plans for batteries and prices for
+the built-in optimizer can also be written. Authentication: **Bearer API key** — keys are created
 by admins in the app (tRPC `apiKeys.create`) and shown **exactly once**; only
 the sha256 hash + 12-char prefix are stored.
 
@@ -17,7 +18,7 @@ required scope: <scope>" }`.
 | `read` | All GET routes (coarse method mapping: GET → `read`) |
 | `control` | All PUT/POST/DELETE routes (coarse method mapping) |
 | `telemetry:read` | `GET /api/v1/devices/:id/telemetry` — **in addition to** `read` |
-| `ems:write` | `PUT /api/v1/devices/:id/ems-plan` — **in addition to** `control` |
+| `ems:write` | `PUT /api/v1/devices/:id/ems-plan` and `PUT /api/v1/tariffs/:id/prices` — **in addition to** `control`. Both decide what the batteries do |
 
 **Keys with `scopes = NULL` (legacy) are READ-ONLY** — they pass only the
 `read` check; `control` / `telemetry:read` / `ems:write` routes return 403.
@@ -44,6 +45,8 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
 | GET | `/api/v1/devices/:id/telemetry` | **audit wave 4: multi-metric bucketed series** (any telemetry keys, e.g. SoC trend) — see below. Requires `telemetry:read`. |
 | PUT | `/api/v1/devices/:id/ems-plan` | **v9 Contract A: push an EMS plan** (upsert/supersede) — see below. |
 | GET | `/api/v1/devices/:id/ems-plan` | **v9 Contract A:** the active plan covering now, else the next upcoming active plan, else `{ "plan": null }`. |
+| GET | `/api/v1/tariffs` | The organization's tariffs, for their ids: `{ tariffs: [{ id, name, siteId, currency, timezone, enabled }] }` |
+| PUT | `/api/v1/tariffs/:id/prices` | Import day-ahead prices for the built-in optimizer — see below. |
 | GET | `/api/v1/openapi.json` | **§9.13: the OpenAPI 3.1 document** for everything in this table — see below. |
 | GET | `/api/v1/alarms?status=` | Alarms, newest first (limit 500). `status`: `active` (default) \| `acknowledged` \| `resolved` \| `all`. |
 
@@ -159,9 +162,9 @@ setpoint series** for one BESS device — designed for the VoltTrade portfolio
 optimizer, but any integration with a valid key can use it.
 
 **Sign convention: `kw > 0` = discharge, `kw < 0` = charge, `0` = idle**
-(matches the control-register semantics "+ = discharge"). The EMS controller
-clamps to the meter's controllable register range (a charge setpoint is only
-written as a negative value when the register's range allows it).
+(the platform's sign everywhere; how the device counts is settled in its
+profile). The EMS controller keeps to what the battery's profile and its own
+settings allow.
 
 ```bash
 curl -X PUT -H "Authorization: Bearer etk_…" -H "Content-Type: application/json" \
@@ -173,10 +176,13 @@ curl -X PUT -H "Authorization: Bearer etk_…" -H "Content-Type: application/jso
           { "ts": "2026-08-12T00:00:00Z", "kw": -30 },
           { "ts": "2026-08-12T11:00:00Z", "kw": 50 },
           { "ts": "2026-08-12T17:00:00Z", "kw": 0 }
-        ]
+        ],
+        "minSoc": 10,
+        "maxSoc": 95
       }' \
   https://your-host/api/v1/devices/42/ems-plan
-# → 200 { "planId": 7, "status": "active", "superseded": 1 }
+# → 200 { "planId": 7, "status": "active", "superseded": 1,
+#         "minSoc": 10, "maxSoc": 95, "warnings": [] }
 
 curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices/42/ems-plan
 # → 200 { "plan": { "id": 7, "meterId": 42, "orgId": 1, "source": "volttrade",
@@ -188,27 +194,58 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices/42/ems-
 |---|---|
 | `validFrom` / `validTo` | ISO8601; `validTo > validFrom`; span ≤ 48 h |
 | `source` | optional string ≤ 64 chars (default `"unknown"`) — attribution tag, echoed in the command audit trail as `plan:<source>` |
-| `setpoints` | 1..192 entries, sorted non-descending by `ts`, every `ts` within `[validFrom, validTo]`, `kw` finite with \|kw\| ≤ 500 |
+| `setpoints` | 1..192 entries, sorted non-descending by `ts`, every `ts` within `[validFrom, validTo]`, `kw` finite with \|kw\| ≤ 100 000 |
+| `minSoc` / `maxSoc` | optional, percent 0..100, `minSoc < maxSoc` — kept to on top of the battery's own limits |
+
+**`warnings`** say what will not be carried out as written — for example that the
+plan asks for more than the battery can deliver, or for charging from one that
+can only be told to discharge. The plan is stored all the same.
 
 **Semantics:** upsert — every existing `active` plan of the same device whose
 window overlaps `[validFrom, validTo)` is atomically marked `superseded`
 (response counts them), then the new plan is inserted `active`.
 
-**Execution:** per controller tick the priority is **peak shaving > active
-plan > schedules > idle**. A plan covering now drives the register with the kw
-of the last setpoint with `ts ≤ now` (step function); execution goes through
-the same interlock + audit path as schedules (system command, `userId` null,
-`result` prefixed `plan:<source>`). Plans past `validTo` are lazily marked
-`expired`. `EMS_TICK_S<=0` disables plan execution together with everything
-else. Fail-safe: if the optimizer stops pushing, the device falls back to
-local schedules / idle.
+**Execution:** a plan covering now says what the battery does, with the kw of
+the last setpoint with `ts ≤ now` (step function); without one the schedules do.
+Peak shaving can raise that, and the limit of the grid connection takes back what
+would cross it. A battery under an emergency stop, or outside its state-of-charge
+limits, stays at rest. Every write goes through the same checks and the same
+record as one by a person (`commands`, `origin` = `plan:<source>`).
+
+When a plan ends and nothing follows, the battery is brought back to 0 kW — so an
+optimizer that stops pushing leaves it at rest, not at its last setpoint. A plan
+pushed here has priority over the built-in tariff optimizer.
 
 | Status | Condition |
 |---|---|
-| 400 | unparsable/missing `validFrom`/`validTo`, `validTo <= validFrom`, span > 48 h, bad `source`, setpoints not 1..192 / unsorted / `ts` outside the window / non-finite or \|kw\| > 500, non-numeric device id, non-JSON body |
+| 400 | unparsable/missing `validFrom`/`validTo`, `validTo <= validFrom`, span > 48 h, bad `source`, setpoints not 1..192 / unsorted / `ts` outside the window / non-finite or \|kw\| > 100 000, bad `minSoc`/`maxSoc`, non-numeric device id, non-JSON body |
 | 401 | missing/garbage/revoked/**expired** Bearer key |
 | 403 | key scopes don't include `control` **and** `ems:write` (role alone is not enough — even an `admin`-role key needs the scopes) |
 | 404 | device unknown **or not in the key's org** |
+
+## Prices for the built-in optimizer
+
+`PUT /api/v1/tariffs/:id/prices` imports the prices of a day-ahead market. The
+tariff optimizer then plans every battery of the tariff's site with them.
+
+```bash
+curl -X PUT -H "Authorization: Bearer etk_…" -H "Content-Type: application/json" \
+  -d '{
+        "source": "day-ahead",
+        "prices": [
+          { "start": "2026-08-13T00:00:00Z", "importPrice": 0.084, "exportPrice": 0.061 },
+          { "start": "2026-08-13T01:00:00Z", "importPrice": 0.079, "exportPrice": null }
+        ]
+      }' \
+  https://your-host/api/v1/tariffs/3/prices
+# → 200 { "imported": 2 }
+```
+
+Prices are **per kWh**, in the currency of the tariff — markets publish them per
+MWh. They may be negative. `start` is the beginning of an hour or of a quarter of
+an hour; a price that is already there is replaced. `exportPrice: null` means that
+what is fed in is not paid for. Hours without an imported price fall back to the
+tariff's own periods.
 
 ## Rate limits (§9.13)
 
@@ -222,7 +259,7 @@ calls for no reason.
 | `read` (every GET, and the fallback for anything unrecognised) | 120/min | `RATE_READ_PER_MIN` |
 | `telemetry:read` (`GET /devices/:id/telemetry`) | 60/min | `RATE_TELEMETRY_PER_MIN` |
 | `control` (every non-GET) | 30/min | `RATE_CONTROL_PER_MIN` |
-| `ems:write` (`PUT /devices/:id/ems-plan`) | 30/min | `RATE_EMS_WRITE_PER_MIN` |
+| `ems:write` (`PUT /devices/:id/ems-plan`, `PUT /tariffs/:id/prices`) | 30/min | `RATE_EMS_WRITE_PER_MIN` |
 
 A route is charged against the **most specific** scope it requires, so a
 telemetry call is billed to `telemetry:read` and not also to `read`.
@@ -276,7 +313,7 @@ because a client generated from it discovers the 404 in production.
 - `400` — bad parameter (e.g. invalid `status` value or non-numeric device id).
 - `401` — missing/garbage/revoked key, or key past its `expiresAt` (`API key expired`). Revocation takes effect immediately (30 s lookup cache is evicted on revoke).
 - `429` — rate limit exceeded for the scope this route charges against; see **Rate limits** above. `Retry-After` says when to come back.
-- `403` — the key's scopes don't cover the route's required scope (`read` for GET, `control` for PUT/POST/DELETE, plus `telemetry:read` for the telemetry endpoint and `ems:write` for plan pushes). Since audit wave 4, NULL-scopes legacy keys are **read-only** and therefore get 403 on every non-read route.
+- `403` — the key's scopes don't cover the route's required scope (`read` for GET, `control` for PUT/POST/DELETE, plus `telemetry:read` for the telemetry endpoint and `ems:write` for plans and prices). Since audit wave 4, NULL-scopes legacy keys are **read-only** and therefore get 403 on every non-read route.
 - `404` — unknown device id.
 
 ## Key management (admin, via tRPC)

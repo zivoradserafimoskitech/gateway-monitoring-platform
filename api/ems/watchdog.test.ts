@@ -6,7 +6,6 @@ import {
   MIN_INTERVAL_MS,
   REFRESHES_PER_TIMEOUT,
   effectiveIntervalMs,
-  tickTooSlow,
   validateWatchdog,
   watchdogDue,
   type WatchdogConfig,
@@ -92,17 +91,5 @@ describe("watchdogDue", () => {
   test("due exactly on the boundary, not a tick later", () => {
     expect(watchdogDue(0, 4_999, 5_000)).toBe(false);
     expect(watchdogDue(0, 5_000, 5_000)).toBe(true);
-  });
-});
-
-describe("tickTooSlow", () => {
-  test("a controller tick slower than the refresh interval is flagged", () => {
-    // A 30s loop cannot serve a watchdog that must be fed every 5s: the device
-    // would revert between ticks, over and over.
-    expect(tickTooSlow(cfg({ intervalMs: 5_000, deviceTimeoutMs: 30_000 }), 30_000)).toBe(true);
-  });
-
-  test("a fast enough tick is not flagged", () => {
-    expect(tickTooSlow(cfg({ intervalMs: 10_000, deviceTimeoutMs: 60_000 }), 5_000)).toBe(false);
   });
 });

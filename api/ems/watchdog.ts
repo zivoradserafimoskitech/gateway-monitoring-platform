@@ -95,15 +95,3 @@ export function watchdogDue(lastAt: number | null, nowMs: number, intervalMs: nu
   if (lastAt === null) return true; // first refresh: immediately
   return nowMs - lastAt >= intervalMs;
 }
-
-/**
- * Will the controller's own tick keep up with this watchdog?
- *
- * A watchdog needing a refresh every 5 s cannot be served by a loop that runs
- * every 30 s: the device would revert between ticks, repeatedly. Surfacing it
- * as a startup warning is the only honest option — silently refreshing too
- * slowly looks like it works until the day it matters.
- */
-export function tickTooSlow(cfg: WatchdogConfig, tickMs: number): boolean {
-  return tickMs > effectiveIntervalMs(cfg);
-}

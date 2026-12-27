@@ -11,7 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { fmtTime } from "@/components/shared";
+import { fmt, fmtTime } from "@/components/shared";
 import { ALL_DAYS, WeekdayPicker, Weekdays } from "@/components/Weekdays";
 import { readNumber } from "@/lib/number";
 import { browserTimezone, hhmmToMin, minToHhmm } from "@/lib/time";
@@ -242,9 +242,9 @@ export function TariffCard() {
                         </TableCell>
                         <TableCell className="text-sm">{minToHhmm(p.startMin)}</TableCell>
                         <TableCell className="text-sm">{minToHhmm(p.endMin)}</TableCell>
-                        <TableCell className="text-sm">{p.importPrice}</TableCell>
+                        <TableCell className="text-sm">{fmt(p.importPrice, 6)}</TableCell>
                         <TableCell className="text-sm text-muted-foreground">
-                          {p.exportPrice === null ? t.tariff.exportUnpaid : p.exportPrice}
+                          {p.exportPrice === null ? t.tariff.exportUnpaid : fmt(p.exportPrice, 6)}
                         </TableCell>
                         {canWrite && (
                           <TableCell className="text-right">
