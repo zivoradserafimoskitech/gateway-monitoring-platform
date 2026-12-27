@@ -275,7 +275,7 @@ export function startEmsLoop(): void {
     return;
   }
   // guarded() reports a failed round and never rethrows.
-  const tick = guarded("ems-tick", oneAtATime(() => withLease("ems-controller", emsTick, LEASE_MS)));
+  const tick = guarded("ems-tick", () => withLease("ems-controller", emsTick, { ttlMs: LEASE_MS }));
   const watchdog = guarded("ems-watchdog", oneAtATime(() => refreshWatchdogs()));
   timer = setInterval(() => void tick(), TICK_S * 1000);
   timer.unref();

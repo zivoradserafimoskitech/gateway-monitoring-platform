@@ -3,13 +3,13 @@ import { eq, desc, and, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { createRouter, authed, operator } from "../middleware";
 import { getDb } from "../queries/connection";
-import { meters, gateways, sites, alarms, deviceProfiles } from "@db/schema";
+import { meters, gateways, sites, deviceProfiles } from "@db/schema";
 import { DEFAULT_METER_PHASES } from "@contracts/modbus";
 import { DEVICE_TYPES, PRIMARY_POWER_KEY } from "@contracts/devices";
 import type { DeviceType } from "@contracts/devices";
 import { getTelemetryStore } from "../telemetry";
 import { testTcpConnection } from "../poller/test-connection";
-import { clearMeterCache } from "../mqtt/handlers";
+import { removeDevices } from "../orgs/removal";
 import { assertOrgRead, assertOrgWrite, gatewayOrg, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
 
 // Direct Modbus-TCP devices have no physical gateway; they hang off this
@@ -50,7 +50,7 @@ export const metersRouter = createRouter({
       .leftJoin(gwSite, eq(gateways.siteId, gwSite.id))
       .leftJoin(metersSite, eq(meters.siteId, metersSite.id))
       .where(orgWhere(ctx.user, meters.orgId))
-      .orderBy(desc(meters.createdAt));
+      .orderBy(desc(meters.createdAt), desc(meters.id));
     return rows.map((r) => ({
       ...r.meter,
       gatewayName: r.gatewayName,
@@ -254,15 +254,11 @@ export const metersRouter = createRouter({
       return rows[0];
     }),
 
-  remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
-    assertOrgWrite(ctx.user, await meterOrg(input.id), "Device");
-    const db = getDb();
-    // Cascade (v4 review #1): telemetry AND alarms, or they orphan forever.
-    // Telemetry through the store, so it is removed where it is actually kept.
-    await getTelemetryStore().deleteMeterData([input.id]);
-    await db.delete(alarms).where(eq(alarms.meterId, input.id));
-    await db.delete(meters).where(eq(meters.id, input.id));
-    clearMeterCache(); // #16: ingestion cache must not serve the deleted row
+  remove: operator.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
+    const [meter] = await getDb().select().from(meters).where(eq(meters.id, input.id)).limit(1);
+    assertOrgWrite(ctx.user, meter?.orgId, "Device");
+    ctx.audit.note = `${meter.name} (${meter.model})`;
+    await removeDevices([meter], { userId: ctx.user?.id ?? null, force: input.force });
     return { ok: true };
   }),
 

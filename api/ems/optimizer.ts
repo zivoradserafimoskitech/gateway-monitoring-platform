@@ -257,7 +257,7 @@ export function startOptimizerLoop(): void {
     // Leased: two replicas would each write a plan, and the controller would
     // execute whichever landed last — a coin toss between two plans built from
     // the same prices is still a coin toss.
-    withLease("tariff-optimizer", () => optimizerSweep(), 2 * SWEEP_MS).catch((e) =>
+    withLease("tariff-optimizer", () => optimizerSweep(), { ttlMs: 2 * SWEEP_MS }).catch((e) =>
       console.warn("[optimizer] sweep failed:", e instanceof Error ? e.message : e),
     );
   };

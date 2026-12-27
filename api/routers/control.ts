@@ -141,7 +141,7 @@ export const controlRouter = createRouter({
         })
         .from(commands)
         .where(eq(commands.meterId, input.meterId))
-        .orderBy(desc(commands.createdAt))
+        .orderBy(desc(commands.createdAt), desc(commands.id))
         .limit(input.limit);
     }),
 });

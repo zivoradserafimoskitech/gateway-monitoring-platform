@@ -123,14 +123,45 @@ export async function standDown(): Promise<void> {
   }
 }
 
-/** Run `fn` only while holding `name`; otherwise skip this tick. */
+export interface LeaseOptions {
+  ttlMs?: number;
+  /**
+   * Keep the lease for as long as `fn` takes, up to this limit. For work that
+   * may take hours, like writing an export. Not for control: a controller that
+   * hangs has to lose its lease, so that another replica takes over.
+   */
+  holdForMs?: number;
+}
+
+const running = new Set<string>();
+
+/**
+ * Run `fn` only while holding `name`; otherwise skip this tick. Also skipped
+ * while the previous run is still going on in this process, which the lease
+ * itself would allow.
+ */
 export async function withLease<T>(
   name: string,
   fn: () => Promise<T>,
-  ttlMs: number = DEFAULT_TTL_MS,
+  { ttlMs = DEFAULT_TTL_MS, holdForMs = 0 }: LeaseOptions = {},
 ): Promise<T | undefined> {
-  if (!(await hasLease(name, ttlMs))) return undefined;
-  return fn();
+  if (running.has(name)) return undefined;
+  running.add(name);
+  let renewal: NodeJS.Timeout | undefined;
+  try {
+    if (!(await hasLease(name, ttlMs))) return undefined;
+    if (holdForMs > 0) {
+      const until = Date.now() + holdForMs;
+      renewal = setInterval(() => {
+        if (Date.now() < until) void hasLease(name, ttlMs);
+      }, ttlMs / 3);
+      renewal.unref();
+    }
+    return await fn();
+  } finally {
+    clearInterval(renewal);
+    running.delete(name);
+  }
 }
 
 /**

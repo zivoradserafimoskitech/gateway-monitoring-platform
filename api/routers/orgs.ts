@@ -244,7 +244,7 @@ export const orgsRouter = createRouter({
       })
       .from(orgInvites)
       .where(where)
-      .orderBy(desc(orgInvites.createdAt))
+      .orderBy(desc(orgInvites.createdAt), desc(orgInvites.id))
       .limit(100);
   }),
 
@@ -452,7 +452,7 @@ export const orgsRouter = createRouter({
       })
       .from(dataExports)
       .where(where)
-      .orderBy(desc(dataExports.createdAt))
+      .orderBy(desc(dataExports.createdAt), desc(dataExports.id))
       .limit(50);
     return rows;
   }),
@@ -682,7 +682,7 @@ export const orgsRouter = createRouter({
       .leftJoin(orgs, eq(deviceRegistrations.orgId, orgs.id))
       .leftJoin(sites, eq(deviceRegistrations.siteId, sites.id))
       .where(orgWhere(ctx.user, deviceRegistrations.orgId))
-      .orderBy(desc(deviceRegistrations.createdAt));
+      .orderBy(desc(deviceRegistrations.createdAt), desc(deviceRegistrations.id));
     return rows.map((r) => ({ ...r.reg, orgName: r.orgName, siteName: r.siteName }));
   }),
 

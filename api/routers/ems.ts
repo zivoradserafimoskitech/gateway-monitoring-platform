@@ -444,7 +444,7 @@ export const emsRouter = createRouter({
         .from(tariffs)
         .leftJoin(sites, eq(tariffs.siteId, sites.id))
         .where(orgWhere(ctx.user, tariffs.orgId))
-        .orderBy(desc(tariffs.createdAt));
+        .orderBy(desc(tariffs.createdAt), desc(tariffs.id));
       // One query for every tariff's periods, not one per tariff.
       const ids = rows.map((r) => r.tariff.id);
       const periods = ids.length

@@ -323,11 +323,11 @@ d("TimescaleDB store: deleting and exporting a tenant's telemetry", () => {
     for await (const page of store.exportRaw([GONE], new Date(T), new Date(T + 2 * H), 3)) pages.push(page);
     expect(pages.map((p) => p.length)).toEqual([3, 3, 3]);
     const rows = pages.flat();
-    expect(rows.every((r) => Number(r.meter_id) === GONE)).toBe(true);
-    const times = rows.map((r) => new Date(r.ts as string | Date).getTime());
+    expect(rows.every((r) => r.meterId === GONE)).toBe(true);
+    const times = rows.map((r) => (r.ts as Date).getTime());
     expect(times).toEqual([...times].sort((a, b) => a - b));
     // Every stored column comes through, the open values map included.
-    expect(rows.some((r) => (r.values_json as { socPercent?: number } | null)?.socPercent === 57)).toBe(true);
+    expect(rows.some((r) => (r.valuesJson as { socPercent?: number } | null)?.socPercent === 57)).toBe(true);
   });
 
   it("gives its connection back when the caller stops reading early", async () => {

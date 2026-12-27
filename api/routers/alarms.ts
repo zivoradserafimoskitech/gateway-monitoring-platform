@@ -106,7 +106,7 @@ export const alarmsRouter = createRouter({
       .from(alarmRules)
       .leftJoin(meters, eq(alarmRules.meterId, meters.id))
       .where(orgWhere(ctx.user, alarmRules.orgId))
-      .orderBy(desc(alarmRules.createdAt));
+      .orderBy(desc(alarmRules.createdAt), desc(alarmRules.id));
     return rows.map((r) => ({ ...r.rule, meterName: r.meterName }));
   }),
 

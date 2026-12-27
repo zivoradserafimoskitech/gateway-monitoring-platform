@@ -15,18 +15,47 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { and, asc, eq, gte, inArray, lte } from "drizzle-orm";
+import { pipeline } from "node:stream/promises";
+import { and, asc, eq, getTableColumns, gt, gte, inArray, lte, or, type SQL } from "drizzle-orm";
+import type { MySqlColumn, MySqlTable } from "drizzle-orm/mysql-core";
 import { getDb } from "../queries/connection";
 import {
+  alarmNotifications,
+  alarmRules,
+  alarmSuppressions,
   alarms,
+  apiKeys,
+  auditLog,
+  batteryCapacityEstimates,
+  batteryEconomics,
+  batteryHealth,
   commands,
+  commissioningSignoffs,
+  curtailmentAssets,
   dataExports,
+  deviceProfiles,
+  deviceRegistrations,
+  emsDeviceState,
+  emsPeakShaving,
+  emsPlans,
+  emsSchedules,
   gateways,
+  gridLimits,
+  maintenanceWindows,
   meters,
+  notificationChannels,
+  onCallShifts,
+  orgMemberships,
   orgs,
+  reportSchedules,
   sites,
+  tariffPeriods,
+  tariffPrices,
+  tariffs,
   users,
+  webhookSubscriptions,
 } from "@db/schema";
+import type { DataExport } from "@db/schema";
 import { withLease } from "../lib/leader";
 import { getTelemetryStore } from "../telemetry";
 
@@ -57,153 +86,176 @@ export function newDownloadToken(): string {
   return randomBytes(32).toString("hex");
 }
 
-/** One NDJSON section: a header line naming the table, then its rows. */
-function writeSection(stream: fs.WriteStream, table: string, rows: unknown[]): void {
-  stream.write(`${JSON.stringify({ _table: table, _rows: rows.length })}\n`);
-  for (const r of rows) stream.write(`${JSON.stringify(r)}\n`);
+type Row = Record<string, unknown>;
+
+interface Section {
+  name: string;
+  rows: AsyncIterable<Row[]>;
+}
+
+/** The rows of a table, read a page at a time by its id. */
+async function* pages(table: MySqlTable, where: SQL | undefined, only?: string[]): AsyncGenerator<Row[]> {
+  const all = getTableColumns(table);
+  const columns = only ? Object.fromEntries(only.map((name) => [name, all[name]])) : all;
+  const id = all.id;
+  if (!id) return void (yield await getDb().select(columns).from(table).where(where));
+  for (let after = 0; ; ) {
+    const rows: Row[] = await getDb()
+      .select(columns)
+      .from(table)
+      .where(and(where, gt(id, after)))
+      .orderBy(asc(id))
+      .limit(PAGE);
+    if (rows.length > 0) yield rows;
+    if (rows.length < PAGE) return;
+    after = Number(rows.at(-1)!.id);
+  }
 }
 
 /**
- * Build one export. Returns the row counts so the recipient can verify the
- * file is complete rather than trusting that a file which opened is a file
- * that is whole.
+ * Everything the organisation owns. Without what protects its accounts and
+ * integrations: this is a file somebody will send by email.
+ */
+async function sectionsOf(job: DataExport): Promise<Section[]> {
+  const db = getDb();
+  const { orgId } = job;
+  const devices = await db.select({ id: meters.id, model: meters.model }).from(meters).where(eq(meters.orgId, orgId));
+  const deviceIds = devices.map((m) => m.id);
+  const models = [...new Set(devices.map((m) => m.model))];
+  const gatewayIds = (await db.select({ id: gateways.id }).from(gateways).where(eq(gateways.orgId, orgId))).map((g) => g.id);
+  const siteIds = (await db.select({ id: sites.id }).from(sites).where(eq(sites.orgId, orgId))).map((r) => r.id);
+  const tariffIds = db.select({ id: tariffs.id }).from(tariffs).where(eq(tariffs.orgId, orgId));
+  const memberIds = db.select({ id: orgMemberships.userId }).from(orgMemberships).where(eq(orgMemberships.orgId, orgId));
+
+  const list: Section[] = [];
+  // `only` for tables that hold secrets. A list of what may leave, so that a
+  // column added to one of them tomorrow stays in until somebody adds it here.
+  const add = <T extends MySqlTable>(name: string, table: T, where: SQL | undefined, only?: Array<keyof T["$inferSelect"] & string>) =>
+    list.push({ name, rows: pages(table, where, only) });
+  // inArray() of nothing is "false": an organisation without devices has none.
+  const ofDevices = (column: MySqlColumn) => inArray(column, deviceIds);
+  const ofHardware = (device: MySqlColumn, gateway: MySqlColumn) => or(inArray(device, deviceIds), inArray(gateway, gatewayIds));
+
+  // Configuration first: it is small, and makes the rest readable.
+  add("sites", sites, eq(sites.orgId, orgId));
+  add("gateways", gateways, eq(gateways.orgId, orgId));
+  add("devices", meters, eq(meters.orgId, orgId));
+  add("deviceProfiles", deviceProfiles, inArray(deviceProfiles.model, models));
+  add("deviceRegistrations", deviceRegistrations, eq(deviceRegistrations.orgId, orgId));
+  add("users", users, or(eq(users.orgId, orgId), inArray(users.id, memberIds)), ["id", "email", "name", "role", "disabled", "createdAt"]);
+  add("memberships", orgMemberships, eq(orgMemberships.orgId, orgId));
+  add("apiKeys", apiKeys, eq(apiKeys.orgId, orgId), ["id", "name", "prefix", "role", "scopes", "createdBy", "createdAt", "expiresAt", "revokedAt", "lastUsedAt"]);
+  // Not where they send to: a Telegram target carries the bot's token, and the
+  // address of a webhook is often a secret in itself.
+  add("webhookSubscriptions", webhookSubscriptions, eq(webhookSubscriptions.orgId, orgId), ["id", "name", "events", "enabled", "createdAt"]);
+  add("notificationChannels", notificationChannels, eq(notificationChannels.orgId, orgId), ["id", "name", "type", "escalation", "enabled", "createdAt"]);
+  add("onCallShifts", onCallShifts, eq(onCallShifts.orgId, orgId));
+  add("maintenanceWindows", maintenanceWindows, eq(maintenanceWindows.orgId, orgId));
+  add("reportSchedules", reportSchedules, eq(reportSchedules.orgId, orgId));
+  add("commissioningSignoffs", commissioningSignoffs, inArray(commissioningSignoffs.siteId, siteIds));
+  // Energy management.
+  add("emsSchedules", emsSchedules, ofDevices(emsSchedules.meterId));
+  add("emsPeakShaving", emsPeakShaving, eq(emsPeakShaving.orgId, orgId));
+  add("emsPlans", emsPlans, ofDevices(emsPlans.meterId));
+  add("emsDeviceState", emsDeviceState, ofDevices(emsDeviceState.meterId));
+  add("gridLimits", gridLimits, eq(gridLimits.orgId, orgId));
+  add("curtailmentAssets", curtailmentAssets, ofDevices(curtailmentAssets.meterId));
+  add("tariffs", tariffs, eq(tariffs.orgId, orgId));
+  add("tariffPeriods", tariffPeriods, inArray(tariffPeriods.tariffId, tariffIds));
+  add("tariffPrices", tariffPrices, inArray(tariffPrices.tariffId, tariffIds));
+  add("batteryEconomics", batteryEconomics, ofDevices(batteryEconomics.meterId));
+  add("batteryHealth", batteryHealth, ofDevices(batteryHealth.meterId));
+  add("batteryCapacityEstimates", batteryCapacityEstimates, ofDevices(batteryCapacityEstimates.meterId));
+  // What happened. The commands and the audit log are what a dispute is about:
+  // who wrote what to which device, who changed what, and how it ended.
+  add("alarmRules", alarmRules, eq(alarmRules.orgId, orgId));
+  add("alarmSuppressions", alarmSuppressions, eq(alarmSuppressions.orgId, orgId));
+  add("alarms", alarms, ofHardware(alarms.meterId, alarms.gatewayId));
+  add("alarmNotifications", alarmNotifications, eq(alarmNotifications.orgId, orgId));
+  add("commands", commands, ofHardware(commands.meterId, commands.gatewayId));
+  add("auditLog", auditLog, eq(auditLog.orgId, orgId));
+  if (job.includeTelemetry && job.rangeFrom && job.rangeTo) {
+    // Every column, not our idea of the interesting ones, and through the
+    // store: that is where the measurements really are.
+    list.push({ name: "telemetry", rows: getTelemetryStore().exportRaw(deviceIds, job.rangeFrom, job.rangeTo, PAGE) });
+  }
+  return list;
+}
+
+/** The archive, line by line. Counts the rows as they go by. */
+async function* archive(job: DataExport, counts: Record<string, number>): AsyncGenerator<string> {
+  const [org] = await getDb().select().from(orgs).where(eq(orgs.id, job.orgId)).limit(1);
+  const range = job.rangeFrom && job.rangeTo ? { from: job.rangeFrom, to: job.rangeTo } : null;
+  yield line({
+    _export: job.id,
+    _org: job.orgId,
+    _orgName: org?.name ?? null,
+    _generatedAt: new Date(),
+    _includesTelemetry: job.includeTelemetry,
+    _range: range,
+  });
+  for (const { name, rows } of await sectionsOf(job)) {
+    counts[name] = 0;
+    yield line({ _table: name, _rows: "streamed" });
+    for await (const page of rows) {
+      yield page.map(line).join("");
+      counts[name] += page.length;
+    }
+    yield line({ _table: name, _rows: counts[name] });
+  }
+  yield line({ _export: job.id, _complete: true, _rows: counts });
+}
+
+const line = (row: unknown): string => `${JSON.stringify(row)}\n`;
+
+/**
+ * Build one export. Records the row counts, so that the recipient can verify
+ * the file is complete rather than trust that one which opens is whole.
  */
 export async function buildExport(exportId: number): Promise<void> {
   const db = getDb();
-  const rows = await db.select().from(dataExports).where(eq(dataExports.id, exportId)).limit(1);
-  const job = rows[0];
+  const mine = eq(dataExports.id, exportId);
+  const [job] = await db.select().from(dataExports).where(mine).limit(1);
   if (!job) return;
+  await db.update(dataExports).set({ status: "running", startedAt: new Date() }).where(mine);
 
-  await db
-    .update(dataExports)
-    .set({ status: "running", startedAt: new Date() })
-    .where(eq(dataExports.id, exportId));
-
-  const dir = exportOutDir();
-  const filename = `org-${job.orgId}-export-${exportId}.ndjson`;
-  const filePath = path.join(dir, filename);
+  const filePath = path.join(exportOutDir(), `org-${job.orgId}-export-${exportId}.ndjson`);
   const counts: Record<string, number> = {};
-
   try {
-    const stream = fs.createWriteStream(filePath, { encoding: "utf8" });
-    const done = new Promise<void>((resolve, reject) => {
-      stream.on("error", reject);
-      stream.on("finish", () => resolve());
-    });
-
-    const org = await db.select().from(orgs).where(eq(orgs.id, job.orgId)).limit(1);
-    stream.write(
-      `${JSON.stringify({
-        _export: exportId,
-        _org: job.orgId,
-        _orgName: org[0]?.name ?? null,
-        _generatedAt: new Date().toISOString(),
-        _includesTelemetry: job.includeTelemetry,
-        _range: job.rangeFrom && job.rangeTo
-          ? { from: job.rangeFrom.toISOString(), to: job.rangeTo.toISOString() }
-          : null,
-      })}\n`,
-    );
-
-    // Configuration first: it is small, and it is what makes the telemetry
-    // readable by whoever receives the file.
-    const siteRows = await db.select().from(sites).where(eq(sites.orgId, job.orgId));
-    writeSection(stream, "sites", siteRows);
-    counts.sites = siteRows.length;
-
-    const gatewayRows = await db.select().from(gateways).where(eq(gateways.orgId, job.orgId));
-    writeSection(stream, "gateways", gatewayRows);
-    counts.gateways = gatewayRows.length;
-
-    const meterRows = await db.select().from(meters).where(eq(meters.orgId, job.orgId));
-    writeSection(stream, "devices", meterRows);
-    counts.devices = meterRows.length;
-
-    // Users without their credentials. An export is a copy of a tenant's data,
-    // not a copy of their password hashes and MFA secrets — those protect the
-    // accounts and have no business leaving in a file somebody will email.
-    const userRows = await db
-      .select({
-        id: users.id,
-        email: users.email,
-        name: users.name,
-        role: users.role,
-        createdAt: users.createdAt,
-      })
-      .from(users)
-      .where(eq(users.orgId, job.orgId));
-    writeSection(stream, "users", userRows);
-    counts.users = userRows.length;
-
-    const meterIds = meterRows.map((m) => m.id);
-    const alarmRows = meterIds.length
-      ? await db.select().from(alarms).where(inArray(alarms.meterId, meterIds))
-      : [];
-    writeSection(stream, "alarms", alarmRows);
-    counts.alarms = alarmRows.length;
-
-    // The control audit trail. This is the part a dispute is actually about:
-    // who wrote what to which device, and how it ended.
-    const commandRows = meterIds.length
-      ? await db.select().from(commands).where(inArray(commands.meterId, meterIds))
-      : [];
-    writeSection(stream, "commands", commandRows);
-    counts.commands = commandRows.length;
-
-    if (job.includeTelemetry && meterIds.length > 0 && job.rangeFrom && job.rangeTo) {
-      // Every column: an export that silently dropped voltage and current
-      // would be a summary, and the point is that the tenant gets their data
-      // rather than our idea of the interesting parts of it. Read through the
-      // store: production keeps telemetry in TimescaleDB, where the MySQL
-      // table the first version queried is empty, so every export came back
-      // with no telemetry in it and a row count of zero that looked like fact.
-      let total = 0;
-      stream.write(`${JSON.stringify({ _table: "telemetry", _rows: "streamed" })}\n`);
-      for await (const page of getTelemetryStore().exportRaw(meterIds, job.rangeFrom, job.rangeTo, PAGE)) {
-        for (const row of page) stream.write(`${JSON.stringify(row)}\n`);
-        total += page.length;
-      }
-      stream.write(`${JSON.stringify({ _table: "telemetry", _rows: total })}\n`);
-      counts.telemetry = total;
-    }
-
-    stream.end();
-    await done;
-
-    const { size } = fs.statSync(filePath);
+    // pipeline() waits for the disk: a year of measurements does not fit in memory.
+    await pipeline(archive(job, counts), fs.createWriteStream(filePath, { encoding: "utf8" }));
     await db
       .update(dataExports)
       .set({
         status: "ready",
         filePath,
-        sizeBytes: size,
+        sizeBytes: fs.statSync(filePath).size,
         rowCounts: counts,
         completedAt: new Date(),
         expiresAt: new Date(Date.now() + EXPORT_TTL_HOURS * 3_600_000),
       })
-      .where(eq(dataExports.id, exportId));
+      .where(mine);
   } catch (e) {
     // A half-written archive is worse than none: it looks like data and is
     // not, so it goes rather than sitting there waiting to be trusted.
-    try {
-      fs.rmSync(filePath, { force: true });
-    } catch {
-      /* the failure below is the one worth reporting */
-    }
+    fs.rmSync(filePath, { force: true });
     await db
       .update(dataExports)
-      .set({
-        status: "failed",
-        error: (e instanceof Error ? e.message : String(e)).slice(0, 500),
-        completedAt: new Date(),
-      })
-      .where(eq(dataExports.id, exportId));
+      .set({ status: "failed", error: (e instanceof Error ? e.message : String(e)).slice(0, 500), completedAt: new Date() })
+      .where(mine);
   }
 }
 
 /** Build pending exports, and clean up ones whose archive has aged out. */
 export async function exportSweep(now: Date = new Date()): Promise<{ built: number; expired: number }> {
   const db = getDb();
+  // One sweep runs at a time, and it builds what it starts. An export that is
+  // "running" now was left behind by a process that ended, and would keep the
+  // organisation from ever asking for another.
+  await db
+    .update(dataExports)
+    .set({ status: "failed", error: "the server stopped while this was being built; request it again", completedAt: now })
+    .where(eq(dataExports.status, "running"));
   const pending = await db
     .select({ id: dataExports.id })
     .from(dataExports)
@@ -252,7 +304,7 @@ export function startExportLoop(): void {
   timer = setInterval(() => {
     // Leased: two replicas building the same export would race on one file
     // path and the loser would publish a truncated archive.
-    withLease("data-export", () => exportSweep()).catch((e) =>
+    withLease("data-export", () => exportSweep(), { holdForMs: 6 * 3_600_000 }).catch((e) =>
       console.warn("[export] sweep failed:", e instanceof Error ? e.message : e),
     );
   }, SWEEP_MS);

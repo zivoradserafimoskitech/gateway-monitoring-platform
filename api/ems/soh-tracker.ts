@@ -250,7 +250,7 @@ export function startSohLoop(): void {
     // the interval: at the 90 s default it lapsed between five-minute ticks,
     // so whichever replica ticked next took it, and a sweep that ran past
     // 90 s could be joined halfway through by another.
-    withLease("battery-soh", () => sohSweep(), 2 * SWEEP_MS).catch((e) =>
+    withLease("battery-soh", () => sohSweep(), { ttlMs: 2 * SWEEP_MS }).catch((e) =>
       console.warn("[soh] sweep failed:", e instanceof Error ? e.message : e),
     );
   }, SWEEP_MS);

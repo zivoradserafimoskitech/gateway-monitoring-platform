@@ -64,7 +64,7 @@ export const otaRouter = createRouter({
       .select()
       .from(firmwareReleases)
       .where(orgWhere(ctx.user, firmwareReleases.orgId))
-      .orderBy(desc(firmwareReleases.createdAt));
+      .orderBy(desc(firmwareReleases.createdAt), desc(firmwareReleases.id));
   }),
 
   createRelease: operator
@@ -109,7 +109,7 @@ export const otaRouter = createRouter({
       .from(otaRollouts)
       .leftJoin(firmwareReleases, eq(otaRollouts.releaseId, firmwareReleases.id))
       .where(orgWhere(ctx.user, otaRollouts.orgId))
-      .orderBy(desc(otaRollouts.createdAt))
+      .orderBy(desc(otaRollouts.createdAt), desc(otaRollouts.id))
       .limit(50);
     // Progress is computed from the target rows rather than stored on the
     // rollout: one number that can disagree with the rows it summarises is a

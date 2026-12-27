@@ -64,7 +64,7 @@ export const webhooksRouter = createRouter({
       .select(publicColumns)
       .from(webhookSubscriptions)
       .where(orgWhere(ctx.user, webhookSubscriptions.orgId))
-      .orderBy(desc(webhookSubscriptions.createdAt));
+      .orderBy(desc(webhookSubscriptions.createdAt), desc(webhookSubscriptions.id));
   }),
 
   create: admin
@@ -161,7 +161,7 @@ export const webhooksRouter = createRouter({
         })
         .from(webhookDeliveries)
         .where(conds.length ? and(...conds) : undefined)
-        .orderBy(desc(webhookDeliveries.createdAt))
+        .orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id))
         .limit(input.limit);
     }),
 

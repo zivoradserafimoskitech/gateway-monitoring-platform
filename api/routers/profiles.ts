@@ -3,7 +3,7 @@ import { eq, desc } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { createRouter, authed, operator, admin } from "../middleware";
 import { getDb } from "../queries/connection";
-import { commissioningSignoffs, deviceProfiles, sites, gateways, meters } from "@db/schema";
+import { commissioningSignoffs, deviceProfiles, sites, meters } from "@db/schema";
 import type { Meter } from "@db/schema";
 import { siteChecklist, FRESHNESS_MS } from "../commissioning/evaluate";
 import { checklistSummary } from "@contracts/commissioning";
@@ -26,6 +26,7 @@ import { ControlError, executeAndLog, UNVERIFIED_OVERRIDE_WARNING } from "../con
 import { controllableProblem, encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
 import { abilities } from "../ems/abilities";
 import { powerChannel, turnedAround, type RegisterWrite } from "../ems/power";
+import { removeSite } from "../orgs/removal";
 import { getTelemetryStore } from "../telemetry";
 
 // v7/C8: reject non-IANA timezones at the API boundary (Intl is the validator).
@@ -611,7 +612,7 @@ export const sitesRouter = createRouter({
   list: authed.query(async ({ ctx }) => {
     const db = getDb();
     // v8/D2: non-superadmin sees only their org's sites.
-    return db.select().from(sites).where(orgWhere(ctx.user, sites.orgId)).orderBy(desc(sites.createdAt));
+    return db.select().from(sites).where(orgWhere(ctx.user, sites.orgId)).orderBy(desc(sites.createdAt), desc(sites.id));
   }),
 
   create: operator
@@ -653,24 +654,10 @@ export const sitesRouter = createRouter({
     }),
 
   remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
-    assertOrgWrite(ctx.user, await siteOrg(input.id), "Site");
-    const db = getDb();
-    // v6/R3: unbind everything that references the site first — otherwise
-    // gateways/meters keep an orphaned site_id forever (no FK to enforce it).
-    const unboundGateways = await db
-      .update(gateways)
-      .set({ siteId: null })
-      .where(eq(gateways.siteId, input.id));
-    const unboundMeters = await db
-      .update(meters)
-      .set({ siteId: null })
-      .where(eq(meters.siteId, input.id));
-    await db.delete(sites).where(eq(sites.id, input.id));
-    return {
-      ok: true,
-      unboundGateways: (unboundGateways as unknown as [{ affectedRows?: number }])[0]?.affectedRows ?? 0,
-      unboundMeters: (unboundMeters as unknown as [{ affectedRows?: number }])[0]?.affectedRows ?? 0,
-    };
+    const [site] = await getDb().select().from(sites).where(eq(sites.id, input.id)).limit(1);
+    assertOrgWrite(ctx.user, site?.orgId, "Site");
+    ctx.audit.note = site.name;
+    return { ok: true, ...(await removeSite(site)) };
   }),
 
   // ─── §9.10: commissioning ──────────────────────────────────────────────────

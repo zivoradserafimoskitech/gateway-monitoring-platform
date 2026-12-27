@@ -1,12 +1,12 @@
 import { z } from "zod";
-import { eq, desc, sql, inArray } from "drizzle-orm";
+import { eq, desc, sql } from "drizzle-orm";
 import { createRouter, authed, operator } from "../middleware";
 import { getDb } from "../queries/connection";
-import { gateways, meters, sites, commands, alarms } from "@db/schema";
+import { gateways, meters, sites, commands } from "@db/schema";
 import { getTelemetryStore } from "../telemetry";
 import { defaultTopicPrefix, defaultTransport } from "@contracts/topics";
 import { sendReadNow, getMqttStatus, evictGatewayCache } from "../mqtt/service";
-import { clearMeterCache } from "../mqtt/handlers";
+import { removeGateway } from "../orgs/removal";
 import { isDuplicateKey } from "../queries/errors";
 import { assertOrgRead, assertOrgWrite, gatewayOrg, orgWhere, stampOrg } from "../lib/org-scope";
 
@@ -25,7 +25,7 @@ export const gatewaysRouter = createRouter({
       .from(gateways)
       .leftJoin(sites, eq(gateways.siteId, sites.id))
       .where(orgWhere(ctx.user, gateways.orgId))
-      .orderBy(desc(gateways.createdAt));
+      .orderBy(desc(gateways.createdAt), desc(gateways.id));
     return rows.map((r) => ({ ...r.gateway, siteName: r.siteName, meterCount: Number(r.meterCount) }));
   }),
 
@@ -77,7 +77,7 @@ export const gatewaysRouter = createRouter({
       .select()
       .from(commands)
       .where(eq(commands.gatewayId, input.id))
-      .orderBy(desc(commands.createdAt))
+      .orderBy(desc(commands.createdAt), desc(commands.id))
       .limit(20);
     return { gateway: gw[0], meters: meterRows, commands: cmdRows };
   }),
@@ -153,26 +153,13 @@ export const gatewaysRouter = createRouter({
       return rows[0];
     }),
 
-  remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
-    assertOrgWrite(ctx.user, await gatewayOrg(input.id), "Gateway");
-    const db = getDb();
-    // Full cascade (v4 review #1): meters' telemetry + alarms must go with them,
-    // otherwise rows orphan permanently (no FK constraints in the schema).
-    const gwRows = await db.select({ uid: gateways.uid }).from(gateways).where(eq(gateways.id, input.id)).limit(1);
-    const meterRows = await db.select({ id: meters.id }).from(meters).where(eq(meters.gatewayId, input.id));
-    const ids = meterRows.map((m) => m.id);
-    // Telemetry through the store, so it is removed where it is actually kept.
-    await getTelemetryStore().deleteMeterData(ids);
-    for (let i = 0; i < ids.length; i += 500) {
-      await db.delete(alarms).where(inArray(alarms.meterId, ids.slice(i, i + 500)));
-    }
-    if (ids.length) await db.delete(meters).where(inArray(meters.id, ids));
-    await db.delete(gateways).where(eq(gateways.id, input.id));
-    // #16: drop cached rows so the ingestion path can't resurrect this gateway
-    // or its meters for the remaining cache TTL.
-    if (gwRows[0]) evictGatewayCache(gwRows[0].uid);
-    clearMeterCache();
-    return { ok: true, removedMeters: ids.length };
+  remove: operator.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
+    const [gateway] = await getDb().select().from(gateways).where(eq(gateways.id, input.id)).limit(1);
+    assertOrgWrite(ctx.user, gateway?.orgId, "Gateway");
+    const owners = await getDb().selectDistinct({ orgId: meters.orgId }).from(meters).where(eq(meters.gatewayId, input.id));
+    for (const { orgId } of owners) assertOrgWrite(ctx.user, orgId, "A device of this gateway");
+    ctx.audit.note = `${gateway.name} (${gateway.uid})`;
+    return { ok: true, ...(await removeGateway(gateway, { userId: ctx.user?.id ?? null, force: input.force })) };
   }),
 
   readNow: operator

@@ -92,7 +92,12 @@ export interface ExecuteOptions {
   dryRun?: boolean;
   /** Part of an emergency stop. Goes through the lock, and only to zero. */
   stopping?: boolean;
+  /** The device is about to be deleted, and the lock on it is our own. */
+  removing?: boolean;
 }
+
+/** Reason of the lock on a device while it is being deleted. */
+export const REMOVING = "being deleted";
 
 /**
  * §9.4 emergency stop. Read straight from the database rather than trusting
@@ -110,9 +115,9 @@ async function controlLock(meterId: number): Promise<{ at: Date; reason: string 
   return row?.at ? { at: row.at, reason: row.reason ?? null } : null;
 }
 
-async function refuseIfLocked(meter: Meter): Promise<void> {
+async function refuseIfLocked(meter: Meter, removing: boolean | undefined): Promise<void> {
   const lock = await controlLock(meter.id);
-  if (!lock) return;
+  if (!lock || (removing && lock.reason === REMOVING)) return;
   throw new ControlError(
     `${meter.name} is under an emergency stop since ${lock.at.toISOString()}` +
       (lock.reason ? ` (${lock.reason})` : "") +
@@ -172,7 +177,7 @@ export async function executeControl(
   // The lock comes first and is absolute, whichever controller is asking. A
   // dry run is allowed through to report on it — describing a write is not one.
   const pastLock = opts.stopping === true && value === 0;
-  if (!opts.dryRun && !pastLock) await refuseIfLocked(meter);
+  if (!opts.dryRun && !pastLock) await refuseIfLocked(meter, opts.removing);
 
   const allowed = await controllableForModel(meter.model);
   const def = allowed[key];
@@ -221,7 +226,7 @@ export async function executeControl(
   const write = async (unit: ModbusUnit): Promise<ControlResult> => {
     // Asked again: the wait for the connection may have taken longer than
     // somebody needs to press the emergency stop.
-    if (!pastLock) await refuseIfLocked(meter);
+    if (!pastLock) await refuseIfLocked(meter, opts.removing);
     return writeAndConfirm(unit, def, want);
   };
   let result: ControlResult;
@@ -239,6 +244,7 @@ export interface LogOptions {
    *  is a person, or something acting for one. */
   origin?: string;
   stopping?: boolean;
+  removing?: boolean;
 }
 
 /**
@@ -255,7 +261,7 @@ export async function executeAndLog(
   key: string,
   value: number,
   userId: number | null,
-  { origin, stopping = false }: LogOptions = {},
+  { origin, stopping, removing }: LogOptions = {},
 ): Promise<ControlResult & { status: LiveControlStatus }> {
   const db = getDb();
   const [{ id: commandId }] = await db
@@ -289,7 +295,7 @@ export async function executeAndLog(
     );
   };
   try {
-    const result = await executeControl(meter, key, value, { stopping });
+    const result = await executeControl(meter, key, value, { stopping, removing });
     if (result.status === "preview") {
       // Unreachable: this function never asks for a dry run. The narrowing is
       // what lets the status be recorded, so the day someone adds a dryRun

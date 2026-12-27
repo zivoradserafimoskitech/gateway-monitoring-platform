@@ -30,7 +30,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Network, Pencil, Plus, Trash2 } from "lucide-react";
-import { ConfirmButton } from "@/components/ConfirmButton";
+import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
+import { isStillRunning } from "@/lib/errors";
 import { useSortable } from "@/hooks/use-sortable";
 import { SortHeader } from "@/components/SortHeader";
 import { toast } from "sonner";
@@ -70,7 +71,7 @@ export default function Gateways() {
   });
   const remove = trpc.gateways.remove.useMutation({
     onSuccess: () => utils.gateways.list.invalidate(),
-    onError: (e) => toast.error(e.message),
+    onError: (e) => !isStillRunning(e) && toast.error(e.message),
   });
 
   // §8: gateways.update existed with no screen — a gateway could be created
@@ -150,7 +151,9 @@ export default function Gateways() {
                       <Pencil className="h-4 w-4 text-muted-foreground" />
                     </Button>
                     <ConfirmButton
-                      title={t.gateways.deleteConfirm}
+                      title={`${t.common.delete}: ${g.name}`}
+                      disabled={remove.isPending}
+                      pending={remove.isPending && remove.variables?.id === g.id}
                       description={t.gateways.deleteHint}
                       onConfirm={() => remove.mutate({ id: g.id })}
                     />
@@ -168,6 +171,12 @@ export default function Gateways() {
           </Table>
         </CardContent>
       </Card>
+
+      <ConfirmStillRunning
+        error={remove.error}
+        onClose={remove.reset}
+        onConfirm={() => remove.variables && remove.mutate({ ...remove.variables, force: true })}
+      />
 
       <Dialog open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
         <DialogContent>

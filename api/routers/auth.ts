@@ -543,7 +543,7 @@ export const authRouter = createRouter({
       .select({ id: users.id, email: users.email, name: users.name, role: users.role, disabled: users.disabled, orgId: users.orgId, isSuperadmin: users.isSuperadmin, totpEnabled: users.totpEnabled, createdAt: users.createdAt })
       .from(users)
       .where(orgWhere(ctx.user, users.orgId))
-      .orderBy(desc(users.createdAt));
+      .orderBy(desc(users.createdAt), desc(users.id));
     return rows;
   }),
 
@@ -613,7 +613,7 @@ export const authRouter = createRouter({
         .select()
         .from(auditLog)
         .where(orgWhere(ctx.user, auditLog.orgId))
-        .orderBy(desc(auditLog.createdAt))
+        .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
         .limit(input.limit);
     }),
 
@@ -651,7 +651,7 @@ export const authRouter = createRouter({
       })
       .from(oidcProviders)
       .where(orgWhere(ctx.user, oidcProviders.orgId))
-      .orderBy(desc(oidcProviders.createdAt));
+      .orderBy(desc(oidcProviders.createdAt), desc(oidcProviders.id));
   }),
 
   ssoProviderSave: admin

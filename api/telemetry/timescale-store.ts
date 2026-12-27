@@ -70,6 +70,12 @@ const poolTypes = {
       : pgTypes.getTypeParser(oid, format as "text")) as typeof pgTypes.getTypeParser,
 };
 
+/** A stored row under the names that everything else in an export has. */
+const asExported = ({ meter_id, ...row }: Record<string, unknown>): Record<string, unknown> => ({
+  meterId: Number(meter_id),
+  ...Object.fromEntries(Object.entries(row).map(([k, v]) => [k.replace(/_(\w)/g, (_, c: string) => c.toUpperCase()), v])),
+});
+
 export class TimescaleTelemetryStore implements TelemetryStore {
   private pool: Pool;
 
@@ -685,7 +691,7 @@ export class TimescaleTelemetryStore implements TelemetryStore {
       for (;;) {
         const { rows } = await client.query(`fetch forward ${Math.max(1, Math.floor(pageSize))} from export_cur`);
         if (rows.length === 0) break;
-        yield rows;
+        yield rows.map(asExported);
       }
       await client.query("commit");
       finished = true;

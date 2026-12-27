@@ -80,7 +80,7 @@ export const notificationsRouter = createRouter({
       .select()
       .from(notificationChannels)
       .where(visibleOrg(ctx.user, notificationChannels.orgId))
-      .orderBy(desc(notificationChannels.createdAt));
+      .orderBy(desc(notificationChannels.createdAt), desc(notificationChannels.id));
   }),
 
   createChannel: operator
@@ -152,7 +152,7 @@ export const notificationsRouter = createRouter({
         .select()
         .from(alarmNotifications)
         .where(visibleOrg(ctx.user, alarmNotifications.orgId))
-        .orderBy(desc(alarmNotifications.createdAt))
+        .orderBy(desc(alarmNotifications.createdAt), desc(alarmNotifications.id))
         .limit(input.limit);
     }),
 
@@ -163,7 +163,7 @@ export const notificationsRouter = createRouter({
       .from(maintenanceWindows)
       .leftJoin(sites, eq(maintenanceWindows.siteId, sites.id))
       .where(visibleOrg(ctx.user, maintenanceWindows.orgId))
-      .orderBy(desc(maintenanceWindows.createdAt));
+      .orderBy(desc(maintenanceWindows.createdAt), desc(maintenanceWindows.id));
     return rows.map((r) => ({ ...r.window, siteName: r.siteName }));
   }),
 
@@ -210,7 +210,7 @@ export const notificationsRouter = createRouter({
       .select()
       .from(alarmSuppressions)
       .where(visibleOrg(ctx.user, alarmSuppressions.orgId))
-      .orderBy(desc(alarmSuppressions.createdAt));
+      .orderBy(desc(alarmSuppressions.createdAt), desc(alarmSuppressions.id));
   }),
 
   createSuppression: operator
@@ -282,7 +282,7 @@ export const notificationsRouter = createRouter({
       .from(onCallShifts)
       .leftJoin(notificationChannels, eq(onCallShifts.channelId, notificationChannels.id))
       .where(visibleOrg(ctx.user, onCallShifts.orgId))
-      .orderBy(desc(onCallShifts.createdAt));
+      .orderBy(desc(onCallShifts.createdAt), desc(onCallShifts.id));
     return rows.map((r) => ({ ...r.shift, channelName: r.channelName }));
   }),
 

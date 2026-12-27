@@ -18,23 +18,14 @@
 import { and, eq, inArray, isNotNull, lte, or } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import {
-  alarmBreachState,
   alarmNotifications,
   alarmRules,
   alarmSuppressions,
-  alarms,
   apiKeys,
-  batteryCapacityEstimates,
-  batteryEconomics,
-  batteryHealth,
-  commands,
   commissioningSignoffs,
-  curtailmentAssets,
   dataExports,
   deviceRegistrations,
   emsPeakShaving,
-  emsPlans,
-  emsSchedules,
   firmwareReleases,
   gateways,
   gridLimits,
@@ -55,8 +46,6 @@ import {
   reportSchedules,
   sessions,
   sites,
-  tariffPeriods,
-  tariffPrices,
   tariffs,
   users,
   webhookDeliveries,
@@ -64,8 +53,9 @@ import {
 } from "@db/schema";
 import { evictUserCacheForUser } from "../lib/auth";
 import { withLease } from "../lib/leader";
-import { getTelemetryStore } from "../telemetry";
+import { bringToRest } from "../control/stop";
 import { planUserRemoval } from "./purge-users";
+import { forgetDevices, forgetGateways, forgetTariffs, type Counts } from "./removal";
 
 const SWEEP_MS = 60_000;
 
@@ -79,10 +69,6 @@ export function deletionDueAt(now: Date = new Date(), graceDays: number = DELETI
   return new Date(now.getTime() + days * 86_400_000);
 }
 
-export interface PurgeCounts {
-  [table: string]: number;
-}
-
 function affected(res: unknown): number {
   const head = Array.isArray(res) ? res[0] : res;
   return Number((head as { affectedRows?: number } | undefined)?.affectedRows ?? 0);
@@ -92,55 +78,24 @@ function affected(res: unknown): number {
  * Delete everything belonging to one org, children first.
  *
  * Telemetry is removed by device rather than by org because the telemetry
- * table has no org column — it is joined through meters, which is also why
- * meters are deleted late rather than early.
+ * table has no org column — it is joined through meters. The largest thing
+ * here by a wide margin, and the reason this runs in a background sweep rather
+ * than in a request.
  */
-export async function purgeOrg(orgId: number): Promise<PurgeCounts> {
+export async function purgeOrg(orgId: number): Promise<Counts> {
   const db = getDb();
-  const counts: PurgeCounts = {};
+  const devices = await db.select().from(meters).where(eq(meters.orgId, orgId));
+  const hardware = await db.select({ id: gateways.id, uid: gateways.uid }).from(gateways).where(eq(gateways.orgId, orgId));
 
-  const meterRows = await db.select({ id: meters.id }).from(meters).where(eq(meters.orgId, orgId));
-  const meterIds = meterRows.map((m) => m.id);
-  const gatewayRows = await db.select({ id: gateways.id, uid: gateways.uid }).from(gateways).where(eq(gateways.orgId, orgId));
-  const gatewayIds = gatewayRows.map((g) => g.id);
-
-  if (meterIds.length > 0) {
-    // Raw telemetry and its rollups: the largest thing here by a wide margin,
-    // and the reason this runs in a background sweep rather than in a request.
-    // Through the store, never the MySQL table by name: a production install
-    // keeps telemetry in TimescaleDB, and the first version of this deleted
-    // from a table that was empty there — every purge reported success and
-    // left the tenant's entire measurement history in place.
-    const removed = await getTelemetryStore().deleteMeterData(meterIds);
-    counts.telemetry = removed.raw;
-    counts.telemetryRollups = removed.rollups;
-    counts.alarms = affected(await db.delete(alarms).where(inArray(alarms.meterId, meterIds)));
-    counts.commands = affected(await db.delete(commands).where(inArray(commands.meterId, meterIds)));
-    await db.delete(emsSchedules).where(inArray(emsSchedules.meterId, meterIds));
-    await db.delete(emsPlans).where(inArray(emsPlans.meterId, meterIds));
-    await db.delete(curtailmentAssets).where(inArray(curtailmentAssets.meterId, meterIds));
-    await db.delete(alarmBreachState).where(inArray(alarmBreachState.meterId, meterIds));
-    // §9.3/§9.5: battery health, the measurements behind it, and economics.
-    // By device rather than by org, like everything else keyed by device.
-    counts.batteryCapacityEstimates = affected(
-      await db.delete(batteryCapacityEstimates).where(inArray(batteryCapacityEstimates.meterId, meterIds)),
-    );
-    counts.batteryHealth = affected(await db.delete(batteryHealth).where(inArray(batteryHealth.meterId, meterIds)));
-    counts.batteryEconomics = affected(
-      await db.delete(batteryEconomics).where(inArray(batteryEconomics.meterId, meterIds)),
-    );
-  }
-  if (gatewayIds.length > 0) {
-    await db.delete(otaJobs).where(inArray(otaJobs.gatewayId, gatewayIds));
-    await db.delete(otaRolloutTargets).where(inArray(otaRolloutTargets.gatewayId, gatewayIds));
-  }
+  // Nobody will be there to stop a battery that is left running.
+  const running = await bringToRest(devices, null);
+  if (running.length > 0) console.error(`[org-purge] org ${orgId}: not confirmed at rest: ${running.join("; ")}`);
+  const counts: Counts = {};
+  await forgetDevices(devices.map((m) => m.id), { withCommands: true, counts });
+  await forgetGateways(hardware, { withCommands: true, counts });
 
   // Children of org-owned parents, found through the parent.
-  const tariffIds = (await db.select({ id: tariffs.id }).from(tariffs).where(eq(tariffs.orgId, orgId))).map((t) => t.id);
-  if (tariffIds.length > 0) {
-    counts.tariffPrices = affected(await db.delete(tariffPrices).where(inArray(tariffPrices.tariffId, tariffIds)));
-    await db.delete(tariffPeriods).where(inArray(tariffPeriods.tariffId, tariffIds));
-  }
+  await forgetTariffs(counts, eq(tariffs.orgId, orgId));
   const rolloutIds = (await db.select({ id: otaRollouts.id }).from(otaRollouts).where(eq(otaRollouts.orgId, orgId))).map(
     (r) => r.id,
   );
@@ -202,7 +157,6 @@ export async function purgeOrg(orgId: number): Promise<PurgeCounts> {
     ["apiKeys", () => db.delete(apiKeys).where(eq(apiKeys.orgId, orgId))],
     ["emsPeakShaving", () => db.delete(emsPeakShaving).where(eq(emsPeakShaving.orgId, orgId))],
     ["commissioningSignoffs", () => db.delete(commissioningSignoffs).where(eq(commissioningSignoffs.orgId, orgId))],
-    ["tariffs", () => db.delete(tariffs).where(eq(tariffs.orgId, orgId))],
     ["otaRollouts", () => db.delete(otaRollouts).where(eq(otaRollouts.orgId, orgId))],
     ["firmwareReleases", () => db.delete(firmwareReleases).where(eq(firmwareReleases.orgId, orgId))],
     // The org's own sign-on provider. Left behind, it would still sign people
@@ -213,22 +167,9 @@ export async function purgeOrg(orgId: number): Promise<PurgeCounts> {
     // org is a link that creates an account in a tenant that no longer exists.
     ["orgInvites", () => db.delete(orgInvites).where(eq(orgInvites.orgId, orgId))],
     ["orgMemberships", () => db.delete(orgMemberships).where(eq(orgMemberships.orgId, orgId))],
-    ["meters", () => db.delete(meters).where(eq(meters.orgId, orgId))],
-    ["gateways", () => db.delete(gateways).where(eq(gateways.orgId, orgId))],
     ["sites", () => db.delete(sites).where(eq(sites.orgId, orgId))],
   ];
-  for (const [name, run] of byOrg) {
-    const res = await run();
-    counts[name] = affected(res);
-  }
-
-  // The ingestion path caches gateway and device rows for minutes. Without
-  // this, a deleted tenant's gateway that is still publishing keeps writing
-  // telemetry under the ids just deleted, on this replica, until it expires.
-  const { evictGatewayCache } = await import("../mqtt/service");
-  const { clearMeterCache } = await import("../mqtt/handlers");
-  for (const g of gatewayRows) evictGatewayCache(g.uid);
-  clearMeterCache();
+  for (const [name, run] of byOrg) counts[name] = (counts[name] ?? 0) + affected(await run());
 
   // Only the accounts that belong nowhere else, and their credentials with
   // them. The audit log is kept on purpose: it is the platform's record, this
@@ -290,7 +231,7 @@ export function startDeletionLoop(): void {
   timer = setInterval(() => {
     // Leased: two replicas purging the same org would interleave deletes and
     // double-count what they removed, and the counts are the record.
-    withLease("org-deletion", () => deletionSweep()).catch((e) =>
+    withLease("org-deletion", () => deletionSweep(), { holdForMs: 6 * 3_600_000 }).catch((e) =>
       console.warn("[org-purge] sweep failed:", e instanceof Error ? e.message : e),
     );
   }, SWEEP_MS);

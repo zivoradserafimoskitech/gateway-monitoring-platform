@@ -389,20 +389,37 @@ streams the archive. Admin, not superadmin: making it superadmin-only would
 route every "give us our data" request through whoever holds the platform
 account.
 
-The archive is NDJSON — one JSON object per line, section headers of the form
-`{"_table": "devices", "_rows": 12}` between sections. A stream, not one JSON
-document, so a reader can process it incrementally and a truncated file is
-detectably truncated instead of an unparseable blob. It contains sites,
-gateways, devices, users, alarms and the command audit trail, plus raw
-telemetry when asked for with a date range.
+The archive is NDJSON — one JSON object per line, so a reader can process it
+incrementally:
 
-Password hashes, MFA secrets and API key hashes are **not** in it. An export is
-a copy of a tenant's data, not of the things protecting their accounts.
+```
+{"_export":7,"_org":3,"_orgName":"…","_generatedAt":"…","_includesTelemetry":true,"_range":{…}}
+{"_table":"sites","_rows":"streamed"}
+{"id":1,"name":"…",…}
+{"_table":"sites","_rows":1}
+…
+{"_export":7,"_complete":true,"_rows":{"sites":1,"gateways":2,…}}
+```
 
-Per-table row counts are stored with the export and shown beside it, so the
-recipient can check they received everything rather than trusting that a file
-which opened is a file that is whole. A build that fails deletes its
-half-written file: an incomplete archive looks like data and is not.
+Every table opens with a line that has `"_rows":"streamed"` and closes with one
+that has the number of rows. **A file without the `_complete` line at the end is
+not whole.** The same counts are stored with the export and shown beside it.
+
+It contains everything the organisation owns: sites, gateways, devices and the
+profiles of the models it uses, users and memberships, energy management
+(schedules, plans, peak shaving, connection limits, tariffs with their prices,
+battery economics and health), reports, maintenance windows, sign-offs, alarms
+with their notifications, every command that was sent to a device and the audit
+log. Raw telemetry is added when asked for with a date range: every stored
+column, times in UTC, under the same names whichever store holds it.
+
+What opens a door is **not** in it: password hashes, MFA secrets, API key
+hashes, and where webhooks and notification channels send to (a Telegram target
+carries the token of the bot).
+
+A build that fails deletes its half-written file: an incomplete archive looks
+like data and is not. One that was interrupted because the server stopped is
+marked as failed, and can be requested again.
 
 Archives are removed from disk after `EXPORT_TTL_HOURS` (default 72), and the
 download token expires after `EXPORT_DOWNLOAD_TTL_MIN` (default 15) because it
@@ -430,8 +447,10 @@ period is the feature. Deleting the organization you belong to is refused: it
 would delete your own account mid-request and leave the purge half-done with
 nobody able to sign in and finish it.
 
-When it runs it removes children before parents — telemetry and rollups by
-device, then alarms, commands, EMS rows, channels, keys, devices, gateways,
+When it runs, devices the platform had set going are first brought back to rest
+(afterwards nobody can); one that does not answer is logged and does not hold
+the deletion up. Then it removes children before parents — telemetry and rollups
+by device, then alarms, commands, EMS rows, channels, keys, devices, gateways,
 sites, users, export archives, and finally the organization — and logs the
 per-table counts. That log line is the only record afterwards, which is
 precisely why it exists.

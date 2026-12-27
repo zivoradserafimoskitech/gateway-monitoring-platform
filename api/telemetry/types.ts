@@ -199,8 +199,8 @@ export interface TelemetryStore {
   sampleCount(meterIds: number[], since: Date): Promise<number>;
   /**
    * §9.14: every stored column of the raw rows for these devices in
-   * [from, to], oldest first, a page at a time. Rows are passed through as the
-   * store holds them: an export is the tenant's data, not a summary of it.
+   * [from, to], oldest first, a page at a time: an export is the tenant's
+   * data, not a summary of it.
    */
   exportRaw(meterIds: number[], from: Date, to: Date, pageSize?: number): AsyncIterable<Record<string, unknown>[]>;
   close(): Promise<void>;

@@ -26,7 +26,7 @@ export const apiKeysRouter = createRouter({
       })
       .from(apiKeys)
       .where(orgWhere(ctx.user, apiKeys.orgId))
-      .orderBy(desc(apiKeys.createdAt));
+      .orderBy(desc(apiKeys.createdAt), desc(apiKeys.id));
     return rows;
   }),
 

@@ -1,7 +1,7 @@
 // MySQL telemetry store — keeps telemetry in the same database as metadata.
 // Suitable for small fleets (dev, pilots, up to ~50 gateways at 1 min reporting).
 // For 300–500 gateways use the TimescaleDB store.
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lte, or, sql } from "drizzle-orm";
 import { getDb, createWriteDb } from "../queries/connection";
 import { telemetry } from "@db/schema";
 import type {
@@ -717,29 +717,26 @@ export class MySqlTelemetryStore implements TelemetryStore {
 
   async *exportRaw(meterIds: number[], from: Date, to: Date, pageSize = 5_000): AsyncGenerator<Record<string, unknown>[]> {
     if (meterIds.length === 0) return;
-    const db = getDb();
-    const utcStr = (d: Date) => d.toISOString().slice(0, 19).replace("T", " ");
-    const ids = sql.join(meterIds.map((id) => sql`${id}`), sql`, `);
     // Paged by (ts, id) rather than OFFSET: the table is being written to
     // while this runs, and an offset page skips or repeats rows whenever
     // something is inserted between queries.
-    let afterTs = from;
-    let afterId = 0;
-    for (;;) {
-      const res = await db.execute(sql`
-        select * from telemetry
-        where meter_id in (${ids})
-          and ts >= ${utcStr(afterTs)} and ts <= ${utcStr(to)}
-          and (ts > ${utcStr(afterTs)} or id > ${afterId})
-        order by ts asc, id asc
-        limit ${pageSize}`);
-      const page = (res as unknown as [Array<Record<string, unknown>>])[0];
-      if (page.length === 0) return;
-      yield page;
+    for (let after = { ts: from, id: 0 }; ; ) {
+      const page = await getDb()
+        .select()
+        .from(telemetry)
+        .where(
+          and(
+            inArray(telemetry.meterId, meterIds),
+            gte(telemetry.ts, after.ts),
+            lte(telemetry.ts, to),
+            or(gt(telemetry.ts, after.ts), gt(telemetry.id, after.id)),
+          ),
+        )
+        .orderBy(asc(telemetry.ts), asc(telemetry.id))
+        .limit(pageSize);
+      if (page.length > 0) yield page;
       if (page.length < pageSize) return;
-      const last = page[page.length - 1];
-      afterTs = last.ts instanceof Date ? last.ts : new Date(String(last.ts));
-      afterId = Number(last.id);
+      after = page.at(-1)!;
     }
   }
 

@@ -217,7 +217,7 @@ export async function withModbus<T>(
         // Refused or closed at once may mean that the slot is taken; silence
         // means that nobody is there, and asking again only takes longer.
         if (attempt >= (opts.attempts ?? 1) || Date.now() - startedAt > REQUEST_TIMEOUT_MS / 2) throw err;
-        await new Promise((r) => setTimeout(r, attempt * 1000));
+        await new Promise((r) => setTimeout(r, Math.min(attempt * 1000, REQUEST_TIMEOUT_MS)));
       }
     }
   } finally {

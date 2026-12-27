@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import { trpc } from "@/providers/trpc";
-import { ConfirmButton } from "@/components/ConfirmButton";
+import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
+import { isStillRunning } from "@/lib/errors";
 import { useI18n } from "@/i18n";
 import { StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -60,6 +61,7 @@ export default function GatewayDetail() {
   });
   const removeMeter = trpc.meters.remove.useMutation({
     onSuccess: () => utils.gateways.get.invalidate({ id: gatewayId }),
+    onError: (e) => !isStillRunning(e) && toast.error(e.message),
   });
   const readNow = trpc.gateways.readNow.useMutation({
     onSuccess: (r) => {
@@ -203,7 +205,10 @@ export default function GatewayDetail() {
                         </Button>
                       )}
                       <ConfirmButton
-                        title={t.meters.deleteConfirm}
+                        title={`${t.common.delete}: ${m.name}`}
+                        description={t.meters.deleteHint}
+                        disabled={removeMeter.isPending}
+                        pending={removeMeter.isPending && removeMeter.variables?.id === m.id}
                         onConfirm={() => removeMeter.mutate({ id: m.id })}
                       />
                     </div>
@@ -324,6 +329,12 @@ export default function GatewayDetail() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmStillRunning
+        error={removeMeter.error}
+        onClose={removeMeter.reset}
+        onConfirm={() => removeMeter.variables && removeMeter.mutate({ ...removeMeter.variables, force: true })}
+      />
     </div>
   );
 }

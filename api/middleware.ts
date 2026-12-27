@@ -62,6 +62,12 @@ function auditAttribution(ctx: TrpcContext) {
   };
 }
 
+/** What the record of a change should say beyond its input: the name of what
+ *  was deleted, the value there was before. */
+export interface AuditNote {
+  note?: string;
+}
+
 function requireRole(roles: Array<"admin" | "operator" | "viewer">) {
   return t.middleware(async ({ ctx, next, path, type, getRawInput }) => {
     // v7/C12: denied mutations are audited too — an operator attempting a
@@ -85,14 +91,16 @@ function requireRole(roles: Array<"admin" | "operator" | "viewer">) {
         throw new TRPCError({ code: "FORBIDDEN", message: `Requires role: ${roles.join(" or ")}` });
       }
     }
-    const result = await next();
+    const audit: AuditNote = {};
+    const result = await next({ ctx: { audit } });
     // Audit mutations (v7/C1) — successes AND failures (v7/C12: rejected
     // control attempts are security-relevant). Fire-and-forget.
     if (type === "mutation" && !authBypass()) {
       const raw = await getRawInput().catch(() => undefined);
-      const summary = result.ok
-        ? summarize(raw)
-        : `FAILED(${(result.error as { code?: string } | undefined)?.code ?? "ERROR"}): ${summarize(raw)}`;
+      const what = `${audit.note ? `${audit.note} — ` : ""}${summarize(raw)}`;
+      const summary = (
+        result.ok ? what : `FAILED(${(result.error as { code?: string } | undefined)?.code ?? "ERROR"}): ${what}`
+      ).slice(0, 500);
       void getDb()
         .insert(auditLog)
         .values({
