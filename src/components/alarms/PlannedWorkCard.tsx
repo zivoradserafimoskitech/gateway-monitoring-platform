@@ -10,7 +10,7 @@ import { usePeriod } from "@/hooks/use-period";
 import { useI18n } from "@/i18n";
 import { FormDialog } from "@/components/FormDialog";
 import { OwnerBadge, OwnerField } from "@/components/Owner";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -136,11 +136,7 @@ export function PlannedWorkCard() {
               </TableRow>
             ))}
             {windows.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {n.workNone}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{n.workNone}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

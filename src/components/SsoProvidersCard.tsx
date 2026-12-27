@@ -15,6 +15,7 @@ import { useI18n } from "@/i18n";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { CopyButton } from "@/components/CopyButton";
 import { RoleSelect } from "@/components/RoleSelect";
+import { EmptyRow } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -146,11 +147,7 @@ export function SsoProvidersCard() {
               </TableRow>
             ))}
             {rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {t.sso.empty}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{t.sso.empty}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

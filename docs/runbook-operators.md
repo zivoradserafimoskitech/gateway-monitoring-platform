@@ -10,9 +10,11 @@ critical) → `/metrics` → app/broker logs.
 
 ## 1. MQTT broker down
 
-**Symptoms:** watchdog alarm `platformWatchdogMqtt` ("MQTT ingestion is
-disconnected / not running"); gateways show offline; no new telemetry from
-MQTT devices (direct-TCP polled devices keep working).
+**Symptoms:** critical alarm "Platform: it receives nothing from the devices,
+because …" (no connection, the subscription refused, or the client not running);
+no new telemetry from MQTT devices (direct-TCP polled devices keep working).
+Devices are not reported as silent one by one: while the platform cannot hear
+them, their silence means nothing.
 
 **Actions:**
 1. Check the embedded broker process/log (`npx tsx scripts/broker.ts`) —
@@ -31,9 +33,8 @@ persist after cert renewal.
 
 ## 2. Poller stall (watchdog alarm fires)
 
-**Symptoms:** watchdog alarm `platformWatchdogPoller` ("N Modbus device(s)
-configured but no successful poll in the last 5 minutes"); direct-TCP
-devices stale in the UI.
+**Symptoms:** critical alarm "Platform: none of the N directly connected devices
+has answered in the last 5 minutes"; direct-TCP devices stale in the UI.
 
 **Actions:**
 1. `GET /metrics` — check the poller/telemetry counters
@@ -68,23 +69,27 @@ backlog. Only rows that exhausted retries land in the failed counter.
 
 ## 4. Alarm flood
 
-**Symptoms:** hundreds of alarms in minutes; notification channels
-(email/webhook) spamming; escalation loop active.
+**Symptoms:** hundreds of alarms in minutes, long messages with many alarms in
+each, people called again because nobody acknowledged.
 
 **Actions:**
-1. Identify the dominant metric/rule on the Alarms page (sort newest).
-   Common roots: a threshold rule mis-set after commissioning a new model
-   (unit mismatch — raw vs scaled), a gateway flapping (`gatewayOffline`),
-   or a real plant event.
-2. Acknowledge the affected alarm group to stop escalations while you work.
-3. Fix the rule (threshold/unit/scope) or the device mapping. Duplicate
-   active alarms are suppressed by the dedup key (`alarms.active_dedup_key`)
-   — a flood means many DISTINCT breaches, so look for the pattern, not a
-   platform bug.
-4. If a webhook channel is amplifying the flood, disable that channel in
-   Settings temporarily; the alarm rows remain.
-5. After the fix, bulk-resolve the stale active alarms from the Alarms page
-   (`scripts/dedupe-active-alarms.ts` exists for pathological duplicates).
+1. Silence it first: Settings → Notifications → *Silenced alarms* (one rule,
+   device or site, with a reason) or *Planned work*. The alarms are still raised
+   and stay on record, and what is left when the silence ends is told then.
+2. Find what they have in common (Alarms → Active). Usual causes: a limit that
+   does not fit a device that was just added (kW and W mixed up), a gateway with a
+   bad connection, or something real at the site.
+3. Put it right: the limit or the duration of the rule (Alarms → Rules → edit),
+   a rule of its own for the one device, or the register map of the profile. An
+   alarm closes by itself when its condition is over; switching off or deleting a
+   rule closes all of its alarms.
+4. An open alarm is never raised a second time (`alarms.active_dedup_key`), so
+   many alarms mean many devices or many breaches, not a fault of the platform.
+   Values that go in and out of a limit need a longer duration.
+
+**Nobody is told, although there are alarms:** look at *Messages sent* under
+Settings → Notifications for the reason, use *Send a test* on the channel, and
+see `enertrek_outbox_waiting` / `enertrek_outbox_failed_last_day` in `/metrics`.
 
 ## 5. WAL replay after crash/restart
 
@@ -128,7 +133,8 @@ Follow `docs/runbook-backup-dr.md` exactly. Summary:
 
 | Signal | Where |
 |---|---|
-| Platform watchdog alarms | Alarms page, metrics `platformWatchdogMqtt` / `platformWatchdogPoller` |
+| The platform's own alarms ("Platform: …") | Alarms page, `/readyz` (`status`, `broker`, `loopsDown`) |
+| Messages and events that wait or were given up | `enertrek_outbox_waiting`, `enertrek_outbox_failed_last_day` (`queue="alarm-messages"`, `"webhooks"`) in `/metrics` |
 | Prometheus metrics | `GET /metrics` (unauthenticated by design — restrict at proxy) |
 | Access/error log with request ids | app stdout (`x-request-id` header per call) |
 | Telemetry WAL | `data/wal/` (`pending.jsonl` + `f-*.jsonl` segments) |

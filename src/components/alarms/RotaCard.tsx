@@ -14,6 +14,7 @@ import { ConfirmButton } from "@/components/ConfirmButton";
 import { FormDialog } from "@/components/FormDialog";
 import { OwnerBadge } from "@/components/Owner";
 import { ALL_DAYS, WeekdayPicker, Weekdays } from "@/components/Weekdays";
+import { EmptyRow } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -189,11 +190,7 @@ export function RotaCard() {
               </TableRow>
             ))}
             {shifts.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="text-sm text-muted-foreground">
-                  {n.rotaNone}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={5}>{n.rotaNone}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

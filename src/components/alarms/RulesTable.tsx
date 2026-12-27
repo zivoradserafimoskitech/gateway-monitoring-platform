@@ -8,7 +8,7 @@ import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { OwnerBadge } from "@/components/Owner";
-import { fmt, SeverityBadge } from "@/components/shared";
+import { EmptyRow, SeverityBadge, fmt } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -93,11 +93,7 @@ export function RulesTable() {
               </TableRow>
             ))}
             {rules.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
-                  {a.noRules}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6} centred>{a.noRules}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

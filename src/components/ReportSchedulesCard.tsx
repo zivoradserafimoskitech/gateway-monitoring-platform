@@ -6,7 +6,7 @@ import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -172,11 +172,7 @@ export function ReportSchedulesCard() {
               </TableRow>
             ))}
             {(schedules.data ?? []).length === 0 && (
-              <TableRow>
-                <TableCell colSpan={9} className="text-center text-sm text-muted-foreground">
-                  {t.reportSched.empty}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={9}>{t.reportSched.empty}</EmptyRow>
             )}
           </TableBody>
         </Table>

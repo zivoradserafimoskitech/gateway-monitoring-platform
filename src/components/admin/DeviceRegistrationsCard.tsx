@@ -15,7 +15,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 
@@ -169,11 +169,7 @@ export function DeviceRegistrationsCard() {
               </TableRow>
             ))}
             {rows.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={isSuper ? 6 : 5} className="text-sm text-muted-foreground">
-                  {t.admin.regEmpty}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={isSuper ? 6 : 5}>{t.admin.regEmpty}</EmptyRow>
             )}
           </TableBody>
         </Table>

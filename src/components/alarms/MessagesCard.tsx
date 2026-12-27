@@ -3,7 +3,7 @@ import { useState } from "react";
 import { trpc, type Outputs } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -75,11 +75,7 @@ export function MessagesCard() {
               </TableRow>
             ))}
             {messages.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="text-sm text-muted-foreground">
-                  {n.messagesNone}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={4}>{n.messagesNone}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

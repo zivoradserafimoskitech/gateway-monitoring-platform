@@ -2,31 +2,26 @@
 
 JSON API for external integrations (dashboards, SCADA bridges, billing, fleet
 tooling, optimizers). Everything can be read; plans for batteries and prices for
-the built-in optimizer can also be written. Authentication: **Bearer API key** — keys are created
-by admins in the app (tRPC `apiKeys.create`) and shown **exactly once**; only
-the sha256 hash + 12-char prefix are stored.
+the built-in optimizer can also be written. Authentication: **Bearer API key**.
+An administrator makes keys under Administration → Other systems. A key is shown
+**exactly once** (only its sha256 and its first 12 characters are stored),
+belongs to one organization and opens nothing outside it.
 
-Keys may carry an optional **expiry** (`expiresAt`) and **scope restriction**
-(`scopes`): an expired key gets `401 { "error": "API key expired" }`; a key
-whose scopes don't cover the route gets `403 { "error": "API key lacks
-required scope: <scope>" }`.
+**What a key may do** is chosen when it is made. Every key can read; the two
+others are extra:
 
-**Scope model (audit wave 4):**
+| On the page | Scopes | Opens |
+|---|---|---|
+| Read | `read` | every GET route except the history of measurements |
+| Also read the history of measurements | `telemetry:read` | `GET /api/v1/devices/:id/telemetry`, together with `read` |
+| Also set battery plans and energy prices | `control`, `ems:write` | `PUT /api/v1/devices/:id/ems-plan` and `PUT /api/v1/tariffs/:id/prices`. Both decide what the batteries do |
 
-| Scope | Grants |
-|---|---|
-| `read` | All GET routes (coarse method mapping: GET → `read`) |
-| `control` | All PUT/POST/DELETE routes (coarse method mapping) |
-| `telemetry:read` | `GET /api/v1/devices/:id/telemetry` — **in addition to** `read` |
-| `ems:write` | `PUT /api/v1/devices/:id/ems-plan` and `PUT /api/v1/tariffs/:id/prices` — **in addition to** `control`. Both decide what the batteries do |
+A key for an ERP or an optimizer usually needs all of it. A key without the scope
+a route asks for gets `403 { "error": "API key lacks required scope: <scope>" }`.
+Keys from before there were scopes can read and nothing else.
 
-**Keys with `scopes = NULL` (legacy) are READ-ONLY** — they pass only the
-`read` check; `control` / `telemetry:read` / `ems:write` routes return 403.
-Only the scopes decide: a key has no role.
-
-> **Deploy note:** a key for an ERP or an optimizer needs all four:
-> `scopes = ["read", "control", "ems:write", "telemetry:read"]` — anything
-> less gets 403 on plan pushes and/or telemetry pulls.
+A key can have an **end** (`401 { "error": "API key expired" }` afterwards), and
+can be revoked: it is then refused at once.
 
 Everything a key changes is on the audit log of its organization as
 `API: <name of the key>`, the refused requests too.
@@ -43,7 +38,7 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
 | GET | `/api/v1/devices` | All devices: `{ devices: [{ id, name, model, deviceType, siteId, gatewayId, status, … }] }` — `deviceType` ∈ `meter\|inverter\|bess`, `status` ∈ `online\|offline` (liveness). Extra backward-compatible fields: gateway context (`gatewayUid`, `gatewayStatus`, …) and `effectiveSiteId` (own site ?? gateway site — the v6 coalesce rule). |
 | GET | `/api/v1/devices/:id/latest` | Latest telemetry: `{ deviceId, ts, values }` — the full open-key map (power, energy, BESS/inverter keys per device profile). `ts: null, values: {}` when no data yet. (Legacy `latest: { ts, values }` wrapper still included.) |
 | GET | `/api/v1/devices/:id/energy` | **v8/D2 settlement energy intervals** — see below. |
-| GET | `/api/v1/devices/:id/telemetry` | **audit wave 4: multi-metric bucketed series** (any telemetry keys, e.g. SoC trend) — see below. Requires `telemetry:read`. |
+| GET | `/api/v1/devices/:id/telemetry` | **several measurements over time** (any telemetry keys, e.g. SoC trend) — see below. Requires `telemetry:read`. |
 | PUT | `/api/v1/devices/:id/ems-plan` | **v9 Contract A: push an EMS plan** (upsert/supersede) — see below. |
 | GET | `/api/v1/devices/:id/ems-plan` | **v9 Contract A:** the active plan covering now, else the next upcoming active plan, else `{ "plan": null }`. |
 | GET | `/api/v1/tariffs` | The organization's tariffs, for their ids: `{ tariffs: [{ id, name, siteId, currency, timezone, enabled }] }` |
@@ -99,7 +94,7 @@ Response 200 (worst case 31 d × 15 min = 2976 buckets):
 | 403 | key scopes don't include `read` |
 | 404 | unknown device id |
 
-## Telemetry series (multi-metric, audit wave 4)
+## History of measurements
 
 `GET /api/v1/devices/:id/telemetry?from=<ISO8601>&to=<ISO8601>&keys=<a,b,…>&bucketMin=<1..1440>`
 
@@ -153,7 +148,7 @@ Response 200 (worst case 31 d × 1 min = 44 640 buckets):
 |---|---|
 | 400 | missing/unparsable `from`/`to`, `from >= to`, range > 31 days, missing/empty `keys`, more than 16 keys, a key failing the whitelist, `bucketMin` not an integer in 1..1440, non-numeric device id |
 | 401 | missing/garbage/revoked/**expired** Bearer key |
-| 403 | key scopes don't include `read` + `telemetry:read` (NULL-scopes legacy keys are read-only and get 403 here) |
+| 403 | key scopes don't include `read` + `telemetry:read` |
 | 404 | unknown device id **or not in the key's org** |
 
 ## EMS plans (v9 Contract A — optimizer push)
@@ -312,18 +307,18 @@ because a client generated from it discovers the 404 in production.
 
 - `200` — JSON body with a single top-level collection key (`sites` / `devices` / `alarms`), `{ deviceId, ts, values, … }`, or the energy-intervals envelope.
 - `400` — bad parameter (e.g. invalid `status` value or non-numeric device id).
-- `401` — missing/garbage/revoked key, or key past its `expiresAt` (`API key expired`). Revocation takes effect immediately (30 s lookup cache is evicted on revoke).
+- `401` — missing/garbage/revoked key, or key past its `expiresAt` (`API key expired`). A revoked key is refused at once.
 - `429` — rate limit exceeded for the scope this route charges against; see **Rate limits** above. `Retry-After` says when to come back.
-- `403` — the key's scopes don't cover the route's required scope (`read` for GET, `control` for PUT/POST/DELETE, plus `telemetry:read` for the telemetry endpoint and `ems:write` for plans and prices). Since audit wave 4, NULL-scopes legacy keys are **read-only** and therefore get 403 on every non-read route.
+- `403` — the key's scopes don't cover the route's required scope (`read` for GET, `control` for PUT/POST/DELETE, plus `telemetry:read` for the telemetry endpoint and `ems:write` for plans and prices). A key without scopes (from before there were any) can only read.
 - `404` — unknown device id.
 
 ## Key management (admin, via tRPC)
 
 | Procedure | Type | Notes |
 |---|---|---|
-| `apiKeys.create` | mutation | `{ name, expiresAt?, scopes? }` → returns `{ key }` **once**; `expiresAt` is an ISO8601 datetime, `scopes` a subset of `["read", "control", "telemetry:read", "ems:write"]` (omit for a legacy key — **read-only** since audit wave 4) |
-| `apiKeys.list` | query | id, name, prefix, createdAt, lastUsedAt, revokedAt, expiresAt, scopes |
-| `apiKeys.revoke` | mutation | `{ id }` — instant revoke |
+| `apiKeys.create` | mutation | `{ name, expiresAt?, scopes?, orgId? }` → returns `{ key }` **once**; `expiresAt` is an ISO8601 datetime in the future, `scopes` a subset of `["read", "control", "telemetry:read", "ems:write"]` (none = read only). A platform administrator who sees all organizations has to say for which one (`orgId`) |
+| `apiKeys.list` | query | id, name, prefix, createdAt, lastUsedAt, revokedAt, expiresAt, scopes, orgId, orgName |
+| `apiKeys.revoke` | mutation | `{ id }` |
 
 `lastUsedAt` is updated at most once per minute per key.
 
@@ -356,13 +351,15 @@ could be replayed unchanged. Verify like this:
 **Queued.** A delivery row is written before anything is sent, so a process
 that dies mid-send resumes instead of losing the event. Failures are retried
 with exponential backoff and ±25% jitter — 10s, 20s, 40s … capped at an hour,
-8 attempts, a little over four hours in total — after which the delivery is
-marked `dead` and can be re-queued by hand once the receiver is fixed.
+13 attempts, a little over four hours in total — after which the delivery is
+given up (`dead`) and can be sent again by hand once the receiver is fixed. A
+`Retry-After` in the answer is kept to, up to an hour, by everything that waits
+for that receiver.
 
-`2xx` is success. `5xx`, a timeout, a connection error, `408` and `429` are
-retried. Every other `4xx` is treated as permanent: the receiver is saying the
-request is wrong, and sending the identical bytes seven more times will not
-make it right.
+`2xx` is success. `5xx`, a timeout (10 s), a connection error, `408`, `425` and
+`429` are retried. Every other `4xx` is treated as permanent: the receiver is
+saying the request is wrong, and sending the identical bytes again will not make
+it right. Redirects are **not followed**: enter the final address.
 
 Delivery is **at-least-once**. A response lost after you committed looks
 exactly like a failure from our side, so deduplicate on `X-VoltTrade-Delivery`,
@@ -387,32 +384,52 @@ body.
 
 | Event | When |
 |---|---|
-| `alarm.raised` | An alarm fired and is live (every rule kind, including gateway-offline and frozen-register) |
-| `alarm.suppressed` | An alarm fired but nobody was paged, because a §9.8 suppression was in force. Published deliberately — a human deciding not to be woken is not the condition failing to occur |
-| `alarm.resolved` | The condition cleared on its own |
-| `command.executed` | A setpoint was written to plant, with its outcome — including writes *rejected* by the whitelist, the verification gate, the range clamp or an emergency stop |
+| `alarm.raised` | An alarm was raised, whatever it is about, and people are told |
+| `alarm.suppressed` | An alarm was raised, but nobody is told because of planned work or a silence (`suppressedReason`, `suppressionScope`). Published deliberately: that somebody decided not to be woken does not mean that nothing happened. `alarm.raised` follows if it is still there when the silence ends |
+| `alarm.acknowledged` | Somebody has acknowledged it |
+| `alarm.resolved` | It is over. `resolvedBy` is `"condition"` when it ended by itself and `"person"` when somebody closed it |
+| `command.executed` | A command was given to a device, with its outcome — also when it was *refused* by the whitelist, the verification gate, the range or an emergency stop |
+
+The `data` of all alarm events has the same fields, so one alarm can be followed
+by its `alarmId`:
+
+```jsonc
+{
+  "alarmId": 812, "ruleId": 14,          // ruleId: null when no rule raised it
+  "meterId": 9, "meterName": "Main meter",
+  "gatewayId": null, "gatewayName": "Hall 1",   // gatewayId: only when it is about the gateway itself
+  "siteId": 3, "siteName": "Factory North",
+  "metric": "voltageL1", "value": 256.1, "threshold": 253,
+  "severity": "warning", "status": "active",
+  "message": "Overvoltage: Voltage L1 is 256.1 V, above 253 V",
+  "triggeredAt": "2026-03-10T09:00:00.000Z", "acknowledgedAt": null, "resolvedAt": null
+}
+```
+
+`command.executed` has `commandId`, `meterId`, `meterName`, `gatewayId`, `key`,
+`value`, `status`, `detail`, `userId` and `origin` (who gave it: `null` = a
+person, otherwise the part of the energy management).
 
 **Management (admin, via tRPC).**
 
 | Procedure | Type | Notes |
 |---|---|---|
-| `webhooks.create` | mutation | `{ name, url, events[] }` → returns `{ id, secret }`; the secret is shown **once** |
+| `webhooks.create` | mutation | `{ name, url, events[], orgId? }` → returns `{ id, secret }`; the secret is shown **once**. A platform administrator who sees all organizations has to say for which one, or `null` for what happens in any of them |
 | `webhooks.list` | query | Everything except the secret, plus `consecutiveFailures`, `lastSuccessAt`, `lastError` |
-| `webhooks.update` | mutation | `{ id, url?, events?, enabled? }` |
+| `webhooks.update` | mutation | `{ id, name?, url?, events?, enabled? }` |
 | `webhooks.rotateSecret` | mutation | `{ id }` → `{ secret }`, keeping the subscription's delivery history |
 | `webhooks.deliveries` | query | `{ subscriptionId?, status?, limit }` |
-| `webhooks.redeliver` | mutation | `{ ids[] }` — re-queue dead deliveries |
+| `webhooks.redeliver` | mutation | `{ ids[] }` — send given-up deliveries again |
 
 A subscription is **never disabled automatically**, however long it has been
 failing. An integration that switches itself off is how a customer discovers,
 weeks later, that their system stopped receiving alarms; the failure count is
 surfaced instead and a human decides.
 
-The endpoint URL goes through the same SSRF checks as every other outbound
-target, re-checked at send time rather than only when the subscription was
-saved — a hostname that resolved publicly then can be re-pointed at an internal
-address afterwards, and these requests carry a signature that makes them look
-authentic to whatever receives them.
+The address has to be `https://` and must not lead into the platform's own
+network. This is checked for the very address a connection is made to, at every
+attempt: a name that led elsewhere when the subscription was made can be pointed
+inside afterwards.
 
 ## Data export, retention and deletion (§9.14)
 
@@ -550,10 +567,10 @@ provider must not become an outage.
 
 ## Notes
 
-- Alarm **webhooks**: prefer the signed, retried subscriptions above (§9.15).
-  The older notification channels (v7/C2) still exist and still POST alarm JSON
-  on breach and escalation, unsigned and without retry — they are the right
-  tool for a chat hook, not for an integration.
+- Alarm **webhooks**: prefer the signed subscriptions above (§9.15). A
+  notification channel with a web address also gets alarms as JSON, but unsigned
+  and only for as long as a person would want to be told: the right tool for a
+  chat hook, not for an integration. See [`alarms.md`](alarms.md).
 - Rate limiting is built in as of §9.13 (per key, per scope — see above). A
   reverse proxy in front is still worth having for TLS and for bounding
   unauthenticated traffic, which never reaches a bucket by design.

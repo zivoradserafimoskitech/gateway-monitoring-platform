@@ -19,7 +19,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fmt, fmtTime } from "@/components/shared";
+import { EmptyRow, fmt, fmtTime } from "@/components/shared";
 import { BatteryCharging, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -141,11 +141,7 @@ export function BatteryHealthCard() {
                 );
               })}
               {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={7} className="text-sm text-muted-foreground">
-                    {t.soh.empty}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={7}>{t.soh.empty}</EmptyRow>
               )}
             </TableBody>
           </Table>
@@ -182,11 +178,7 @@ export function BatteryHealthCard() {
                   </TableRow>
                 ))}
                 {(estimates.data ?? []).length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={5} className="text-sm text-muted-foreground">
-                      {t.soh.noEstimates}
-                    </TableCell>
-                  </TableRow>
+                  <EmptyRow columns={5}>{t.soh.noEstimates}</EmptyRow>
                 )}
               </TableBody>
             </Table>

@@ -105,16 +105,20 @@ it is really gone, or switched off on site.
 - No data? Check `/metrics` (`enertrek_telemetry_rows_*`), the platform
   watchdog alarms (Alarms page), and the gateway's MQTT auth/TLS handshake.
 
-## 5. Alarm rules
+## 5. Alarms
 
-Alarms page → **Rules**: metric (any decoded key; the dropdown lists
-canonical meter/inverter/BESS/weather keys plus `gatewayOffline`),
-threshold, severity, optional per-site/device scope. Rules evaluate on
-every ingested sample. Wire **notification channels** (email/webhook) in
-Settings so breaches push out; escalations run automatically (see
-`api/alarms/notify.ts`). The platform itself raises
-`platformWatchdogMqtt` / `platformWatchdogPoller` alarms when ingestion is
-unhealthy — treat those as page-worthy.
+1. **Who is told.** Settings → Notifications → add a channel (email, Telegram or
+   a web address) and use *Send a test*. Add a second one that is told *if nobody
+   reacts*. Without a channel alarms are only shown on the page.
+2. **Rules.** Alarms → Rules. Every organization starts with rules for voltage
+   and frequency; adjust their limits, and add rules for one device where it needs
+   its own (temperature, state of charge, power). *Does not change* finds a
+   register that stands still while the device goes on reporting.
+3. A device or gateway that stops reporting raises an alarm without a rule.
+4. **Try it.** Set a limit that is certain to be passed, wait for the message,
+   then put it back; or silence the site as *planned work* until it is handed over.
+
+How it all works: [`alarms.md`](alarms.md).
 
 ## 6. Users & roles
 

@@ -14,6 +14,7 @@ import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { EmptyRow } from "@/components/shared";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -161,11 +162,7 @@ export function FirmwareRolloutCard() {
                 </TableRow>
               ))}
               {releaseList.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={4} className="text-sm text-muted-foreground">
-                    {t.rollout.noReleases}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={4}>{t.rollout.noReleases}</EmptyRow>
               )}
             </TableBody>
           </Table>
@@ -323,11 +320,7 @@ export function FirmwareRolloutCard() {
                 </TableRow>
               ))}
               {rolloutList.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={canConfigure ? 5 : 4} className="text-sm text-muted-foreground">
-                    {t.rollout.noRollouts}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={canConfigure ? 5 : 4}>{t.rollout.noRollouts}</EmptyRow>
               )}
             </TableBody>
           </Table>

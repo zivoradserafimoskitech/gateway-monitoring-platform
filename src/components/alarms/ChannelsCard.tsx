@@ -11,7 +11,7 @@ import { inLanguageOfPage } from "@/i18n/server-messages";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { FormDialog } from "@/components/FormDialog";
 import { OwnerBadge, OwnerField } from "@/components/Owner";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -229,11 +229,7 @@ export function ChannelsCard() {
               </TableRow>
             ))}
             {channels.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {n.none}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{n.none}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

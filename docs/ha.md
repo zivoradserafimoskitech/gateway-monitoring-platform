@@ -87,8 +87,8 @@ reload.
 | Session/user cache | DB + 60 s **RAM** cache per replica | yes — writes call `evictUserCache()`; worst case 60 s staleness on the other replica |
 | Login lockout | `login_attempts` table + per-replica cache | yes — a lockout earned on one replica is enforced on the other |
 | Pending MFA challenge | `mfa_pending` table | yes — any replica can complete a challenge another issued |
-| Alarm hysteresis | `alarm_breach_state` table + per-replica cache | yes — transitions are written; only the cache is per replica |
-| API keys | DB + RAM cache | yes — `evictApiKeyCache()` on revoke/create |
+| Alarm rules: what is out of its limits, and since when | `alarm_breach_state` table + a copy of a few seconds per replica | yes — the table decides whenever something changes |
+| API keys | DB, asked at every request | yes — a revoked key is refused at once everywhere |
 | Telemetry WAL | **local disk per replica** (`TELEMETRY_WAL_DIR`) | per-replica by design — **never share the volume** (append/offset log; two writers corrupt offsets and double-replay). Replicas write disjoint batches because ingestion is shared-subscription balanced |
 | Telemetry data | TimescaleDB | yes |
 | OTA job state | `ota_jobs` in DB | yes (see below) |
@@ -109,14 +109,13 @@ more than one replica. All three now live in the database:
 | Pending MFA challenges | `mfa_pending` | A challenge issued by one replica did not exist on the other, so a correct second factor was rejected whenever the load balancer moved the request |
 | Alarm hysteresis | `alarm_breach_state` | MQTT ingestion is deliberately not leased, so both replicas evaluate the same rules. Separate state meant a breach could be raised twice or a clear missed |
 
-The map stays in front of each as a per-replica cache; the table is the
-authority, and only transitions are written, so the ingest hot path does not
-touch the database on every sample. A database failure degrades each to the
-previous per-replica behaviour rather than failing the request.
+Lockouts and alarm rules keep a short-lived copy per replica in front of the
+table, so that ordinary traffic does not ask the database about every request
+and sample. The table is the authority. While it cannot be reached a lockout
+falls back to what the replica knows itself.
 
 `alarm_breach_state.since` also records when a condition STARTED, which is what
-alarm duration ("breached for N minutes") needs and what a restart used to
-throw away.
+"beyond the limit for N seconds" needs and what a restart used to throw away.
 
 ## Single-writer leases
 
@@ -139,7 +138,6 @@ generalises the conditional UPDATE the report scheduler was already using.
 | `modbus-poller` | the direct-TCP poll loop |
 | `c30-bus` | polling behind transparent gateways, and the answers' time limits |
 | `ota-manager` | OTA dispatch and the ack-timeout sweep |
-| `webhook-dispatch` | webhook deliveries and their retries |
 | `data-export`, `org-deletion` | organisation exports and deletions; held for as long as one takes |
 
 A failure to reach the database means **not** the leader. Failing closed is
@@ -164,7 +162,7 @@ All background loops run on **every** replica. Effects and guards:
 | **OTA manager** | Both replicas dispatch the same pending job → two publishes of the same jobId | **Leased** (`ota-manager`). The ack path was already tolerant — `handleOtaAck` only transitions jobs still in `sent` — but the timeout sweep could double-increment `attempts` and fail a job an attempt early. |
 | **Report scheduler** | Both replicas pass `isDue` in the same minute → **duplicate email** | **Implemented guard**: before generating, the loop claims the period with an atomic conditional `UPDATE report_schedules SET last_run_at = <now> WHERE id = ? AND (last_run_at IS NULL OR last_run_at < <period_start>)`. TiDB row-locking lets exactly one replica win; the loser sees 0 affected rows and skips. At-most-once per period: if the winner crashes mid-send, that period's email is lost rather than doubled. |
 | **Retention/rollup** | Both replicas run the hourly rollup + raw retention | Rollup upserts hourly aggregates (`INSERT … ON DUPLICATE KEY UPDATE`) and retention deletes by time window — both are naturally idempotent. |
-| **Watchdog / alarm escalation** | Duplicate alert checks / notification attempts | Alarm transitions are status-guarded in DB; escalation mail may duplicate in the worst case (same as a retry). |
+| **Alarms and their messages, webhook events** | Both replicas notice the same condition, or work on the same queue | Not leased. An open alarm has a unique key; whoever tells about it does so in one transaction that only one replica can win; every message and event is claimed by a conditional update before it is sent. A claim that is not finished runs out after two minutes: after a crash a message may arrive twice, and none is lost. |
 | **Modbus TCP poller** | Two replicas polling the same direct-TCP device → **double telemetry rows** | **Leased** (`modbus-poller`). A replica that does not hold the lease tears down its per-device timers and stands by. This used to be a manual limit requiring `POLLER_ENABLED=0` on the second replica; that variable still works as a hard override. |
 
 ## Failover drills

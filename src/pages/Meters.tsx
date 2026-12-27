@@ -5,7 +5,7 @@ import { useSortable } from "@/hooks/use-sortable";
 import { SortHeader } from "@/components/SortHeader";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { StatusBadge, DeviceTypeBadge, fmtTime } from "@/components/shared";
+import { DeviceTypeBadge, EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
 import { DeviceDialog } from "@/components/DeviceDialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -126,11 +126,7 @@ export default function Meters() {
                 </TableRow>
               ))}
               {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={8} className="py-10 text-center text-sm text-muted-foreground">
-                    {t.common.noData}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={8} centred>{t.common.noData}</EmptyRow>
               )}
             </TableBody>
           </Table>

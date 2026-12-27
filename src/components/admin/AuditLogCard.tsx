@@ -9,7 +9,7 @@ import { useAccess } from "@/hooks/use-access";
 import { useDebounced } from "@/hooks/use-debounced";
 import { useI18n } from "@/i18n";
 import { downloadCsv } from "@/lib/csv";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -149,11 +149,7 @@ export function AuditLogCard() {
               </TableRow>
             ))}
             {rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {log.isPending ? t.common.loading : t.common.noData}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{log.isPending ? t.common.loading : t.common.noData}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

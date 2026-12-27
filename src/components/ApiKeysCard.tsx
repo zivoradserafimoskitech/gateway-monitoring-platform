@@ -11,7 +11,7 @@ import { ConfirmButton } from "@/components/ConfirmButton";
 import { FormDialog } from "@/components/FormDialog";
 import { OwnerBadge, OwnerField } from "@/components/Owner";
 import { ShownOnce } from "@/components/ShownOnce";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -151,11 +151,7 @@ export function ApiKeysCard() {
               );
             })}
             {keys.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {k.none}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{k.none}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

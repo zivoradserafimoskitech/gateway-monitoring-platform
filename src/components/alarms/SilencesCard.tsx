@@ -12,7 +12,7 @@ import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
 import { FormDialog } from "@/components/FormDialog";
 import { OwnerBadge } from "@/components/Owner";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -160,11 +160,7 @@ export function SilencesCard() {
               </TableRow>
             ))}
             {silences.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {n.silencesNone}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{n.silencesNone}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

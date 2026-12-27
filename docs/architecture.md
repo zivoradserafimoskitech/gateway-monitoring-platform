@@ -105,10 +105,10 @@ through this same path. Future protocols plug into
   telemetry rows written/failed, poller stats, MQTT status
   (`api/lib/observability.ts`).
 - **Platform watchdog** — ticks every 60 s (after a 2 min startup grace):
-  raises critical alarms `platformWatchdogMqtt` (broker disconnected) and
-  `platformWatchdogPoller` (no successful poll in 5 min), auto-resolves on
-  recovery. Feeds the same alarm/notification/escalation pipeline as
-  device alarms.
+  raises critical alarms when no replica receives anything from the broker,
+  when none of the directly connected devices has answered for 5 minutes, or
+  when background work did not start, and closes them on recovery. They take
+  the same way to people as every other alarm: `docs/alarms.md`.
 - **Audit** — tRPC mutations logged; control attempts in `commands`;
   request ids (`x-request-id`) on every API call.
 - **Backup/DR** — `scripts/backup-db.ts` (all 15 tables, manifest-verified)
@@ -118,6 +118,7 @@ through this same path. Future protocols plug into
 
 ## Operational docs
 
-`docs/commissioning.md` (site onboarding) · `docs/runbook-operators.md`
+`docs/commissioning.md` (site onboarding) · `docs/alarms.md` (alarms and
+messages) · `docs/runbook-operators.md`
 (incidents) · `docs/sla.md` (service levels) · `docs/protocols.md`
 (protocol roadmap: IEC 61850, DNP3, OCPP, M-Bus).

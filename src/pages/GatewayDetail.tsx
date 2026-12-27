@@ -5,7 +5,7 @@ import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
 import { isStillRunning } from "@/lib/errors";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { StatusBadge, fmtTime } from "@/components/shared";
+import { EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -195,11 +195,7 @@ export default function GatewayDetail() {
                 </TableRow>
               ))}
               {meters.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
-                    {t.common.noData}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={7} centred>{t.common.noData}</EmptyRow>
               )}
             </TableBody>
           </Table>
@@ -235,11 +231,7 @@ export default function GatewayDetail() {
                 </TableRow>
               ))}
               {commands.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
-                    {t.common.noData}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={5} centred>{t.common.noData}</EmptyRow>
               )}
             </TableBody>
           </Table>

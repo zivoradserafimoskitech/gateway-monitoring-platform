@@ -6,7 +6,7 @@ import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -76,11 +76,7 @@ export function WebhookDeliveriesCard() {
               </TableRow>
             ))}
             {deliveries.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="text-sm text-muted-foreground">
-                  {w.deliveriesNone}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={5}>{w.deliveriesNone}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

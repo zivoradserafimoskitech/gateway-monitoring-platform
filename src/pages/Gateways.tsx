@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { StatusBadge, fmtTime } from "@/components/shared";
+import { EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -167,11 +167,7 @@ export default function Gateways() {
                 </TableRow>
               ))}
               {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={9} className="py-10 text-center text-sm text-muted-foreground">
-                    {t.common.noData}. {t.gateways.addHint}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={9} centred>{t.common.noData}. {t.gateways.addHint}</EmptyRow>
               )}
             </TableBody>
           </Table>

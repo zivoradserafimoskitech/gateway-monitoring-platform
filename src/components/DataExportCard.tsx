@@ -18,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fmt, fmtTime } from "@/components/shared";
+import { EmptyRow, fmt, fmtTime } from "@/components/shared";
 import { Download, Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 
@@ -181,11 +181,7 @@ export function DataExportCard() {
               );
             })}
             {rows.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {t.orgData.exportEmpty}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6}>{t.orgData.exportEmpty}</EmptyRow>
             )}
           </TableBody>
         </Table>

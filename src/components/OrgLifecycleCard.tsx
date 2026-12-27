@@ -18,7 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { Loader2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -141,11 +141,7 @@ export function OrgLifecycleCard() {
               );
             })}
             {rows.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={4} className="text-sm text-muted-foreground">
-                  {t.common.noData}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={4}>{t.common.noData}</EmptyRow>
             )}
           </TableBody>
         </Table>

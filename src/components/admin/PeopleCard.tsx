@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { fmtTime } from "@/components/shared";
+import { EmptyRow, fmtTime } from "@/components/shared";
 import { RoleSelect } from "@/components/RoleSelect";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -174,11 +174,7 @@ export function PeopleCard() {
               </TableRow>
             ))}
             {rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="text-sm text-muted-foreground">
-                  {people.isPending ? t.common.loading : t.common.noData}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={5}>{people.isPending ? t.common.loading : t.common.noData}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

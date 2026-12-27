@@ -2,7 +2,7 @@ import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
-import { fmtTime, SeverityBadge } from "@/components/shared";
+import { EmptyRow, SeverityBadge, fmtTime } from "@/components/shared";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -79,11 +79,7 @@ export function AlarmsTable({ status }: { status: Alarm["status"] }) {
               </TableRow>
             ))}
             {list.data?.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
-                  {a.none}
-                </TableCell>
-              </TableRow>
+              <EmptyRow columns={6} centred>{a.none}</EmptyRow>
             ) : null}
           </TableBody>
         </Table>

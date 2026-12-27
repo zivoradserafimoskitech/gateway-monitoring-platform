@@ -2,7 +2,7 @@ import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { COVERAGE_OK } from "@contracts/types";
 import { useI18n } from "@/i18n";
-import { fmt } from "@/components/shared";
+import { EmptyRow, fmt } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -230,11 +230,7 @@ export default function Reports() {
                       </TableRow>
                     ))}
                     {m.days.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">
-                          {t.common.noData}
-                        </TableCell>
-                      </TableRow>
+                      <EmptyRow columns={6} centred>{t.common.noData}</EmptyRow>
                     )}
                   </TableBody>
                 </Table>

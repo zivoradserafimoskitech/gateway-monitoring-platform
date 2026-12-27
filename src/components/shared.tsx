@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { TableCell, TableRow } from "@/components/ui/table";
 import { useI18n } from "@/i18n";
 import type { LucideIcon } from "lucide-react";
 
@@ -104,4 +105,16 @@ export function fmtTime(d: Date | string | null | undefined): string {
 /** Hours and minutes. */
 export function fmtClock(d: Date | string | number): string {
   return new Date(d).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
+}
+
+/** The one row of a table that holds nothing: says so, on as many lines as it
+ *  takes. */
+export function EmptyRow({ columns, centred = false, children }: { columns: number; centred?: boolean; children: React.ReactNode }) {
+  return (
+    <TableRow>
+      <TableCell colSpan={columns} className={cn("text-sm whitespace-normal text-muted-foreground", centred && "py-10 text-center")}>
+        {children}
+      </TableCell>
+    </TableRow>
+  );
 }

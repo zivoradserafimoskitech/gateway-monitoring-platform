@@ -27,7 +27,7 @@ import {
 import { Card, CardContent } from "@/components/ui/card";
 import { ChevronDown, ChevronRight, Copy, Download, Search } from "lucide-react";
 import { toast } from "sonner";
-import { DeviceTypeBadge } from "@/components/shared";
+import { DeviceTypeBadge, EmptyRow } from "@/components/shared";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { CopyProfileDialog } from "@/components/CopyProfileDialog";
 import { ProfileVerifyWizard } from "@/components/ProfileVerifyWizard";
@@ -234,11 +234,7 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
                 />
               ))}
               {filtered.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={9} className="py-8 text-center text-sm text-muted-foreground">
-                    {t.settings.noProfilesMatch}
-                  </TableCell>
-                </TableRow>
+                <EmptyRow columns={9} centred>{t.settings.noProfilesMatch}</EmptyRow>
               )}
             </TableBody>
           </Table>
