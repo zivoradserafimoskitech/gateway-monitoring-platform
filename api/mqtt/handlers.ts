@@ -8,6 +8,7 @@ import { getTelemetryWriter, getTelemetryStore } from "../telemetry";
 import { markMeterSeen } from "./liveness";
 import type { MetricKey, RegisterDef } from "@contracts/modbus";
 import { DEFAULT_REGISTER_MAPS, DEFAULT_METER_PHASES } from "@contracts/modbus";
+import { modelName, ownModel } from "@contracts/profiles";
 import { parseResponse, decodeRegisters, inPlatformSign, registerSpan, buildBlocks, mapForUnit } from "../modbus";
 import { isInMaintenance, notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
 import { alarmTransition } from "../alarms/hysteresis";
@@ -18,6 +19,8 @@ import type { C30Request, Gateway, Meter } from "@db/schema";
 
 // ─── Register maps (DB-backed, seeded from defaults) ────────────────────────
 interface ProfileMeta {
+  /** Whose it is; null = everybody's. */
+  orgId: number | null;
   deviceType: string;
   brand: string | null;
   /** Its batteryPowerKw is positive while charging. */
@@ -48,7 +51,7 @@ export async function getRegisterMaps(): Promise<Map<string, RegisterDef[]>> {
   const meta = new Map<string, ProfileMeta>();
   for (const r of rows) {
     maps.set(r.model, inPlatformSign(r.registerMap as RegisterDef[], r.dischargePositive));
-    meta.set(r.model, { deviceType: r.deviceType, brand: r.brand, chargePositive: r.dischargePositive === false });
+    meta.set(r.model, { orgId: r.orgId, deviceType: r.deviceType, brand: r.brand, chargePositive: r.dischargePositive === false });
   }
   profileCache = { at: Date.now(), maps, meta };
   return maps;
@@ -106,35 +109,33 @@ export async function ensureMeter(
 
   // v6/R10: any model that has a device profile is accepted (PV inverters,
   // BESS, weather stations included), with deviceType/brand taken from the
-  // profile. Unknown guesses fall back to PEM3000 with a one-time warning —
-  // before, only three VoltTrade models were recognized and everything else
-  // was silently mis-provisioned as a meter.
+  // profile: the organisation's own one before that of the shared library.
+  // Unknown guesses fall back to PEM3000 with a one-time warning.
   const meta = await getProfileMeta();
-  let model = "PEM3000";
-  let deviceType = "meter";
-  let brand: string | null = "VoltTrade";
-  if (modelGuess && meta.has(modelGuess)) {
-    model = modelGuess;
-    deviceType = meta.get(modelGuess)!.deviceType;
-    brand = meta.get(modelGuess)!.brand;
-  } else if (modelGuess) {
-    if (!unknownModelWarned.has(modelGuess)) {
-      unknownModelWarned.add(modelGuess);
-      console.warn(
-        `[mqtt] auto-provision: unknown model "${modelGuess}" on gateway ${gateway.uid} addr ${slaveAddress} — falling back to PEM3000`,
-      );
-    }
+  const usable = (name: string): boolean => {
+    const profile = meta.get(name);
+    return profile !== undefined && (profile.orgId === null || profile.orgId === gateway.orgId);
+  };
+  const candidates = modelGuess ? [...(gateway.orgId === null ? [] : [ownModel(modelGuess, gateway.orgId)]), modelGuess] : [];
+  const known = candidates.find(usable);
+  if (modelGuess && !known && !unknownModelWarned.has(modelGuess)) {
+    unknownModelWarned.add(modelGuess);
+    console.warn(
+      `[mqtt] auto-provision: unknown model "${modelGuess}" on gateway ${gateway.uid} addr ${slaveAddress} — falling back to PEM3000`,
+    );
   }
+  const model = known ?? "PEM3000";
+  const { deviceType, brand } = (known && meta.get(known)) || { deviceType: "meter", brand: "VoltTrade" };
   try {
     const created = await db
       .insert(meters)
       .values({
         gatewayId: gateway.id,
-        name: `${model} #${slaveAddress}`,
+        name: `${modelName(model)} #${slaveAddress}`,
         model,
         deviceType,
         brand,
-        phases: (DEFAULT_METER_PHASES as Record<string, "single" | "three">)[model] ?? "three",
+        phases: (DEFAULT_METER_PHASES as Record<string, "single" | "three">)[modelName(model)] ?? "three",
         modbusAddress: slaveAddress,
         status: "online",
         lastSeenAt: new Date(),
@@ -690,7 +691,7 @@ export async function handleC30Frame(gateway: Gateway, frame: Buffer): Promise<{
 async function c30Map(meter: Meter): Promise<RegisterDef[]> {
   const map =
     (await getRegisterMaps()).get(meter.model) ??
-    (DEFAULT_REGISTER_MAPS as Record<string, RegisterDef[]>)[meter.model] ??
+    (DEFAULT_REGISTER_MAPS as Record<string, RegisterDef[]>)[modelName(meter.model)] ??
     DEFAULT_REGISTER_MAPS.PEM3000;
   return mapForUnit(map, meter);
 }

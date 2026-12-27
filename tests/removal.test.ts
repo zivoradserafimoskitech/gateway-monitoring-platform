@@ -156,7 +156,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
     const run = await as(t.engineer);
     await execute.executeAndLog(t.bess, "chargeDischargePowerKw", -20, null);
     await db.update(meters).set({ port: 1 }).where(eq(meters.id, t.bess.id));
-    await expect(run.gateways.remove({ id: t.gateway.id })).rejects.toThrow("can no longer be stopped");
+    await expect(run.gateways.remove({ id: t.gateway.id })).rejects.toThrow("could no longer be stopped");
     await run.gateways.remove({ id: t.gateway.id, force: true });
     expect(await loadMeter(db, t.bess.id)).toBeUndefined();
   }, 20_000);
@@ -181,7 +181,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
     battery.silent = true;
     battery.onWrite = () => undefined;
     const removal = op.meters.remove({ id: s.bess.id });
-    await vi.waitFor(async () => expect((await loadMeter(db, s.bess.id)).controlLockReason).toBe(execute.REMOVING), { interval: 10 });
+    await vi.waitFor(async () => expect((await loadMeter(db, s.bess.id)).controlLockReason).toBe(execute.LETTING_GO), { interval: 10 });
     await db.update(meters).set({ controlLockReason: "smoke" }).where(eq(meters.id, s.bess.id));
     await expect(removal).rejects.toThrow("Not confirmed at rest");
     expect((await loadMeter(db, s.bess.id)).controlLockReason).toBe("smoke");

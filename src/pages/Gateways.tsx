@@ -79,7 +79,7 @@ export default function Gateways() {
   // §8: gateways.update existed with no screen — a gateway could be created
   // and deleted but never renamed or moved to another site, so a commissioning
   // typo was permanent unless the row was deleted with all its history.
-  const [edit, setEdit] = useState<{ id: number; name: string; siteId: string; topicPrefix: string } | null>(null);
+  const [edit, setEdit] = useState<{ id: number; name: string; siteId: string; /** None for the directly read devices. */ topicPrefix?: string } | null>(null);
   const update = trpc.gateways.update.useMutation({
     onSuccess: () => {
       utils.gateways.list.invalidate();
@@ -133,7 +133,7 @@ export default function Gateways() {
                   <TableCell>{g.model}</TableCell>
                   <TableCell className="font-mono text-xs">{g.uid}</TableCell>
                   <TableCell className="text-xs">
-                    {g.transport === "transparent" ? t.gateways.transparent : t.gateways.json}
+                    {g.transport === "transparent" ? t.gateways.transparent : g.transport === "tcp" ? t.devices.directTcp : t.gateways.json}
                   </TableCell>
                   <TableCell>{g.siteName ?? "—"}</TableCell>
                   <TableCell>{g.meterCount}</TableCell>
@@ -149,7 +149,7 @@ export default function Gateways() {
                             id: g.id,
                             name: g.name,
                             siteId: g.siteId ? String(g.siteId) : "none",
-                            topicPrefix: g.topicPrefix ?? "",
+                            topicPrefix: g.transport === "tcp" ? undefined : g.topicPrefix,
                           })
                         }
                       >
@@ -215,15 +215,18 @@ export default function Gateways() {
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="edit-gw-topic">{t.gateways.topicPrefix}</Label>
-                <Input
-                  id="edit-gw-topic"
-                  className="font-mono"
-                  value={edit.topicPrefix}
-                  onChange={(e) => setEdit({ ...edit, topicPrefix: e.target.value })}
-                />
-              </div>
+              {edit.topicPrefix !== undefined && (
+                <div className="space-y-2">
+                  <Label htmlFor="edit-gw-topic">{t.gateways.topicPrefix}</Label>
+                  <Input
+                    id="edit-gw-topic"
+                    className="font-mono"
+                    value={edit.topicPrefix}
+                    onChange={(e) => setEdit({ ...edit, topicPrefix: e.target.value })}
+                  />
+                  <p className="text-xs text-muted-foreground">{t.gateways.topicPrefixHint}</p>
+                </div>
+              )}
             </div>
           )}
           <DialogFooter>
@@ -235,7 +238,7 @@ export default function Gateways() {
                   id: edit.id,
                   name: edit.name.trim(),
                   siteId: edit.siteId === "none" ? null : Number(edit.siteId),
-                  topicPrefix: edit.topicPrefix.trim(),
+                  topicPrefix: edit.topicPrefix,
                 })
               }
             >

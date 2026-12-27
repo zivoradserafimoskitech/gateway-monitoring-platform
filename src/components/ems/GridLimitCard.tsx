@@ -17,6 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
+import { modelName } from "@contracts/profiles";
 
 export function GridLimitCard() {
   const { t } = useI18n();
@@ -235,7 +236,7 @@ export function GridLimitCard() {
                           </p>
                         )}
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">{a.model}</TableCell>
+                      <TableCell className="text-sm text-muted-foreground">{a.model ? modelName(a.model) : "—"}</TableCell>
                       <TableCell className="text-right">{a.ratedKw}</TableCell>
                       {canConfigure && (
                         <TableCell className="text-right">

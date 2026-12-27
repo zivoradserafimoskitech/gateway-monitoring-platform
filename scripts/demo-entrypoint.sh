@@ -32,6 +32,7 @@ mkdir -p /app/logs
 export DATABASE_URL="mysql://volttrade:volttrade@127.0.0.1:3306/volttrade"
 export EMAIL_TRANSPORT="${EMAIL_TRANSPORT:-log}"
 export EMS_TICK_S="${EMS_TICK_S:-15}"
+export MODBUS_TCP_ALLOW="${MODBUS_TCP_ALLOW:-127.0.0.0/8}" # the simulated devices
 export TZ="${TZ:-UTC}"
 
 DATADIR=/var/lib/mysql

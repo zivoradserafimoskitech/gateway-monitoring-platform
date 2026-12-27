@@ -5,6 +5,7 @@ import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { SingleLineDiagram, type DiagramDevice } from "@/components/diagram/SingleLineDiagram";
+import { modelName } from "@contracts/profiles";
 
 // D4: /sites/:id/diagram — live single-line diagram of one site.
 // Reuses the existing routers: sites.list, meters.list, gateways.list,
@@ -78,7 +79,7 @@ export default function SiteDiagram() {
   const toNode = (m: (typeof devices)[number]): DiagramDevice => ({
     id: m.id,
     name: m.name,
-    model: m.model,
+    model: modelName(m.model),
     deviceType: (m.deviceType ?? "meter") as string,
     status: m.status,
     alarm: alarmedIds.has(m.id),

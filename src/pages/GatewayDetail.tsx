@@ -8,22 +8,6 @@ import { useI18n } from "@/i18n";
 import { StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -34,7 +18,9 @@ import {
 } from "@/components/ui/table";
 import { Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
+import { DeviceDialog } from "@/components/DeviceDialog";
 import { DeviceManagementCard } from "@/components/DeviceManagementCard";
+import { modelName } from "@contracts/profiles";
 import NotFound from "./NotFound";
 
 export default function GatewayDetail() {
@@ -44,24 +30,7 @@ export default function GatewayDetail() {
   const { canConfigure, canOperate } = useAccess();
   const utils = trpc.useUtils();
   const detail = trpc.gateways.get.useQuery({ id: gatewayId }, { refetchInterval: 5000 });
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  // Model choices come from the device-profile catalogue, like the Devices
-  // page. They used to be three hardcoded literals, so a newly imported
-  // profile could not be selected here at all.
-  const profiles = trpc.profiles.list.useQuery(undefined, { enabled: open });
-  const [model, setModel] = useState("");
-  const [addr, setAddr] = useState("1");
-
-  const createMeter = trpc.meters.create.useMutation({
-    onSuccess: () => {
-      utils.gateways.get.invalidate({ id: gatewayId });
-      setOpen(false);
-      setName("");
-      toast.success(t.common.save);
-    },
-    onError: (e) => toast.error(e.message),
-  });
+  const [adding, setAdding] = useState(false);
   const removeMeter = trpc.meters.remove.useMutation({
     onSuccess: () => utils.gateways.get.invalidate({ id: gatewayId }),
     onError: (e) => !isStillRunning(e) && toast.error(e.message),
@@ -110,8 +79,8 @@ export default function GatewayDetail() {
           </p>
         </div>
         {canConfigure ? (
-          <Button onClick={() => setOpen(true)} className="gap-2">
-            <Plus className="h-4 w-4" /> {t.meters.addMeter}
+          <Button onClick={() => setAdding(true)} className="gap-2">
+            <Plus className="h-4 w-4" /> {t.devices.addDevice}
           </Button>
         ) : null}
       </div>
@@ -195,7 +164,7 @@ export default function GatewayDetail() {
                       {m.name}
                     </Link>
                   </TableCell>
-                  <TableCell>{m.model}</TableCell>
+                  <TableCell>{modelName(m.model)}</TableCell>
                   <TableCell className="font-mono">{m.modbusAddress}</TableCell>
                   <TableCell>{m.channel}</TableCell>
                   <TableCell className="text-xs">{m.lastSeenAt ? fmtTime(m.lastSeenAt) : t.common.never}</TableCell>
@@ -277,68 +246,7 @@ export default function GatewayDetail() {
         </CardContent>
       </Card>
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.meters.addMeter}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>{t.common.name}</Label>
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Main incomer" />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>{t.common.model}</Label>
-                <Select value={model} onValueChange={setModel}>
-                  <SelectTrigger>
-                    <SelectValue placeholder={t.devices.profile} />
-                  </SelectTrigger>
-                  <SelectContent className="max-h-72">
-                    {(profiles.data ?? []).map((p) => (
-                      <SelectItem key={p.model} value={p.model}>
-                        <span className="font-medium">{p.brand ?? ""}</span> {p.label}
-                        <span className="ml-2 text-xs text-muted-foreground">
-                          {p.deviceType} · {p.protocol}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>{t.meters.modbusAddress}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={247}
-                  value={addr}
-                  onChange={(e) => setAddr(e.target.value)}
-                />
-              </div>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button
-              disabled={!name.trim() || !model || createMeter.isPending}
-              onClick={() =>
-                createMeter.mutate({
-                  gatewayId: gw.id,
-                  name: name.trim(),
-                  model,
-                  modbusAddress: Number(addr),
-                  channel: 1,
-                })
-              }
-            >
-              {t.common.save}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {adding && <DeviceDialog gateway={gw} onClose={() => setAdding(false)} />}
 
       <ConfirmStillRunning
         error={removeMeter.error}

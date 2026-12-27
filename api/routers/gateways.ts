@@ -5,11 +5,18 @@ import { authed, createRouter, engineer, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import { gateways, meters, sites, commands } from "@db/schema";
 import { getTelemetryStore } from "../telemetry";
+import type { GatewayModel } from "@contracts/modbus";
 import { defaultTopicPrefix, defaultTransport, INVALID_UID, isGatewayUid } from "@contracts/topics";
 import { sendReadNow, getMqttStatus, evictGatewayCache } from "../mqtt/service";
 import { removeGateway } from "../orgs/removal";
 import { isDuplicateKey } from "../queries/errors";
-import { assertOrgRead, assertOrgWrite, assertSiteOf, gatewayOrg, orgForNew, orgWhere } from "../lib/org-scope";
+import { assertOrgRead, assertOrgWrite, assertSiteOf, orgForNew, orgWhere } from "../lib/org-scope";
+
+const TOPIC_PREFIX = z
+  .string()
+  .trim()
+  .max(255)
+  .regex(/^[A-Za-z0-9_/-]*$/, "Topic prefix may only contain letters, digits, '-', '_' or '/'");
 
 const uidTaken = () => new TRPCError({ code: "CONFLICT", message: "A gateway with this UID already exists" });
 
@@ -93,12 +100,7 @@ export const gatewaysRouter = createRouter({
         name: z.string().min(1).max(255),
         model: z.enum(["G30", "C30"]),
         siteId: z.number().optional().nullable(),
-        topicPrefix: z
-          .string()
-          .trim()
-          .max(255)
-          .regex(/^[A-Za-z0-9_/-]*$/, "Topic prefix may only contain letters, digits, '-', '_' or '/'")
-          .optional(),
+        topicPrefix: TOPIC_PREFIX.optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
@@ -115,7 +117,7 @@ export const gatewaysRouter = createRouter({
             name: input.name,
             model: input.model,
             transport: defaultTransport(input.model),
-            topicPrefix: input.topicPrefix?.trim() || defaultTopicPrefix(input.model),
+            topicPrefix: input.topicPrefix || defaultTopicPrefix(input.model),
             siteId: input.siteId ?? null,
             orgId,
           })
@@ -136,20 +138,20 @@ export const gatewaysRouter = createRouter({
         id: z.number(),
         name: z.string().min(1).max(255).optional(),
         siteId: z.number().nullable().optional(),
-        topicPrefix: z.string().max(255).optional(),
+        topicPrefix: TOPIC_PREFIX.optional(), // empty = the usual one
         firmware: z.string().max(64).optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const orgId = await gatewayOrg(input.id);
-      assertOrgWrite(ctx.user, orgId, "Gateway");
-      await assertSiteOf(ctx.user, input.siteId, orgId);
       const db = getDb();
       const { id, ...patch } = input;
-      await db.update(gateways).set(patch).where(eq(gateways.id, id));
-      const rows = await db.select().from(gateways).where(eq(gateways.id, id)).limit(1);
-      if (rows[0]) evictGatewayCache(rows[0].uid); // #16
-      return rows[0];
+      const [gateway] = await db.select().from(gateways).where(eq(gateways.id, id)).limit(1);
+      assertOrgWrite(ctx.user, gateway?.orgId, "Gateway");
+      await assertSiteOf(ctx.user, input.siteId, gateway.orgId);
+      if (patch.topicPrefix === "") patch.topicPrefix = defaultTopicPrefix(gateway.model as GatewayModel);
+      if (Object.keys(patch).length > 0) await db.update(gateways).set(patch).where(eq(gateways.id, id));
+      evictGatewayCache(gateway.uid); // #16
+      return (await db.select().from(gateways).where(eq(gateways.id, id)).limit(1))[0];
     }),
 
   remove: engineer.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {

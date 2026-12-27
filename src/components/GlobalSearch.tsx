@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/command";
 import { Button } from "@/components/ui/button";
 import { BellRing, Gauge, Network, Radio, Search } from "lucide-react";
+import { modelName } from "@contracts/profiles";
 
 export function GlobalSearch() {
   const { t } = useI18n();
@@ -90,10 +91,10 @@ export function GlobalSearch() {
           {results.meters.length > 0 && (
             <CommandGroup heading={t.nav.meters}>
               {results.meters.map((m) => (
-                <CommandItem key={`m${m.id}`} value={`${m.name} ${m.model ?? ""}`} onSelect={() => go(`/meters/${m.id}`)}>
+                <CommandItem key={`m${m.id}`} value={`${m.name} ${modelName(m.model)}`} onSelect={() => go(`/meters/${m.id}`)}>
                   <Gauge className="mr-2 h-4 w-4" />
                   {m.name}
-                  <span className="ml-2 text-xs text-muted-foreground">{m.model}</span>
+                  <span className="ml-2 text-xs text-muted-foreground">{modelName(m.model)}</span>
                 </CommandItem>
               ))}
             </CommandGroup>

@@ -166,14 +166,32 @@ export async function recordStop(meterId: number, channel: Channel, confirmed: b
   });
 }
 
-/** A person has written to the device: what the EMS last told it no longer
- *  holds. Only for devices the EMS is looking after. */
-export async function noteManualWrite(meterId: number, key: string, map: ControllableMap): Promise<void> {
+/**
+ * Somebody other than the EMS has written to a device it looks after, so what
+ * the EMS last told it no longer holds. Confirmed: it stays as they left it
+ * until the EMS needs it again. Not confirmed: nobody knows what it is doing
+ * now, and the EMS puts it back to what it wants of it, or to rest.
+ */
+const takenOver = (confirmed: boolean) => ({
+  status: confirmed ? ("manual" as const) : ("failed" as const),
+  applied: null,
+  nextRetryAt: null,
+  changedAt: sql`current_timestamp`,
+  updatedAt: sql`current_timestamp`,
+});
+
+/** A person has written to one register. */
+export async function noteManualWrite(meterId: number, key: string, map: ControllableMap, confirmed: boolean): Promise<void> {
   const channel: Channel | null =
     key === LIMIT_KEY ? "limit" : powerChannel(map)?.writes(0).some((w) => w.key === key) ? "power" : null;
   if (!channel) return;
   await getDb()
     .update(emsDeviceState)
-    .set({ status: "manual", applied: null, changedAt: sql`current_timestamp`, updatedAt: sql`current_timestamp` })
+    .set(takenOver(confirmed))
     .where(and(eq(emsDeviceState.meterId, meterId), eq(emsDeviceState.channel, channel)));
+}
+
+/** The device was to be brought to rest (api/control/stop.ts). */
+export async function recordRest(meterId: number, confirmed: boolean): Promise<void> {
+  await getDb().update(emsDeviceState).set(takenOver(confirmed)).where(eq(emsDeviceState.meterId, meterId));
 }

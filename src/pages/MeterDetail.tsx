@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router";
-import { trpc } from "@/providers/trpc";
+import { Link, useNavigate, useParams } from "react-router";
+import { serverFailed, trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { StatusBadge, DeviceTypeBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
+import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
+import { DeviceDialog } from "@/components/DeviceDialog";
+import { isStillRunning } from "@/lib/errors";
 import { ControlPanel } from "@/components/ControlPanel";
 import { EmsPanel } from "@/components/ems/EmsPanel";
 import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
@@ -20,7 +24,9 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from "recharts";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Pencil } from "lucide-react";
+import { toast } from "sonner";
+import { modelName } from "@contracts/profiles";
 import NotFound from "./NotFound";
 
 type RangeKey = "1h" | "24h" | "7d";
@@ -32,8 +38,19 @@ export default function MeterDetail() {
   const { t } = useI18n();
   const [range, setRange] = useState<RangeKey>("24h");
 
-  const meters = trpc.meters.list.useQuery(undefined, { refetchInterval: 10000 });
-  const meter = (meters.data ?? []).find((m) => m.id === meterId);
+  const { canConfigure } = useAccess();
+  const navigate = useNavigate();
+  const utils = trpc.useUtils();
+  const detail = trpc.meters.get.useQuery({ id: meterId }, { refetchInterval: 10000 });
+  const meter = detail.data;
+  const [editing, setEditing] = useState(false);
+  const remove = trpc.meters.remove.useMutation({
+    onSuccess: () => {
+      void utils.meters.list.invalidate();
+      void navigate("/meters");
+    },
+    onError: (e) => !isStillRunning(e) && toast.error(e.message),
+  });
   const latest = trpc.meters.latest.useQuery({ meterId }, { refetchInterval: 5000 });
 
   // Wave 4 / C30 T3: values dropped by the profile's plausibility bounds — a
@@ -71,7 +88,9 @@ export default function MeterDetail() {
     { placeholderData: (prev) => prev },
   );
 
-  if (!meter && meters.data) return <NotFound hint={t.common.goneHint} back={{ to: "/meters", label: t.nav.meters }} />;
+  if (!meter && detail.error && !serverFailed(detail.error)) {
+    return <NotFound hint={t.common.goneHint} back={{ to: "/meters", label: t.nav.meters }} />;
+  }
   if (!meter) return <p className="text-sm text-muted-foreground">{t.common.loading}</p>;
   const v = latest.data;
   const vals = (v?.values ?? {}) as Record<string, number>;
@@ -147,8 +166,8 @@ export default function MeterDetail() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
           <Link to="/meters" className="mb-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
             <ArrowLeft className="h-3 w-3" /> {t.meters.title}
           </Link>
@@ -157,13 +176,27 @@ export default function MeterDetail() {
           </h1>
           <p className="text-sm text-muted-foreground">
             {meter.brand ? `${meter.brand} · ` : ""}
-            {meter.model} ·{" "}
+            {modelName(meter.model)} ·{" "}
             {meter.host
               ? `${meter.host}:${meter.port ?? 502} · unit ${meter.unitId ?? 1}`
               : `${meter.gatewayName} · ${t.meters.modbusAddress} ${meter.modbusAddress}`}
+            {meter.siteName ? ` · ${meter.siteName}` : ""}
             {v ? ` · ${t.meters.updatedAt} ${fmtTime(v.ts)}` : ""}
           </p>
         </div>
+        {canConfigure && (
+          <div className="flex items-center gap-1">
+            <Button variant="outline" size="sm" className="gap-2" onClick={() => setEditing(true)}>
+              <Pencil className="h-4 w-4" /> {t.common.edit}
+            </Button>
+            <ConfirmButton
+              title={`${t.common.delete}: ${meter.name}`}
+              description={t.meters.deleteHint}
+              pending={remove.isPending}
+              onConfirm={() => remove.mutate({ id: meter.id })}
+            />
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
@@ -276,6 +309,13 @@ export default function MeterDetail() {
           </div>
         </CardContent>
       </Card>
+
+      {editing && <DeviceDialog device={meter} onClose={() => setEditing(false)} />}
+      <ConfirmStillRunning
+        error={remove.error}
+        onClose={remove.reset}
+        onConfirm={() => remove.variables && remove.mutate({ ...remove.variables, force: true })}
+      />
     </div>
   );
 }

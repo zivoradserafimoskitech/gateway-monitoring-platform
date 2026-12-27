@@ -35,6 +35,7 @@ import { getTelemetryStore } from "../telemetry";
 import { METRIC_KEY_RE } from "../telemetry/types";
 import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
+import { modelName } from "@contracts/profiles";
 
 type Vars = {
   Variables: { apiKey: { id: number; name: string; orgId: number | null; scopes: string[] | null } };
@@ -225,7 +226,7 @@ restV1.get("/devices", async (c) => {
   const hasMore = limit !== null && page.length > limit;
   const items = hasMore ? page.slice(0, limit) : page;
   // v6 coalesce rule: a meter's effective site = own site ?? gateway's site.
-  const withSite = items.map((r) => ({ ...r, effectiveSiteId: r.siteId ?? r.gatewaySiteId ?? null }));
+  const withSite = items.map((r) => ({ ...r, model: modelName(r.model), effectiveSiteId: r.siteId ?? r.gatewaySiteId ?? null }));
   if (limit === null) return c.json({ devices: withSite });
   return c.json({
     devices: withSite,

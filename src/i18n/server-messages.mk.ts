@@ -134,8 +134,14 @@ export const messages: Record<string, string> = {
   "the connection limit of \"{}\" is measured by \"{}\"": "ограничувањето на приклучокот на „{}“ се мери со „{}“",
   "peak shaving with \"{}\" follows \"{}\"": "намалувањето врвови со „{}“ го следи „{}“",
   "{} is under an emergency stop": "{} е во итно запирање",
-  "Not confirmed at rest: {}. Once deleted, a device that is still running can no longer be stopped from here.":
-    "Не е потврдено дека мирува: {}. Откако ќе се избрише, уред што сè уште работи не може да се запре од тука.",
+  "Not confirmed at rest: {}. A device that is still running could no longer be stopped from here.":
+    "Не е потврдено дека мирува: {}. Уред што сè уште работи потоа не би можел да се запре од тука.",
+  "its emergency stop was not confirmed": "итното запирање не е потврдено",
+  "being changed or deleted": "се менува или се брише",
+  "{} cannot be the address of a device: it leads to the platform's own machine or network":
+    "{} не може да биде адреса на уред: води до машината или мрежата на самата платформа",
+  "{} leads to the device of another organization": "{} води до уред на друга организација",
+  "A device of another organization is at this address": "На оваа адреса има уред на друга организација",
   "Only devices behind a C30 can be read on demand: a G30 sends at the interval set in it":
     "На барање се читаат само уреди зад C30: G30 испраќа во интервалот што е поставен во него",
   "The profile \"{}\" has nothing to read": "Профилот „{}“ нема што да се прочита",
@@ -182,15 +188,17 @@ export const messages: Record<string, string> = {
   "Timed out": "Нема одговор",
   "MQTT broker is not connected — cannot send {}": "Нема врска со MQTT брокерот — не може да се испрати {}",
   "no register map for model '{}'": "нема мапа на регистри за моделот „{}“",
-  "profile has no readable register block": "профилот нема што да се прочита",
-  "device answered but no values decoded": "уредот одговори, но вредностите не можеа да се прочитаат",
+  "The profile has no register that can be read": "Профилот нема регистар што може да се прочита",
+  "The device answers, but not with values that this profile expects": "Уредот одговара, но не со вредности какви што очекува овој профил",
   "The device closed the connection": "Уредот ја затвори врската",
-  "Gateway is offline — bus devices can only be verified once the gateway publishes":
-    "Гејтвејот не е на линија — уредите зад него се проверуваат откако ќе се јави",
 
   // ── Device profiles ──
   "Devices still use the profile \"{}\"": "Уреди сè уште го користат профилот „{}“",
-  "A profile with the model \"{}\" already exists": "Веќе постои профил со модел „{}“",
+  "There already is a profile with the name \"{}\"": "Веќе постои профил со името „{}“",
+  "A profile name cannot contain \"@\"": "Името на профил не смее да содржи „@“",
+  "This profile is in the shared library, which only a platform administrator changes. Make your own copy of it and change that.":
+    "Овој профил е во заедничката библиотека, а неа ја менува само администратор на платформата. Направи своја копија и менувај ја неа.",
+  "{} does not have the profile that is being copied": "{} го нема профилот што се копира",
   "Name the vendor's document this register map comes from, with its revision":
     "Наведи го документот на производителот од кој е мапата на регистри, со ревизијата",
   "Device model '{}' does not match profile '{}'": "Моделот на уредот „{}“ не одговара на профилот „{}“",

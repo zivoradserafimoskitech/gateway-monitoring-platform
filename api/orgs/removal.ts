@@ -40,7 +40,7 @@ import {
   tariffs,
 } from "@db/schema";
 import type { Gateway, Meter, Site } from "@db/schema";
-import { bringToRest, keepAfterAll, REMOVING } from "../control/stop";
+import { underStop, withDevicesAtRest } from "../control/stop";
 import { getDb } from "../queries/connection";
 import { getTelemetryStore } from "../telemetry";
 
@@ -103,19 +103,11 @@ export async function removeDevices(devices: Meter[], { userId, force = false }:
   const ids = devices.map((d) => d.id);
   const reasons = await dependOnDevices(ids);
   // Deleting it would lift the stop: the device could come back unlocked.
-  const stopped = devices.filter((d) => d.controlLockedAt && d.controlLockReason !== REMOVING);
+  const stopped = devices.filter(underStop);
   if (stopped.length > 0) reasons.push(`${quoted(stopped.map((d) => d.name))} is under an emergency stop`);
   if (reasons.length > 0) throw notYet(reasons);
 
-  const running = await bringToRest(devices, userId);
-  if (running.length > 0 && !force) {
-    await keepAfterAll(ids);
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: `Not confirmed at rest: ${running.join("; ")}. Once deleted, a device that is still running can no longer be stopped from here.`,
-    });
-  }
-  await forgetDevices(ids);
+  await withDevicesAtRest(devices, { userId, force }, () => forgetDevices(ids));
 }
 
 /**

@@ -118,6 +118,7 @@ that change behaviour most:
 | `MFA_REQUIRED=true` | Everybody signs in with a second factor. An organization can also decide so for itself. |
 | `PUBLIC_URL` | The address browsers use. Without it no invitation or forgotten-password mail is sent. |
 | `TRUSTED_PROXY_HOPS` | Reverse proxies in front of the app (default 1). Too high, and a caller can choose the address the audit log and the sign-in limits see. |
+| `MODBUS_TCP_DENY`, `MODBUS_TCP_ALLOW` | Where the server may look for devices that people register by network address. Never on itself or at a cloud's metadata service; the production stack also excludes the network it shares with its databases (`own`). A Modbus program on the same machine needs `MODBUS_TCP_ALLOW=127.0.0.0/8`. |
 | `SENTRY_DSN` | Background-task failure alerts. Unset means nobody is alerted. |
 | `WEBHOOK_ALLOW_PRIVATE` | Permits webhook channels to reach private addresses. Off by default. |
 

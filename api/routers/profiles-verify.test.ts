@@ -99,6 +99,7 @@ const CONTROLLABLE = { activePowerSetpointKw: { address: 13051, min: -100, max: 
 function profileRow(over: Record<string, unknown> = {}) {
   return {
     id: 1,
+    orgId: 1, // the caller's own
     model: "vendor-x-bess-100",
     label: "Vendor X BESS 100kW",
     deviceType: "bess",

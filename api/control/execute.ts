@@ -9,7 +9,7 @@
 //  2. WHITELIST: only keys declared in device_profiles.controllable for the
 //     device's model.
 //  3. VERIFICATION: a profile whose register map is still "draft" blocks all
-//     writes until it has been checked against real hardware. The admin-only
+//     writes until it has been checked against real hardware. The
 //     allowUnverifiedControl override exists for commissioning; everything
 //     written under it is logged with a WARNING. Reads are never blocked —
 //     reading is how a map is verified.
@@ -18,7 +18,7 @@
 //     value, or that the device acknowledged it and cannot be read back.
 //  6. AUDIT: every attempt has a row in `commands`, written before it starts.
 //
-// Role checks are the callers' (tRPC: operator or admin).
+// Role checks are the callers' (tRPC: operator).
 import { and, eq, lt } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { commands, deviceProfiles, meters } from "@db/schema";
@@ -28,6 +28,7 @@ import { isModbusException, isRequestTimeout } from "../poller/backoff";
 import { emit } from "../webhooks/dispatch";
 import { noteManualWrite } from "../ems/state";
 import { guarded } from "../lib/error-reporting";
+import { modelName } from "@contracts/profiles";
 import { withDevice } from "./device-link";
 import { encodeSetpoint, holdsSetpoint, type ControllableDef, type ControllableMap, type EncodedSetpoint } from "./encode";
 
@@ -92,12 +93,13 @@ export interface ExecuteOptions {
   dryRun?: boolean;
   /** Part of an emergency stop. Goes through the lock, and only to zero. */
   stopping?: boolean;
-  /** The device is about to be deleted, and the lock on it is our own. */
-  removing?: boolean;
+  /** The device is brought to rest before the platform loses hold of it, and
+   *  the lock on it is our own. */
+  lettingGo?: boolean;
 }
 
-/** Reason of the lock on a device while it is being deleted. */
-export const REMOVING = "being deleted";
+/** Reason of the lock on a device meanwhile (withDevicesAtRest in ./stop.ts). */
+export const LETTING_GO = "being changed or deleted";
 
 /**
  * §9.4 emergency stop. Read straight from the database rather than trusting
@@ -115,9 +117,9 @@ async function controlLock(meterId: number): Promise<{ at: Date; reason: string 
   return row?.at ? { at: row.at, reason: row.reason ?? null } : null;
 }
 
-async function refuseIfLocked(meter: Meter, removing: boolean | undefined): Promise<void> {
+async function refuseIfLocked(meter: Meter, lettingGo: boolean | undefined): Promise<void> {
   const lock = await controlLock(meter.id);
-  if (!lock || (removing && lock.reason === REMOVING)) return;
+  if (!lock || (lettingGo && lock.reason === LETTING_GO)) return;
   throw new ControlError(
     `${meter.name} is under an emergency stop since ${lock.at.toISOString()}` +
       (lock.reason ? ` (${lock.reason})` : "") +
@@ -177,13 +179,13 @@ export async function executeControl(
   // The lock comes first and is absolute, whichever controller is asking. A
   // dry run is allowed through to report on it — describing a write is not one.
   const pastLock = opts.stopping === true && value === 0;
-  if (!opts.dryRun && !pastLock) await refuseIfLocked(meter, opts.removing);
+  if (!opts.dryRun && !pastLock) await refuseIfLocked(meter, opts.lettingGo);
 
   const allowed = await controllableForModel(meter.model);
   const def = allowed[key];
   if (!def) {
     throw new ControlError(
-      `'${key}' is not controllable on model ${meter.model}` +
+      `'${key}' is not controllable on model ${modelName(meter.model)}` +
         (Object.keys(allowed).length ? ` (allowed: ${Object.keys(allowed).join(", ")})` : " (model has no writable registers)"),
     );
   }
@@ -194,7 +196,7 @@ export async function executeControl(
   const draft = verification?.verificationStatus === "draft";
   if (draft && !verification.allowUnverifiedControl) {
     throw new ControlError(
-      `Profile "${meter.model}" is unverified. Control is blocked until the register ` +
+      `Profile "${modelName(meter.model)}" is unverified. Control is blocked until the register ` +
         `map has been verified against real hardware (Settings → Device profiles → Verify).`,
     );
   }
@@ -226,7 +228,7 @@ export async function executeControl(
   const write = async (unit: ModbusUnit): Promise<ControlResult> => {
     // Asked again: the wait for the connection may have taken longer than
     // somebody needs to press the emergency stop.
-    if (!pastLock) await refuseIfLocked(meter, opts.removing);
+    if (!pastLock) await refuseIfLocked(meter, opts.lettingGo);
     return writeAndConfirm(unit, def, want);
   };
   let result: ControlResult;
@@ -244,7 +246,7 @@ export interface LogOptions {
    *  is a person, or something acting for one. */
   origin?: string;
   stopping?: boolean;
-  removing?: boolean;
+  lettingGo?: boolean;
 }
 
 /**
@@ -261,7 +263,7 @@ export async function executeAndLog(
   key: string,
   value: number,
   userId: number | null,
-  { origin, stopping, removing }: LogOptions = {},
+  { origin, stopping, lettingGo }: LogOptions = {},
 ): Promise<ControlResult & { status: LiveControlStatus }> {
   const db = getDb();
   const [{ id: commandId }] = await db
@@ -295,7 +297,7 @@ export async function executeAndLog(
     );
   };
   try {
-    const result = await executeControl(meter, key, value, { stopping, removing });
+    const result = await executeControl(meter, key, value, { stopping, lettingGo });
     if (result.status === "preview") {
       // Unreachable: this function never asks for a dry run. The narrowing is
       // what lets the status be recorded, so the day someone adds a dryRun
@@ -305,7 +307,7 @@ export async function executeAndLog(
     await close(result.status, result.detail);
     // Whoever commands a device by hand takes it over from the EMS, which must
     // then not mistake its own last setpoint for the one in the device.
-    if (origin === undefined) await noteManualWrite(meter.id, key, await controllableForModel(meter.model));
+    if (origin === undefined) await noteManualWrite(meter.id, key, await controllableForModel(meter.model), result.status === "ok");
     return { ...result, status: result.status };
   } catch (err) {
     await close("failed", err instanceof ControlError ? `rejected: ${err.message}` : text(err));

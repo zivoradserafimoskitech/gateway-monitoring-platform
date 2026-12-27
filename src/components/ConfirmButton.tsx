@@ -66,15 +66,19 @@ export function ConfirmButton({
 }
 
 /**
- * The second question, asked only when a deletion was refused because a device
- * did not confirm that it is at rest: is it really gone, or still running?
+ * The second question, asked only when a deletion or a change was refused
+ * because a device did not confirm that it is at rest: is it really off, or
+ * still running?
  */
 export function ConfirmStillRunning({
   error,
+  change = false,
   onConfirm,
   onClose,
 }: {
   error: { message: string; data?: { code?: string } | null } | null;
+  /** Something about the device is changed; it is not deleted. */
+  change?: boolean;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -87,7 +91,7 @@ export function ConfirmStillRunning({
           <AlertDialogTitle>{t.common.stillRunningTitle}</AlertDialogTitle>
           <AlertDialogDescription asChild>
             <div className="space-y-2">
-              <p>{t.common.stillRunningHint}</p>
+              <p>{change ? t.common.stillRunningChangeHint : t.common.stillRunningHint}</p>
               <p className="rounded bg-muted p-2 text-xs break-words">{open && error?.message}</p>
             </div>
           </AlertDialogDescription>
@@ -95,7 +99,7 @@ export function ConfirmStillRunning({
         <AlertDialogFooter>
           <AlertDialogCancel>{t.common.cancel}</AlertDialogCancel>
           <AlertDialogAction className="bg-red-600 hover:bg-red-700" onClick={onConfirm}>
-            {t.common.deleteAnyway}
+            {change ? t.common.changeAnyway : t.common.deleteAnyway}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

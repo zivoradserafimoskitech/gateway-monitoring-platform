@@ -9,6 +9,7 @@
 // that are waiting.
 import ModbusRTU from "modbus-serial";
 import { isRequestTimeout, isTransportError } from "../poller/backoff";
+import { connectAddress } from "./device-host";
 
 /** One request, and one connection attempt, may take this long. */
 const REQUEST_TIMEOUT_MS = Math.max(200, parseInt(process.env.MODBUS_TIMEOUT_MS || "8000", 10) || 8_000);
@@ -84,15 +85,16 @@ function disconnect(ep: Endpoint): void {
 }
 
 async function connect(ep: Endpoint): Promise<void> {
+  const address = await connectAddress(ep.host, ep.port);
   const client = new ModbusRTU();
   // An 'error' event that nobody listens to ends the process.
   client.on("error", () => undefined);
   client.setTimeout(REQUEST_TIMEOUT_MS); // limits the connection attempt too
   try {
-    await client.connectTCP(ep.host, { port: ep.port });
+    await client.connectTCP(address, { port: ep.port });
   } catch (err) {
     client.destroy(() => undefined);
-    throw err;
+    throw asError(err);
   }
   ep.client = client;
   ep.silent = 0;
@@ -134,6 +136,13 @@ function release(ep: Endpoint): void {
   }
 }
 
+/** Some of the errors of modbus-serial are not Errors ("Timed out" is one), and
+ *  whoever reported them showed "[object Object]". */
+const asError = (err: unknown): unknown =>
+  err instanceof Error || typeof (err as { message?: unknown } | null)?.message !== "string"
+    ? err
+    : Object.assign(new Error((err as Error).message), err);
+
 const connectionLost = (): Error => Object.assign(new Error("The device closed the connection"), { code: "ECONNRESET" });
 
 /** modbus-serial leaves a request waiting for its timeout when the connection
@@ -166,7 +175,7 @@ function unitOf(ep: Endpoint, unitId: number): ModbusUnit {
         if (++ep.silent >= MAX_SILENT) disconnect(ep);
       } else if (isTransportError(err)) disconnect(ep);
       else ep.silent = 0; // the device answered, with a refusal
-      throw err;
+      throw asError(err);
     }
   };
   return {

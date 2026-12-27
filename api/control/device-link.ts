@@ -12,8 +12,11 @@ import { getDb } from "../queries/connection";
 /** There is no way to send this device a request. */
 export class NoLinkError extends Error {}
 
+/** Where a device is, registered (then it has an id) or not. */
+export type DeviceLink = Pick<Meter, "name" | "host" | "port" | "unitId" | "gatewayId" | "modbusAddress"> & { id: number | null };
+
 export async function withDevice<T>(
-  meter: Meter,
+  meter: DeviceLink,
   fn: (unit: ModbusUnit) => Promise<T>,
   opts: { attempts?: number } = {},
 ): Promise<T> {

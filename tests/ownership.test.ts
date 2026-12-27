@@ -65,13 +65,32 @@ describe.skipIf(!MYSQL_TEST_URL)("ownership", () => {
     });
 
     it("is in the platform once, whoever registers it", async () => {
-      await (await as(a.engineer)).meters.create(NET);
-      const other = await as(b.engineer);
+      const [own, other, su] = [await as(a.engineer), await as(b.engineer), await as(boss)];
+      await own.meters.create(NET);
       await expect(other.meters.create(NET)).rejects.toMatchObject({ code: "CONFLICT" });
-      const mine = await other.meters.create({ ...NET, unitId: 9 });
-      await expect(other.meters.update({ id: mine.id, unitId: 1 })).rejects.toMatchObject({ code: "CONFLICT" });
+      // The other units there are in the same plant.
+      await expect(other.meters.create({ ...NET, unitId: 9 })).rejects.toThrow("A device of another organization is at this address");
+      await expect(other.meters.testConnection({ model: "inv", host: NET.host, unitId: 9 })).rejects.toThrow("another organization");
+      const second = await own.meters.create({ ...NET, unitId: 9 });
+      await expect(own.meters.update({ id: second.id, unitId: 1 })).rejects.toThrow("already exists");
       // Its own address is not somebody else's.
-      expect(await other.meters.update({ id: mine.id, unitId: 9, port: 502, name: "PV 2" })).toMatchObject({ name: "PV 2", unitId: 9 });
+      expect(await own.meters.update({ id: second.id, unitId: 9, port: 502, name: "PV 2" })).toMatchObject({ name: "PV 2", unitId: 9 });
+      const elsewhere = await other.meters.create({ ...NET, host: "10.0.0.6" });
+      await expect(other.meters.update({ id: elsewhere.id, host: NET.host, unitId: 8 })).rejects.toThrow("another organization");
+      // A plant with meters of several customers is shared out by the platform.
+      expect(await su.meters.create({ ...NET, unitId: 8, siteId: b.site })).toMatchObject({ orgId: b.org });
+      await expect(su.meters.create({ ...NET, siteId: b.site })).rejects.toThrow("already exists");
+    });
+
+    it("is there once also when two add it at the same moment", async () => {
+      const callers = [await as(a.engineer), await as(b.engineer), await as(a.engineer)];
+      for (let round = 0; round < 5; round++) {
+        await db.delete(meters);
+        const results = await Promise.allSettled(callers.map((c) => c.meters.create(NET)));
+        const left = await db.select({ id: meters.id }).from(meters);
+        expect(left.length).toBeLessThanOrEqual(1);
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(left.length);
+      }
     });
 
     it("belongs to the organisation of its site, also when a platform administrator adds it", async () => {
@@ -117,6 +136,31 @@ describe.skipIf(!MYSQL_TEST_URL)("ownership", () => {
       }
       await expect(own.meters.create({ ...at(6), model: "no-such" })).rejects.toThrow('There is no device profile "no-such"');
     });
+  });
+
+  it("a device is shown with its place, to its own organisation only", async () => {
+    const gateway = await addGateway(db, "json", a.site, a.org);
+    const meter = await addMeter(db, gateway, "PEM3000", { orgId: a.org });
+    const site = (await db.select().from(sites).where(eq(sites.id, a.site)))[0];
+    expect(await (await as(a.engineer)).meters.get({ id: meter.id })).toMatchObject({
+      id: meter.id,
+      gatewayName: gateway.name,
+      transport: "json",
+      siteName: site.name,
+    });
+    await expect((await as(b.engineer)).meters.get({ id: meter.id })).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect((await as(a.engineer)).meters.get({ id: 999_999 })).rejects.toMatchObject({ code: "NOT_FOUND" });
+    const using = async (user: User) => (await (await as(user)).profiles.list()).find((p) => p.model === "PEM3000")!.devices;
+    expect([await using(a.engineer), await using(b.engineer), await using(boss)]).toEqual([1, 0, 1]);
+  });
+
+  it("a gateway publishes under a prefix that can be subscribed to", async () => {
+    const own = await as(a.engineer);
+    const gateway = await addGateway(db, "transparent", a.site, a.org);
+    await expect(own.gateways.update({ id: gateway.id, topicPrefix: "plant/#" })).rejects.toThrow("Topic prefix may only contain");
+    expect(await own.gateways.update({ id: gateway.id, topicPrefix: "plant/north" })).toMatchObject({ topicPrefix: "plant/north" });
+    // Left empty: the one it leaves the factory with.
+    expect(await own.gateways.update({ id: gateway.id, topicPrefix: " ", name: "Hall" })).toMatchObject({ topicPrefix: "d2g", name: "Hall" });
   });
 
   it("a gateway goes to the site of its organisation, and nowhere else", async () => {

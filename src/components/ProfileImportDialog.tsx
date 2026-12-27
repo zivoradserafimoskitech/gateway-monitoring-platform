@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/table";
 import { Upload } from "lucide-react";
 import { toast } from "sonner";
+import { modelName } from "@contracts/profiles";
 import { DEVICE_TYPES, DEVICE_TYPE_LABELS } from "@contracts/devices";
 
 const CANONICAL = ["key", "address", "fc", "type", "scale", "unit", "writable", "min", "max", "description"] as const;
@@ -272,7 +273,7 @@ export function ProfileImportDialog() {
                     <SelectItem value={UNMAPPED}>{s.importNoDevice}</SelectItem>
                     {(meters.data ?? []).map((m) => (
                       <SelectItem key={m.id} value={String(m.id)}>
-                        {m.name} ({m.model})
+                        {m.name} ({modelName(m.model)})
                       </SelectItem>
                     ))}
                   </SelectContent>

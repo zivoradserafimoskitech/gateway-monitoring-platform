@@ -17,6 +17,10 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["api/**/*.test.ts", "api/**/*.spec.ts", "tests/**/*.test.ts"],
+    // Many tests hash passwords and talk to a real database: on a busy machine
+    // that takes seconds. The limit is there for what hangs.
+    testTimeout: 20_000,
+    hookTimeout: 60_000,
     // D7.3: coverage gate (v8 provider). Thresholds are set ~2 points below
     // the suite's measured baseline (run `npm run test:coverage`):
     //   lines 41.63 / statements 39.90 / branches 30.70 / functions 24.54

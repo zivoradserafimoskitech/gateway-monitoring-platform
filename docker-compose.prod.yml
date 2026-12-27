@@ -49,6 +49,9 @@ x-app: &app
     MQTT_USERNAME: volttrade-platform
     MQTT_PASSWORD: ${MQTT_PASSWORD:?run sh deploy/init.sh}
     MQTT_DEFAULT_ORG_ID: ${MQTT_DEFAULT_ORG_ID:-}
+    # Devices are not in the network of these containers.
+    MODBUS_TCP_DENY: ${MODBUS_TCP_DENY-own}
+    MODBUS_TCP_ALLOW: ${MODBUS_TCP_ALLOW:-}
     # The address people use. Links in e-mails and SSO redirects are built from it.
     PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL, e.g. https://cloud.example.com}
     MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?run sh deploy/init.sh}

@@ -1,17 +1,16 @@
 import { z } from "zod";
-import { eq, desc } from "drizzle-orm";
+import { and, count, eq, inArray } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
-import { commissioningSignoffs, deviceProfiles, sites, meters } from "@db/schema";
-import type { Meter } from "@db/schema";
-import { siteChecklist, FRESHNESS_MS } from "../commissioning/evaluate";
-import { checklistSummary } from "@contracts/commissioning";
+import { isDuplicateKey } from "../queries/errors";
+import { deviceProfiles, meters, orgs } from "@db/schema";
+import type { DeviceProfile, Meter } from "@db/schema";
 import { type RegisterDef } from "@contracts/modbus";
 import { DEVICE_TYPES } from "@contracts/devices";
-import { isTimeZone } from "@contracts/tz";
-import { invalidateProfileCache } from "../mqtt/handlers";
-import { assertOrgRead, assertOrgWrite, meterOrg, orgForNew, orgWhere, siteOrg } from "../lib/org-scope";
+import { changedReadings, modelName } from "@contracts/profiles";
+import { clearMeterCache, invalidateProfileCache } from "../mqtt/handlers";
+import { assertOrgRead, assertOrgWrite, orgWhere } from "../lib/org-scope";
 import {
   CANONICAL_COLUMNS,
   parseProfileCsv,
@@ -23,14 +22,16 @@ import {
 } from "../profile-import/csv";
 import { readDeviceRegisters, type LiveValue } from "../profile-import/preview";
 import { computeReadFlags, nameplateAbsMax, needsSignTest } from "../profile-import/verify";
+import { findProfile, mayChange, nameTaken, placeOfNew, profileToChange, visibleProfiles } from "../profiles/access";
 import { ControlError, executeAndLog, UNVERIFIED_OVERRIDE_WARNING } from "../control/execute";
 import { controllableProblem, encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
+import { withDevicesAtRest } from "../control/stop";
 import { abilities } from "../ems/abilities";
 import { powerChannel, turnedAround, type RegisterWrite } from "../ems/power";
-import { removeSite } from "../orgs/removal";
 import { getTelemetryStore } from "../telemetry";
 
-const TIMEZONE = z.string().trim().max(64).refine(isTimeZone, "Unknown time zone");
+/** "@" separates an organisation's own profiles (contracts/profiles.ts). */
+const NAME = z.string().trim().min(1).max(100).refine((name) => !name.includes("@"), 'A profile name cannot contain "@"');
 
 const registerDefSchema = z.object({
   key: z.string().min(1).max(64),
@@ -56,77 +57,125 @@ const registerDefSchema = z.object({
 });
 
 export const profilesRouter = createRouter({
-  list: authed.query(async () => {
-    const rows = await getDb().select().from(deviceProfiles).orderBy(deviceProfiles.model);
-    return rows.map((p) => ({
+  list: authed.query(async ({ ctx }) => {
+    const db = getDb();
+    const rows = await db
+      .select({ profile: deviceProfiles, orgName: orgs.name })
+      .from(deviceProfiles)
+      .leftJoin(orgs, eq(orgs.id, deviceProfiles.orgId))
+      .where(visibleProfiles(ctx.user))
+      .orderBy(deviceProfiles.model);
+    const used = await db.select({ model: meters.model, devices: count() }).from(meters).where(orgWhere(ctx.user, meters.orgId)).groupBy(meters.model);
+    const devicesOf = new Map(used.map((u) => [u.model, u.devices]));
+    return rows.map(({ profile: p, orgName }) => ({
       ...p,
+      name: modelName(p.model),
+      /** Not of the shared library. */
+      own: p.orgId !== null,
+      orgName,
+      mayChange: mayChange(ctx.user, p),
+      /** How many of the devices this person sees have it. */
+      devices: devicesOf.get(p.model) ?? 0,
       power: abilities({ controllable: p.controllable, verification: p.verificationStatus, override: p.allowUnverifiedControl }).power,
       needsSignTest: needsSignTest(p.deviceType, parseJson<ControllableMap>(p.controllable)),
     }));
   }),
 
-  // Device profiles are a GLOBAL catalogue shared by every tenant, and the
-  // register map decides which physical registers a control write lands on.
-  // An operator in one org must not be able to re-point another org's writes,
-  // so editing the map is admin-only — same bar as updateVerification below.
+  // Control decides by some of the readings. When they are read in another way
+  // from now on, what was verified is no longer what is in use: the profile is
+  // a draft again, and its devices are brought to rest before that.
   updateMap: engineer
     .input(
       z.object({
         id: z.number(),
         registerMap: z.array(registerDefSchema).min(1),
         label: z.string().min(1).max(255).optional(),
+        force: z.boolean().optional(),
       }),
     )
-    .mutation(async ({ input }) => {
-      const db = getDb();
-      await db
-        .update(deviceProfiles)
-        .set({
-          registerMap: input.registerMap as RegisterDef[],
+    .mutation(async ({ input, ctx }) => {
+      const profile = await profileToChange(ctx.user, input.id);
+      const changed = changedReadings(parseJson<RegisterDef[]>(profile.registerMap) ?? [], input.registerMap);
+      const controls = Object.keys(parseJson<ControllableMap>(profile.controllable) ?? {}).length > 0;
+      const again = profile.verificationStatus !== "draft" && controls && changed.length > 0;
+      ctx.audit.note = `${modelName(profile.model)}${changed.length > 0 ? `: ${changed.join(", ")} read differently` : ""}`;
+      return changeProfile(
+        profile,
+        {
+          registerMap: input.registerMap,
           ...(input.label ? { label: input.label } : {}),
-        })
-        .where(eq(deviceProfiles.id, input.id));
-      invalidateProfileCache();
-      const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, input.id)).limit(1);
-      return rows[0];
+          // Which way round it counts was found out with the old register.
+          ...(changed.includes("batteryPowerKw") ? { dischargePositive: null } : {}),
+          ...(again ? { verificationStatus: "draft" as const, verifiedBy: null, verifiedAt: null, allowUnverifiedControl: false } : {}),
+        },
+        { userId: ctx.user?.id ?? null, force: input.force },
+      );
     }),
 
-  // Delete a profile from the global catalogue. ADMIN ONLY, and refused while
-  // any device still references the model — removing a profile in use would
-  // strand those meters with no register map (and no controllable whitelist,
-  // which is a control-safety boundary, not just a display problem).
-  remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+  // A copy is the same in everything, whether it is verified included: devices
+  // that change over to it go on as before. An organisation gets its own one;
+  // for the whole platform it goes into the shared library.
+  copy: engineer
+    .input(z.object({ id: z.number(), name: NAME, deviceIds: z.array(z.number()).max(1000).default([]) }))
+    .mutation(async ({ input, ctx }) => {
+      const source = await findProfile(ctx.user, input.id);
+      const ids = [...new Set(input.deviceIds)];
+      const devices = ids.length > 0 ? await getDb().select().from(meters).where(inArray(meters.id, ids)) : [];
+      for (const id of ids) {
+        const device = devices.find((d) => d.id === id);
+        assertOrgWrite(ctx.user, device?.orgId, "Device");
+        if (device!.model !== source.model) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: `${device!.name} does not have the profile that is being copied` });
+        }
+      }
+      ctx.audit.note = `${modelName(source.model)} → ${input.name}, ${ids.length} device(s) changed over`;
+      const { id: _, createdAt: _c, updatedAt: _u, ...columns } = source;
+      const same = {
+        ...columns,
+        registerMap: parseJson(source.registerMap),
+        controllable: parseJson(source.controllable),
+        faultCodes: parseJson(source.faultCodes),
+        watchdog: parseJson(source.watchdog),
+      };
+      const place = placeOfNew(ctx.user, input.name);
+      try {
+        const id = await getDb().transaction(async (tx) => {
+          const [created] = await tx.insert(deviceProfiles).values({ ...same, ...place }).$returningId();
+          if (ids.length > 0) {
+            await tx.update(meters).set({ model: place.model }).where(and(inArray(meters.id, ids), eq(meters.model, source.model)));
+          }
+          return created.id;
+        });
+        invalidateProfileCache();
+        clearMeterCache();
+        return { id, model: place.model, name: input.name };
+      } catch (err) {
+        if (isDuplicateKey(err)) throw nameTaken(input.name);
+        throw err;
+      }
+    }),
+
+  // Refused while any device uses it: those would be left without a register
+  // map, and without the list of registers that may be written.
+  remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+    const profile = await profileToChange(ctx.user, input.id);
     const db = getDb();
-    const rows = await db
-      .select({ model: deviceProfiles.model })
-      .from(deviceProfiles)
-      .where(eq(deviceProfiles.id, input.id))
-      .limit(1);
-    if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Profile not found" });
-    const inUse = await db
-      .select({ id: meters.id })
-      .from(meters)
-      .where(eq(meters.model, rows[0].model))
-      .limit(1);
+    const inUse = await db.select({ id: meters.id }).from(meters).where(eq(meters.model, profile.model)).limit(1);
     if (inUse[0]) {
-      throw new TRPCError({
-        code: "CONFLICT",
-        message: `Devices still use the profile "${rows[0].model}"`,
-      });
+      throw new TRPCError({ code: "CONFLICT", message: `Devices still use the profile "${modelName(profile.model)}"` });
     }
-    await db.delete(deviceProfiles).where(eq(deviceProfiles.id, input.id));
+    ctx.audit.note = modelName(profile.model);
+    await db.delete(deviceProfiles).where(eq(deviceProfiles.id, profile.id));
     invalidateProfileCache();
     return { ok: true };
   }),
 
-  // Wave 5 / T1: verification state + commissioning override. ADMIN ONLY —
-  // allowUnverifiedControl bypasses the draft-profile control gate, so an
-  // operator must not be able to flip it. Status transitions offered here:
-  //   → field_verified: manual admin action after live-site runtime
-  //     (records verifiedBy = current user, verifiedAt = now);
-  //   → draft: revert (clears verifiedBy/verifiedAt).
+  // Verification state, and the override that allows commands with a draft
+  // while a device is being commissioned. Status transitions offered here:
+  //   → field_verified: after it has run at a site (records who and when);
+  //   → draft: revert (clears both).
   // bench_verified is deliberately NOT settable here — it is earned through
-  // the guided bench-verification workflow (Task 3), never by a shortcut.
+  // the guided bench-verification workflow, never by a shortcut.
   updateVerification: engineer
     .input(
       z.object({
@@ -135,31 +184,23 @@ export const profilesRouter = createRouter({
         verificationStatus: z.enum(["draft", "field_verified"]).optional(),
         verifiedNotes: z.string().max(4000).nullable().optional(),
         sourceDocument: z.string().max(500).nullable().optional(),
+        force: z.boolean().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const db = getDb();
-      const existing = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, input.id)).limit(1);
-      if (!existing[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Profile not found" });
-      const patch: Partial<typeof deviceProfiles.$inferInsert> = {};
+      const profile = await profileToChange(ctx.user, input.id);
+      const patch: ProfilePatch = {};
       if (input.allowUnverifiedControl !== undefined) patch.allowUnverifiedControl = input.allowUnverifiedControl;
       if (input.verificationStatus !== undefined) {
+        const verified = input.verificationStatus === "field_verified";
+        if (verified) assertSignKnown(profile);
         patch.verificationStatus = input.verificationStatus;
-        if (input.verificationStatus === "field_verified") {
-          patch.verifiedBy = ctx.user?.id ?? null;
-          patch.verifiedAt = new Date();
-        } else {
-          // revert to draft — the previous verification no longer applies
-          patch.verifiedBy = null;
-          patch.verifiedAt = null;
-        }
+        patch.verifiedBy = verified ? (ctx.user?.id ?? null) : null;
+        patch.verifiedAt = verified ? new Date() : null;
       }
       if (input.verifiedNotes !== undefined) patch.verifiedNotes = input.verifiedNotes;
       if (input.sourceDocument !== undefined) patch.sourceDocument = input.sourceDocument;
-      await db.update(deviceProfiles).set(patch).where(eq(deviceProfiles.id, input.id));
-      invalidateProfileCache();
-      const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, input.id)).limit(1);
-      return rows[0];
+      return changeProfile(profile, patch, { userId: ctx.user?.id ?? null, force: input.force });
     }),
 
   // ─── Wave 5 / T2: CSV import/export — adding a vendor is data entry ──────
@@ -193,12 +234,10 @@ export const profilesRouter = createRouter({
       let live: Record<string, LiveValue> | undefined;
       let liveError: string | undefined;
       if (input.deviceId !== undefined) {
-        const db = getDb();
-        const m = await db.select().from(meters).where(eq(meters.id, input.deviceId)).limit(1);
-        if (!m[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
-        assertOrgRead(ctx.user, await meterOrg(input.deviceId), "Device");
+        const [meter] = await getDb().select().from(meters).where(eq(meters.id, input.deviceId)).limit(1);
+        assertOrgRead(ctx.user, meter?.orgId, "Device");
         const { registerMap } = rowsToProfileMaps(parsed.rows);
-        const res = await readDeviceRegisters(m[0], registerMap);
+        const res = await readDeviceRegisters(meter, registerMap);
         live = res.values;
         liveError = res.error;
       }
@@ -224,14 +263,14 @@ export const profilesRouter = createRouter({
       z.object({
         csv: z.string().min(1).max(2_000_000),
         mapping: z.record(z.string(), z.string()).optional(),
-        model: z.string().min(1).max(128),
+        model: NAME,
         label: z.string().min(1).max(255),
         sourceDocument: z.string().max(500),
         brand: z.string().max(64).optional(),
         deviceType: z.enum(DEVICE_TYPES).optional(),
       }),
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const sourceDocument = input.sourceDocument.trim();
       if (!sourceDocument) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Name the vendor's document this register map comes from, with its revision" });
@@ -250,15 +289,14 @@ export const profilesRouter = createRouter({
         });
       }
       const db = getDb();
-      const existing = await db.select().from(deviceProfiles).where(eq(deviceProfiles.model, input.model)).limit(1);
-      if (existing[0]) {
-        throw new TRPCError({ code: "CONFLICT", message: `A profile with the model "${input.model}" already exists` });
-      }
+      const place = placeOfNew(ctx.user, input.model);
+      const existing = await db.select().from(deviceProfiles).where(eq(deviceProfiles.model, place.model)).limit(1);
+      if (existing[0]) throw nameTaken(input.model);
       const { registerMap, controllable } = rowsToProfileMaps(parsed.rows);
       const inserted = await db
         .insert(deviceProfiles)
         .values({
-          model: input.model,
+          ...place,
           label: input.label,
           brand: input.brand ?? null,
           deviceType: input.deviceType ?? "bess",
@@ -273,36 +311,27 @@ export const profilesRouter = createRouter({
         })
         .$returningId();
       invalidateProfileCache();
-      const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, inserted[0].id)).limit(1);
-      return rows[0];
+      return { id: inserted[0].id, model: place.model, name: input.model };
     }),
 
   // exportCsv: flatten a profile back to the canonical CSV (sharing a verified
   // map between installations, diffing after a vendor firmware revision).
   // Viewers may export — this is a read.
-  exportCsv: authed.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-    const db = getDb();
-    const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, input.id)).limit(1);
-    const profile = rows[0];
-    if (!profile) throw new TRPCError({ code: "NOT_FOUND", message: "Profile not found" });
-    const registerMap = (typeof profile.registerMap === "string"
-      ? JSON.parse(profile.registerMap as string)
-      : profile.registerMap) as RegisterDef[];
-    const controllable = (typeof profile.controllable === "string"
-      ? JSON.parse(profile.controllable as string)
-      : profile.controllable) as Parameters<typeof profileMapsToCsv>[1];
+  exportCsv: authed.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+    const profile = await findProfile(ctx.user, input.id);
     return {
-      filename: `${profile.model}.csv`,
-      csv: profileMapsToCsv(registerMap, controllable),
+      filename: `${modelName(profile.model)}.csv`,
+      csv: profileMapsToCsv(parseJson<RegisterDef[]>(profile.registerMap) ?? [], parseJson<ControllableMap>(profile.controllable)),
     };
   }),
 
   // ─── Wave 5 / T3: bench verification workflow ────────────────────────────
-  // The guided path that turns a draft profile into bench_verified. Steps 1–3
-  // are operator procedures (an engineer at the cabinet), completion is
-  // ADMIN-ONLY. Steps 2–3 deliberately go through the EXISTING control path —
-  // on a draft profile that means the T1 gate, so allowUnverifiedControl must
-  // be enabled by an admin first, and completion clears it again.
+  // The guided path that turns a draft profile into bench_verified. Steps 2–3
+  // deliberately go through the EXISTING control path — on a draft profile that
+  // means the T1 gate, so allowUnverifiedControl must be enabled first, and
+  // completion clears it again. A profile of the shared library is recorded as
+  // verified by a platform administrator only; an organisation tries it out,
+  // and verifies a copy of its own.
 
   // Step 1 — read verification: poll EVERY key in the register map via the
   // T2 live-read path and flag declared min/max violations plus scaling-error
@@ -310,7 +339,7 @@ export const profilesRouter = createRouter({
   verifyRead: engineer
     .input(z.object({ profileId: z.number(), deviceId: z.number() }))
     .mutation(async ({ input, ctx }) => {
-      const profile = await loadProfile(input.profileId);
+      const profile = await findProfile(ctx.user, input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
       const registerMap = parseJson<RegisterDef[]>(profile.registerMap) ?? [];
@@ -348,7 +377,7 @@ export const profilesRouter = createRouter({
   signTestPower: engineer
     .input(z.object({ profileId: z.number(), deviceId: z.number(), run: z.boolean() }))
     .mutation(async ({ input, ctx }) => {
-      const profile = await loadProfile(input.profileId);
+      const profile = await findProfile(ctx.user, input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
       const channel = powerChannel(parseJson<ControllableMap>(profile.controllable) ?? {});
@@ -375,7 +404,7 @@ export const profilesRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const profile = await loadProfile(input.profileId);
+      const profile = await profileToChange(ctx.user, input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
       const controllable = parseJson<ControllableMap>(profile.controllable) ?? {};
@@ -425,13 +454,13 @@ export const profilesRouter = createRouter({
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const profile = await loadProfile(input.profileId);
+      const profile = await findProfile(ctx.user, input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
       const controllable = parseJson<ControllableMap>(profile.controllable) ?? {};
       const def = controllable[input.key];
       if (!def) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `'${input.key}' is not a writable key on profile ${profile.model}` });
+        throw new TRPCError({ code: "BAD_REQUEST", message: `'${input.key}' is not a writable key on profile ${modelName(profile.model)}` });
       }
       let result;
       try {
@@ -471,10 +500,8 @@ export const profilesRouter = createRouter({
       };
     }),
 
-  // Completion — ADMIN ONLY: promote draft → bench_verified, record who/when/
-  // what (firmware + serial + tested notes), and CLEAR the commissioning
-  // override. Refuses when the profile has a controllable power setpoint but
-  // the sign convention was never recorded (dischargePositive IS NULL).
+  // Completion: promote draft → bench_verified, record who/when/what (firmware
+  // + serial + tested notes), and CLEAR the commissioning override.
   completeBenchVerification: engineer
     .input(
       z.object({
@@ -486,16 +513,8 @@ export const profilesRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const profile = await loadProfile(input.profileId);
-      const controllable = parseJson<ControllableMap>(profile.controllable);
-      if (needsSignTest(profile.deviceType, controllable) && profile.dischargePositive === null) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message:
-            "Sign convention not recorded — the power of this battery can be set, so bench verification " +
-            "requires step 2 (does it discharge when told to, and what does batteryPowerKw read then?).",
-        });
-      }
+      const profile = await profileToChange(ctx.user, input.profileId);
+      assertSignKnown(profile);
       const verifiedNotes =
         `Firmware: ${input.firmwareVersion.trim() || "—"}\n` +
         `Serial: ${input.serial.trim() || "—"}\n` +
@@ -538,17 +557,40 @@ function parseJson<T>(v: unknown): T | null {
   return v as T;
 }
 
-async function loadProfile(profileId: number) {
-  const rows = await getDb().select().from(deviceProfiles).where(eq(deviceProfiles.id, profileId)).limit(1);
-  if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Profile not found" });
-  return rows[0];
+type ProfilePatch = Partial<typeof deviceProfiles.$inferInsert>;
+
+/** May its devices be commanded? */
+const mayCommand = (p: Pick<DeviceProfile, "verificationStatus" | "allowUnverifiedControl">): boolean =>
+  p.verificationStatus !== "draft" || p.allowUnverifiedControl === true;
+
+/** Its devices are brought to rest first when the change puts an end to
+ *  commands: not even an emergency stop would reach them afterwards. */
+async function changeProfile(profile: DeviceProfile, patch: ProfilePatch, who: { userId: number | null; force?: boolean }): Promise<DeviceProfile> {
+  const db = getDb();
+  const change = async () => {
+    if (Object.keys(patch).length > 0) await db.update(deviceProfiles).set(patch).where(eq(deviceProfiles.id, profile.id));
+    invalidateProfileCache();
+    return (await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, profile.id)).limit(1))[0];
+  };
+  if (!mayCommand(profile) || mayCommand({ ...profile, ...patch })) return change();
+  return withDevicesAtRest(await db.select().from(meters).where(eq(meters.model, profile.model)), who, change);
 }
 
-async function loadMeterForVerify(user: Parameters<typeof assertOrgWrite>[0], deviceId: number) {
-  const rows = await getDb().select().from(meters).where(eq(meters.id, deviceId)).limit(1);
-  if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
-  assertOrgWrite(user, rows[0].orgId, "Device"); // v8/D2
-  return rows[0];
+/** The EMS relies on it for every battery whose power can be set. */
+function assertSignKnown(profile: DeviceProfile): void {
+  if (!needsSignTest(profile.deviceType, parseJson<ControllableMap>(profile.controllable)) || profile.dischargePositive !== null) return;
+  throw new TRPCError({
+    code: "BAD_REQUEST",
+    message:
+      "Sign convention not recorded — the power of this battery can be set, so bench verification " +
+      "requires step 2 (does it discharge when told to, and what does batteryPowerKw read then?).",
+  });
+}
+
+async function loadMeterForVerify(user: Parameters<typeof assertOrgWrite>[0], deviceId: number): Promise<Meter> {
+  const [meter] = await getDb().select().from(meters).where(eq(meters.id, deviceId)).limit(1);
+  assertOrgWrite(user, meter?.orgId, "Device");
+  return meter;
 }
 
 /** Part of the rated power that is commanded to see which way the battery goes. */
@@ -573,7 +615,7 @@ async function writeAll(meter: Meter, writes: RegisterWrite[], userId: number | 
 
 /** The battery's power as the device itself signs it; null when it does not
  *  report one, and there is nothing to be turned round. */
-async function batteryPowerByDevice(profile: Awaited<ReturnType<typeof loadProfile>>, meter: Meter): Promise<number | null> {
+async function batteryPowerByDevice(profile: DeviceProfile, meter: Meter): Promise<number | null> {
   const def = (parseJson<RegisterDef[]>(profile.registerMap) ?? []).find((d) => d.key === "batteryPowerKw");
   if (!def) return null;
   const live = await readDeviceRegisters(meter, [def]);
@@ -592,135 +634,7 @@ function assertModelMatch(profile: { model: string }, meter: { model: string }):
   if (meter.model !== profile.model) {
     throw new TRPCError({
       code: "BAD_REQUEST",
-      message: `Device model '${meter.model}' does not match profile '${profile.model}'`,
+      message: `Device model '${modelName(meter.model)}' does not match profile '${modelName(profile.model)}'`,
     });
   }
 }
-
-export const sitesRouter = createRouter({
-  list: authed.query(async ({ ctx }) => {
-    const db = getDb();
-    // v8/D2: non-superadmin sees only their org's sites.
-    return db.select().from(sites).where(orgWhere(ctx.user, sites.orgId)).orderBy(desc(sites.createdAt), desc(sites.id));
-  }),
-
-  create: engineer
-    .input(
-      z.object({
-        name: z.string().min(1).max(255),
-        address: z.string().max(500).optional(),
-        timezone: TIMEZONE.default("UTC"),
-        orgId: z.number().optional(), // v8/D2: superadmin only; others get their own org stamped
-      }),
-    )
-    .mutation(async ({ input, ctx }) => {
-      const db = getDb();
-      const inserted = await db
-        .insert(sites)
-        .values({ name: input.name, address: input.address ?? null, timezone: input.timezone, orgId: await orgForNew(ctx.user, { orgId: input.orgId }) })
-        .$returningId();
-      const rows = await db.select().from(sites).where(eq(sites.id, inserted[0].id)).limit(1);
-      return rows[0];
-    }),
-
-  update: engineer
-    .input(
-      z.object({
-        id: z.number(),
-        name: z.string().min(1).max(255).optional(),
-        address: z.string().max(500).nullable().optional(),
-        timezone: TIMEZONE.optional(),
-      }),
-    )
-    .mutation(async ({ input, ctx }) => {
-      const { id, ...patch } = input;
-      assertOrgWrite(ctx.user, await siteOrg(id), "Site");
-      await getDb().update(sites).set(patch).where(eq(sites.id, id));
-      return { ok: true };
-    }),
-
-  remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
-    const [site] = await getDb().select().from(sites).where(eq(sites.id, input.id)).limit(1);
-    assertOrgWrite(ctx.user, site?.orgId, "Site");
-    ctx.audit.note = site.name;
-    return { ok: true, ...(await removeSite(site)) };
-  }),
-
-  // ─── §9.10: commissioning ──────────────────────────────────────────────────
-  // docs/commissioning.md described the procedure and that was the whole of
-  // it: a document. An installer on a roof could not see what the last visit
-  // had already done, and nobody at the office could tell which sites were
-  // half-finished.
-  //
-  // Every step that CAN be verified from the system's own data is re-verified
-  // on every call and cannot be ticked by hand. A checklist that only records
-  // opinions is a form; one that checks itself is a tool.
-  commissioning: authed.input(z.object({ siteId: z.number() })).query(async ({ ctx, input }) => {
-    assertOrgRead(ctx.user, await siteOrg(input.siteId), "Site");
-    const result = await siteChecklist(input.siteId);
-    if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Site not found" });
-    const signoff = await getDb()
-      .select()
-      .from(commissioningSignoffs)
-      .where(eq(commissioningSignoffs.siteId, input.siteId))
-      .limit(1);
-    return {
-      siteId: input.siteId,
-      siteName: result.facts.siteName,
-      steps: result.steps,
-      summary: checklistSummary(result.steps),
-      freshnessMs: FRESHNESS_MS,
-      signoff: signoff[0] ?? null,
-    };
-  }),
-
-  // The one step no query can establish. It does NOT override the derived
-  // steps: a site can be signed and still show failures, which is exactly what
-  // should happen when a gateway drops after handover — the signature records
-  // what somebody saw, not what is true now.
-  signCommissioning: engineer
-    .input(
-      z.object({
-        siteId: z.number(),
-        signedByName: z.string().trim().min(1).max(255),
-        note: z.string().max(1000).optional(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      const org = await siteOrg(input.siteId);
-      assertOrgWrite(ctx.user, org, "Site");
-      const result = await siteChecklist(input.siteId);
-      if (!result) throw new TRPCError({ code: "NOT_FOUND", message: "Site not found" });
-      const db = getDb();
-      await db
-        .insert(commissioningSignoffs)
-        .values({
-          siteId: input.siteId,
-          signedByName: input.signedByName,
-          recordedBy: ctx.user?.id ?? null,
-          note: input.note ?? null,
-          // Snapshot, because the derived steps keep re-evaluating: without it
-          // a site that was complete at handover and has since lost a gateway
-          // would read as though it had been signed off in that state.
-          stepsSnapshot: result.steps,
-          signedAt: new Date(),
-          orgId: org ?? null,
-        })
-        .onDuplicateKeyUpdate({
-          set: {
-            signedByName: input.signedByName,
-            recordedBy: ctx.user?.id ?? null,
-            note: input.note ?? null,
-            stepsSnapshot: result.steps,
-            signedAt: new Date(),
-          },
-        });
-      return { ok: true };
-    }),
-
-  unsignCommissioning: engineer.input(z.object({ siteId: z.number() })).mutation(async ({ ctx, input }) => {
-    assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
-    await getDb().delete(commissioningSignoffs).where(eq(commissioningSignoffs.siteId, input.siteId));
-    return { ok: true };
-  }),
-});

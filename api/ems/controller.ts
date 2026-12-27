@@ -17,10 +17,12 @@
 //
 // One replica controls at a time (lease "ems-controller").
 import { eq } from "drizzle-orm";
+import { modelName } from "@contracts/profiles";
 import { alarms, gridLimits } from "@db/schema";
 import type { EmsDeviceState, Meter } from "@db/schema";
 import { closeAlarms, openAlarm } from "../alarms/system";
 import { ControlError, executeAndLog, executeControl } from "../control/execute";
+import { underStop } from "../control/stop";
 import { guarded } from "../lib/error-reporting";
 import { withLease } from "../lib/leader";
 import { getDb } from "../queries/connection";
@@ -75,7 +77,9 @@ function planJobs(s: Snapshot, wants: ReturnType<typeof decide>["wants"]): { job
 
     if (meter.controlLockedAt) {
       // Stopped by a person. Only what is not certainly at zero is written to.
-      if (row && stopDue(row, meter.controlLockedAt.getTime(), s.now)) {
+      // (One that is being let go is brought to rest by whoever does it, and
+      // for an inverter that is no limit, not zero.)
+      if (row && underStop(meter) && stopDue(row, meter.controlLockedAt.getTime(), s.now)) {
         const want: Want = { target: 0, source: "stop", ref: null, reason: null, blocked: null };
         jobs.push({ meter, channel, row, want, writes: writesFor(0), reachable });
       }
@@ -96,7 +100,7 @@ const settled = async (meterId: number): Promise<void> => void (await closeAlarm
 async function perform({ meter, channel, row, want, writes, reachable }: Job): Promise<void> {
   const origin = want.ref !== null && want.source !== "release" ? `${want.source}:${want.ref}` : want.source;
   let outcome: { status: "ok" | "failed" | "rejected"; detail: string } = { status: "ok", detail: "" };
-  if (!writes) outcome = { status: "rejected", detail: `the profile of ${meter.model} does not say which register sets its power` };
+  if (!writes) outcome = { status: "rejected", detail: `the profile of ${modelName(meter.model)} does not say which register sets its power` };
   for (const w of writes ?? []) {
     try {
       const res = await executeAndLog(meter, w.key, w.value, null, { origin, stopping: want.source === "stop" });
@@ -220,7 +224,7 @@ function watchedDevices(s: Snapshot, wants: ReturnType<typeof decide>["wants"]):
     if (!problem) devices.push({ meter, config: profile.watchdog as WatchdogConfig });
     else if (!complained.has(meter.model)) {
       complained.add(meter.model);
-      console.error(`[ems] watchdog config for ${meter.model} is unusable: ${problem}`);
+      console.error(`[ems] watchdog config for ${modelName(meter.model)} is unusable: ${problem}`);
     }
   }
   return devices;

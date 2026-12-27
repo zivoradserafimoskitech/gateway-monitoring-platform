@@ -1,4 +1,4 @@
-// Wave 5 / T1: profiles.updateVerification is ADMIN-ONLY — the
+// Wave 5 / T1: profiles.updateVerification is for engineers — the
 // allowUnverifiedControl flag bypasses the draft-profile control gate, so an
 // operator or viewer must not be able to flip it. Also pins the allowed
 // status transitions (field_verified manual set records verifiedBy/verifiedAt;
@@ -51,6 +51,7 @@ function fakeDb(): void {
 
 const PROFILE = {
   id: 1,
+  orgId: 1, // the caller's own
   model: "BESS-A",
   label: "Test BESS",
   verificationStatus: "draft",

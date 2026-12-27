@@ -11,6 +11,7 @@ import { startPollerService } from "./poller/service";
 import { startEscalationLoop } from "./alarms/notify";
 import { startOfflineLoop } from "./alarms/offline";
 import { databaseAnswers, metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
+import { deviceNetworks } from "./lib/device-host";
 import { standDown } from "./lib/leader";
 import { loopStates, startLoop } from "./lib/loops";
 import { captureError, installErrorHandlers } from "./lib/error-reporting";
@@ -33,6 +34,8 @@ if (env.isProduction && process.env.AUTH_REQUIRED === "false") {
       "Unset AUTH_REQUIRED or set it to true.",
   );
 }
+
+deviceNetworks(); // a setting that is wrong has to be seen now
 
 // audit P1-1: VITE_API_TOKEN is deprecated (a build-time shared static token
 // baked into the frontend bundle is not a credential). Behavior is unchanged

@@ -15,6 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { DeviceTypeBadge, fmtTime } from "@/components/shared";
 import { Inbox, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { modelName } from "@contracts/profiles";
 
 export function UnclaimedDevicesCard() {
   const { t } = useI18n();
@@ -149,7 +150,7 @@ export function UnclaimedDevicesCard() {
                         <TableCell>
                           <DeviceTypeBadge type={m.deviceType ?? "meter"} />
                         </TableCell>
-                        <TableCell className="text-sm text-muted-foreground">{m.model ?? "—"}</TableCell>
+                        <TableCell className="text-sm text-muted-foreground">{modelName(m.model)}</TableCell>
                         <TableCell className="text-sm text-muted-foreground">{fmtTime(m.lastSeenAt)}</TableCell>
                         <TableCell>
                           <div className="flex items-center justify-end gap-2">

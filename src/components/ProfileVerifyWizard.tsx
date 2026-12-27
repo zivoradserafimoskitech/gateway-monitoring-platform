@@ -7,12 +7,13 @@
 //                            does; the platform reads batteryPowerKw itself
 //   3. Control round-trip  — write+read-back per writable key, raw vs scaled
 //   4. Range confirmation  — min/max = nameplate, not the register range
-// Completion is ADMIN-ONLY and clears the commissioning override.
+// Completion clears the commissioning override.
 import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
+import { readNumber } from "@/lib/number";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -63,6 +64,7 @@ interface ReadRow {
 export function ProfileVerifyWizard({
   id,
   model,
+  name,
   label,
   verificationStatus,
   allowUnverifiedControl,
@@ -73,6 +75,8 @@ export function ProfileVerifyWizard({
 }: {
   id: number;
   model: string;
+  /** The model as people call it. */
+  name: string;
   label: string;
   verificationStatus: "draft" | "bench_verified" | "field_verified";
   allowUnverifiedControl: boolean;
@@ -196,7 +200,7 @@ export function ProfileVerifyWizard({
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle>
-            {s.verifyTitle} — {model} <span className="text-sm font-normal text-muted-foreground">({label})</span>
+            {s.verifyTitle} — {name} <span className="text-sm font-normal text-muted-foreground">({label})</span>
           </DialogTitle>
         </DialogHeader>
 
@@ -212,7 +216,7 @@ export function ProfileVerifyWizard({
               <SelectContent>
                 {candidates.map((m) => (
                   <SelectItem key={m.id} value={String(m.id)}>
-                    {m.name ?? `${m.model} #${m.id}`}
+                    {m.name}
                     {m.siteName ? ` — ${m.siteName}` : ""}
                   </SelectItem>
                 ))}
@@ -346,6 +350,8 @@ export function ProfileVerifyWizard({
             const def = controllable![k];
             const res = roundTripResults[k];
             const done = roundTripsOk.includes(k);
+            const text = roundTripValues[k] ?? String(def.min <= 0 && def.max >= 0 ? 0 : def.min);
+            const value = readNumber(text);
             return (
               <div key={k} className="rounded border border-border p-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -354,20 +360,18 @@ export function ProfileVerifyWizard({
                     [{def.min}..{def.max}] {def.unit ?? ""} {def.description ? `— ${def.description}` : ""}
                   </span>
                   <Input
-                    type="number"
-                    step="any"
+                    inputMode="decimal"
                     className="h-8 w-28 font-mono"
-                    value={roundTripValues[k] ?? String(def.min <= 0 && def.max >= 0 ? 0 : def.min)}
+                    aria-label={k}
+                    aria-invalid={Number.isNaN(value)}
+                    value={text}
                     onChange={(e) => setRoundTripValues((v) => ({ ...v, [k]: e.target.value }))}
                   />
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={deviceId == null || roundTrip.isPending}
-                    onClick={() =>
-                      deviceId != null &&
-                      roundTrip.mutate({ profileId: id, deviceId, key: k, value: Number(roundTripValues[k] ?? (def.min <= 0 && def.max >= 0 ? 0 : def.min)) })
-                    }
+                    disabled={deviceId == null || Number.isNaN(value) || roundTrip.isPending}
+                    onClick={() => deviceId != null && roundTrip.mutate({ profileId: id, deviceId, key: k, value })}
                   >
                     {s.verifyWriteReadback}
                   </Button>
@@ -407,7 +411,7 @@ export function ProfileVerifyWizard({
           })}
         </div>
 
-        {/* Completion — admin only */}
+        {/* Completion */}
         {verificationStatus !== "bench_verified" && (
           <div className={"rounded-md border p-3 space-y-2 " + (completable ? "border-sky-300" : "border-border opacity-60")}>
             <p className="text-sm font-semibold">{s.verifyComplete}</p>

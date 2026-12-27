@@ -12,11 +12,11 @@
 import { randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { c30Requests, commands, gateways, meters } from "@db/schema";
-import type { C30Request, Gateway, Meter } from "@db/schema";
+import type { C30Request, Gateway } from "@db/schema";
 import { downlinkTopic } from "@contracts/topics";
 import { getDb } from "../queries/connection";
 import { isDuplicateKey } from "../queries/errors";
-import { buildReadRequest, buildWriteRequest, busAddress, type ParsedResponse } from "../modbus";
+import { buildReadRequest, buildWriteRequest, busAddress, type ParsedResponse, type DeviceAddress } from "../modbus";
 import type { ModbusUnit } from "../lib/modbus-tcp";
 import { publishDownlink } from "./publish";
 
@@ -276,7 +276,11 @@ export async function ended(ids: number[], timeoutMs = SEND_WITHIN_MS + ANSWER_M
  * Work with one device behind a gateway the way `withModbus` does with one on
  * the network. Requests to other devices may come in between.
  */
-export async function withC30<T>(gateway: Gateway, meter: Meter, fn: (unit: ModbusUnit) => Promise<T>): Promise<T> {
+export async function withC30<T>(
+  gateway: Gateway,
+  meter: DeviceAddress & { id: number | null },
+  fn: (unit: ModbusUnit) => Promise<T>,
+): Promise<T> {
   const request = async (r: Pick<NewRequest, "kind" | "fc" | "start" | "quantity" | "words">): Promise<string> => {
     const { ids } = await enqueue([{ ...r, gatewayId: gateway.id, meterId: meter.id, slave: busAddress(meter) }]);
     const [row] = await ended(ids);

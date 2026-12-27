@@ -17,6 +17,7 @@ import {
   sites,
 } from "@db/schema";
 import type { Gateway } from "@db/schema";
+import { modelName } from "@contracts/profiles";
 import { INVALID_UID, isGatewayUid } from "@contracts/topics";
 import { DOWNLOAD_TTL_MIN, newDownloadToken } from "../orgs/export";
 import { deletionDueAt, DELETION_GRACE_DAYS } from "../orgs/purge";
@@ -372,7 +373,7 @@ export const orgsRouter = createRouter({
     if (meter.host !== null) await moveToOrg(meter, input.orgId);
     else await getDb().update(meters).set({ orgId: input.orgId }).where(eq(meters.id, meter.id));
     clearMeterCache();
-    Object.assign(ctx.audit, { note: `${meter.name} (${meter.model})`, orgId: input.orgId });
+    Object.assign(ctx.audit, { note: `${meter.name} (${modelName(meter.model)})`, orgId: input.orgId });
     return { ok: true };
   }),
 

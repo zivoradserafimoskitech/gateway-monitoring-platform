@@ -6,14 +6,13 @@
 // decided on 40 kW wrote it after the zero and before the lock, and the lock
 // kept it there. Now the zero is the one thing the lock lets through.
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 import { getDb } from "../queries/connection";
 import { commands, meters } from "@db/schema";
 import type { Meter } from "@db/schema";
 import { limitChannel, powerChannel, standstillWrites, LIMIT_KEY, type RegisterWrite } from "../ems/power";
-import { recordStop } from "../ems/state";
-import { ControlError, controllableForModel, executeAndLog, REMOVING, type ControllableMap } from "./execute";
-
-export { REMOVING };
+import { recordRest, recordStop } from "../ems/state";
+import { ControlError, controllableForModel, executeAndLog, LETTING_GO, type ControllableMap } from "./execute";
 
 export interface StopResult {
   /** Every setpoint that sets power has been confirmed at zero. */
@@ -58,13 +57,11 @@ export async function releaseStop(meterId: number): Promise<void> {
     .where(eq(meters.id, meterId));
 }
 
-/** The registers in which the platform has left something other than rest. */
-async function notAtRest(meterId: number, map: ControllableMap): Promise<RegisterWrite[]> {
-  const limit = limitChannel(map);
-  const rest = [...(powerChannel(map)?.writes(0) ?? []), ...(limit ? [{ key: LIMIT_KEY, value: limit.maxPct }] : [])];
+/** Which of these registers does not hold, as far as the platform knows, the
+ *  value it should. One that nobody has written to is somebody else's business. */
+async function leftOtherwise(meterId: number, wanted: RegisterWrite[]): Promise<RegisterWrite[]> {
   const left: RegisterWrite[] = [];
-  for (const w of rest) {
-    // A register nobody has written to is somebody else's business.
+  for (const w of wanted) {
     const [last] = await getDb()
       .select({ value: commands.controlValue, status: commands.status })
       .from(commands)
@@ -76,40 +73,85 @@ async function notAtRest(meterId: number, map: ControllableMap): Promise<Registe
   return left;
 }
 
+/** No power, and no limit. */
+function restWrites(map: ControllableMap): RegisterWrite[] {
+  const limit = limitChannel(map);
+  return [...(powerChannel(map)?.writes(0) ?? []), ...(limit ? [{ key: LIMIT_KEY, value: limit.maxPct }] : [])];
+}
+
 /**
- * Before devices are deleted: a battery that was told to discharge would go on
- * doing it with nobody left to stop it. Each one that the platform has set
- * going is locked, so that nothing sets it going again, and brought back to no
- * power and no limit. Returns what was not confirmed. The lock stays.
+ * Brings the devices that the platform has set going back to rest, and locks
+ * them, so that nothing sets them going again. The lock stays. Returns what was
+ * not confirmed.
  */
 export async function bringToRest(devices: Meter[], userId: number | null): Promise<string[]> {
   const failed: string[] = [];
   await Promise.all(
     devices.map(async (meter) => {
-      const writes = await notAtRest(meter.id, await controllableForModel(meter.model));
+      const writes = await leftOtherwise(meter.id, restWrites(await controllableForModel(meter.model)));
       if (writes.length === 0) return;
       // Not over an emergency stop, which may have been pressed just now.
       await getDb()
         .update(meters)
-        .set({ controlLockedAt: new Date(), controlLockedBy: userId, controlLockReason: REMOVING })
-        .where(and(eq(meters.id, meter.id), or(isNull(meters.controlLockedAt), eq(meters.controlLockReason, REMOVING))));
+        .set({ controlLockedAt: new Date(), controlLockedBy: userId, controlLockReason: LETTING_GO })
+        .where(and(eq(meters.id, meter.id), or(isNull(meters.controlLockedAt), eq(meters.controlLockReason, LETTING_GO))));
+      const problems: string[] = [];
       for (const w of writes) {
         try {
-          const res = await executeAndLog(meter, w.key, w.value, userId, { removing: true });
-          if (res.status !== "ok") failed.push(`${meter.name} (${res.detail})`);
+          const res = await executeAndLog(meter, w.key, w.value, userId, { origin: "release", lettingGo: true });
+          if (res.status !== "ok") problems.push(`${meter.name} (${res.detail})`);
         } catch (err) {
-          failed.push(`${meter.name} (${err instanceof Error ? err.message : String(err)})`);
+          problems.push(`${meter.name} (${err instanceof Error ? err.message : String(err)})`);
         }
       }
+      await recordRest(meter.id, problems.length === 0);
+      failed.push(...problems);
     }),
   );
   return failed;
 }
 
-/** They are not deleted after all. */
-export async function keepAfterAll(ids: number[]): Promise<void> {
-  await getDb()
-    .update(meters)
-    .set({ controlLockedAt: null, controlLockedBy: null, controlLockReason: null })
-    .where(and(inArray(meters.id, ids), eq(meters.controlLockReason, REMOVING)));
+/** Stopped by a person, not by us. */
+export const underStop = (meter: Meter): boolean => meter.controlLockedAt !== null && meter.controlLockReason !== LETTING_GO;
+
+/** Devices under an emergency stop that have not confirmed the zero. */
+async function notStopped(devices: Meter[]): Promise<string[]> {
+  const left = await Promise.all(
+    devices.map(async (d) => (await leftOtherwise(d.id, standstillWrites(await controllableForModel(d.model)))).length > 0),
+  );
+  return devices.filter((_, i) => left[i]).map((d) => `${d.name} (its emergency stop was not confirmed)`);
+}
+
+/**
+ * For every change after which the platform cannot command these devices the
+ * way it did: they are deleted, their address or their profile changes, or the
+ * profile stops allowing it. A battery that was told to discharge would go on
+ * doing so with nobody left to stop it, so it is brought to rest first, and
+ * stays there until the change is made. One under an emergency stop is not
+ * touched, and remains stopped.
+ */
+export async function withDevicesAtRest<T>(
+  devices: Meter[],
+  { userId, force = false }: { userId: number | null; /** Also when a device did not confirm it. */ force?: boolean },
+  change: () => Promise<T>,
+): Promise<T> {
+  const running = devices.filter((d) => !underStop(d));
+  try {
+    const unconfirmed = [...(await bringToRest(running, userId)), ...(await notStopped(devices.filter(underStop)))];
+    if (unconfirmed.length > 0 && !force) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: `Not confirmed at rest: ${unconfirmed.join("; ")}. A device that is still running could no longer be stopped from here.`,
+      });
+    }
+    return await change();
+  } finally {
+    const ids = running.map((d) => d.id);
+    if (ids.length > 0) {
+      await getDb()
+        .update(meters)
+        .set({ controlLockedAt: null, controlLockedBy: null, controlLockReason: null })
+        .where(and(inArray(meters.id, ids), eq(meters.controlLockReason, LETTING_GO)));
+    }
+  }
 }

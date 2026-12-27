@@ -26,7 +26,7 @@ Three ingestion paths — pick per device reachability:
 |---|---|---|
 | **G30** (MQTT JSON) | gateway publishes parsed JSON | Gateways page → New gateway: **uid** (must match the gateway's published uid), name, model `G30`, assign site. Configure the gateway to mqtts://your-host:8883 with the pinned CA (`docs/tls.md`). |
 | **C30** (transparent Modbus RTU) | RS-485 meters/inverters behind the gateway | Same, model `C30`, transport `transparent`. Raw RTU frames ride `d2g/{uid}` up / `g2d/{uid}` down. |
-| **Direct TCP** (no gateway) | inverter/BESS with LAN dongle, port 502 reachable | Skip gateway creation — the Modbus TCP poller talks to the device directly. |
+| **Direct TCP** (no gateway) | inverter/BESS with LAN dongle, port 502 reachable | Skip gateway creation — the Modbus TCP poller talks to the device directly. An address that leads back to the platform's own server is refused; `MODBUS_TCP_DENY` and `MODBUS_TCP_ALLOW` in `.env` say what else is. |
 
 **Broker account.** The broker refuses anonymous clients, and an account may
 only publish under its own UID and read its own commands
@@ -64,7 +64,10 @@ Devices page → New device:
    profile supplies the register map, protocol (rtu/tcp), fault-code table
    and any controllable whitelist. Wrong model = garbage values; verify the
    map against the vendor doc (profile `source` field tells you the
-   provenance: vendor / community / template).
+   provenance: vendor / community / template). The library is shared by every
+   organization and only a platform administrator changes it. When a map does
+   not fit, make a copy (Settings → Device profiles → Make a copy), verify the
+   copy with one device, and only then move the others to it.
 2. **Attachment** — either a gateway + Modbus **unit id / bus address**
    (C30: RS-485 slave address; ESMU strings: unit id = string no. + 1 per
    the profile notes), or **host/port** for direct TCP (poller). Set
@@ -72,14 +75,22 @@ Devices page → New device:
    sockets at 30 s).
 3. Save. TCP devices are picked up by the poller supervisor within 30 s.
 
-### Test connection (direct TCP)
+### Test connection
 
 Devices page → device form → **Test connection**
-(`meters.testConnection` → `api/poller/test-connection.ts`): opens a TCP
-connection and reads a probe register with the selected profile's map. Use
-it before leaving the site — it catches wrong host/port, unit id and
-base-address assumptions (e.g. SunSpec 40000 vs 50000 block; see the
-profile notes).
+(`meters.testConnection` → `api/poller/test-connection.ts`): reads the first
+block of registers of the selected profile from the device, over the network or
+through its C30. Use it before leaving the site — it catches wrong host/port,
+unit id and base-address assumptions (e.g. SunSpec 40000 vs 50000 block; see
+the profile notes). A G30 reads its devices by itself and cannot be asked: the
+test then says whether the gateway is connected.
+
+### Changing or removing a device
+
+The device page has **Edit** and **Delete**. A device that the platform has set
+going is brought to rest before its address or its profile changes, or it is
+deleted. When it does not confirm that, you are asked once more: go on only if
+it is really gone, or switched off on site.
 
 ## 4. Verify telemetry
 
@@ -107,18 +118,18 @@ unhealthy — treat those as page-worthy.
 
 ## 6. Users & roles
 
-Settings → Users (admin only). Roles:
+Administration → People (admin only). Roles:
 
 | Role | Can |
 |---|---|
-| `admin` | everything: users, API keys, profiles, control, alarm rules |
-| `operator` | operate sites: acknowledge alarms, **execute control setpoints**, register devices |
-| `viewer` | read-only dashboards/reports/alarms |
+| `viewer` | look at dashboards, reports and alarms |
+| `operator` | also handle alarms, maintenance windows and suppressions, and **give commands** |
+| `engineer` | also set up sites, gateways, devices, profiles, alarm rules, limits, schedules and reports |
+| `admin` | also decide about people, API keys, webhooks, exports and the record of actions |
 
-Create one admin, then named operator/viewer accounts — shared logins
-defeat the per-user audit trail (every control attempt is logged with
-userId in `commands`). For external integrations create **API keys**
-(Settings → API keys, shown once) and use the REST v1 API
+Create one admin, then an account for each person — shared logins defeat the
+record of who did what. For external integrations create **API keys**
+(Administration → Other systems, shown once) and use the REST v1 API
 (`docs/api-v1.md`).
 
 ## 7. Control readiness (optional)

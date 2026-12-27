@@ -1,10 +1,9 @@
-// Wave 8: compact device-profile table — replaces the old ProfileCard dump
-// (35 cards × always-expanded register maps = thousands of DOM rows). One row
-// per profile; the register-map editor renders lazily inside a single
-// expandable row (accordion, one open at a time). Save/Export/Verify reuse
-// the exact same tRPC calls as the old ProfileCard.
+// Wave 8: compact device-profile table, one row per profile; the register-map
+// editor renders lazily inside a single expandable row (one open at a time).
+// Profiles of the shared library are changed by platform administrators only:
+// everybody else makes a copy of their own.
 import { useMemo, useState } from "react";
-import { trpc } from "@/providers/trpc";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { downloadFile } from "@/lib/csv";
 import { useI18n } from "@/i18n";
@@ -26,11 +25,13 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Card, CardContent } from "@/components/ui/card";
-import { ChevronDown, ChevronRight, Download, Save, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Download, Search } from "lucide-react";
 import { toast } from "sonner";
 import { DeviceTypeBadge } from "@/components/shared";
 import { ConfirmButton } from "@/components/ConfirmButton";
+import { CopyProfileDialog } from "@/components/CopyProfileDialog";
 import { ProfileVerifyWizard } from "@/components/ProfileVerifyWizard";
+import { RegisterMapEditor } from "@/components/RegisterMapEditor";
 import { DEVICE_TYPES } from "@contracts/devices";
 import type { RegisterDef } from "@contracts/modbus";
 
@@ -41,23 +42,8 @@ type ProfileControllable = Record<
   { address: number; fc?: 6 | 16; min: number; max: number; scale?: number; unit?: string; description?: string }
 >;
 
-type VerificationStatus = "draft" | "bench_verified" | "field_verified";
-
-export interface ProfileRowData {
-  id: number;
-  model: string;
-  label: string;
-  brand: string | null;
-  deviceType: string;
-  protocol: string;
-  source: string;
-  verificationStatus: VerificationStatus;
-  allowUnverifiedControl: boolean;
-  dischargePositive: boolean | null;
-  controllable: unknown;
-  registerMap: unknown;
-  needsSignTest: boolean;
-}
+export type ProfileRowData = Outputs["profiles"]["list"][number];
+type VerificationStatus = ProfileRowData["verificationStatus"];
 
 // Wave 5 / T1: verification status badge — draft profiles block control
 // writes. Shared with any other profile surface (exported per wave-8 spec).
@@ -89,6 +75,7 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
   const [typeFilter, setTypeFilter] = useState("all");
   const [verificationFilter, setVerificationFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
+  const [ownerFilter, setOwnerFilter] = useState("all");
   // Accordion single mode — at most one register-map editor mounted at a time.
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
@@ -114,13 +101,14 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
       if (typeFilter !== "all" && p.deviceType !== typeFilter) return false;
       if (verificationFilter !== "all" && p.verificationStatus !== verificationFilter) return false;
       if (sourceFilter !== "all" && p.source !== sourceFilter) return false;
+      if (ownerFilter !== "all" && p.own !== (ownerFilter === "own")) return false;
       if (q) {
-        const hay = `${p.model} ${p.brand ?? ""} ${p.label}`.toLowerCase();
+        const hay = `${p.name} ${p.brand ?? ""} ${p.label} ${p.orgName ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [profiles, search, typeFilter, verificationFilter, sourceFilter]);
+  }, [profiles, search, typeFilter, verificationFilter, sourceFilter, ownerFilter]);
 
   const deviceTypeLabels: Record<string, string> = {
     meter: t.devices.meter,
@@ -206,6 +194,16 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
             <SelectItem value="template">template</SelectItem>
           </SelectContent>
         </Select>
+        <Select value={ownerFilter} onValueChange={setOwnerFilter}>
+          <SelectTrigger className="w-44" aria-label={t.settings.filterOwner}>
+            <SelectValue placeholder={t.settings.filterOwner} />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{t.settings.allOwners}</SelectItem>
+            <SelectItem value="shared">{t.settings.sharedLibrary}</SelectItem>
+            <SelectItem value="own">{t.settings.ownProfiles}</SelectItem>
+          </SelectContent>
+        </Select>
         <span className="text-xs text-muted-foreground">{showingOf}</span>
       </div>
 
@@ -221,6 +219,7 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
                 <TableHead>{t.settings.colVerification}</TableHead>
                 <TableHead className="w-20 text-right">{t.settings.colRegisters}</TableHead>
                 <TableHead className="w-20 text-right">{t.settings.colControl}</TableHead>
+                <TableHead className="w-20 text-right">{t.settings.colDevices}</TableHead>
                 <TableHead className="w-56 text-right">{t.settings.colActions}</TableHead>
               </TableRow>
             </TableHeader>
@@ -231,11 +230,12 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
                   profile={p}
                   expanded={expandedId === p.id}
                   onToggle={() => setExpandedId((cur) => (cur === p.id ? null : p.id))}
+                  onCopied={setExpandedId}
                 />
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={9} className="py-8 text-center text-sm text-muted-foreground">
                     {t.settings.noProfilesMatch}
                   </TableCell>
                 </TableRow>
@@ -252,10 +252,12 @@ function ProfileTableRow({
   profile: p,
   expanded,
   onToggle,
+  onCopied,
 }: {
   profile: ProfileRowData;
   expanded: boolean;
   onToggle: () => void;
+  onCopied: (id: number) => void;
 }) {
   const { t } = useI18n();
   const controllable = (p.controllable ?? null) as ProfileControllable | null;
@@ -272,11 +274,9 @@ function ProfileTableRow({
     onError: (e) => toast.error(e.message),
   });
 
-  // §8: profiles.remove existed (added for the probe) but nothing called it,
-  // so a profile imported by mistake stayed in the model picker forever. The
-  // server refuses while any device still uses the model, so the only failure
-  // mode here is a message, never an orphaned device.
-  const { canConfigure } = useAccess();
+  const { canConfigure, wholePlatform } = useAccess();
+  const mayChange = canConfigure && p.mayChange;
+  const [copying, setCopying] = useState(false);
   const utils = trpc.useUtils();
   const removeProfile = trpc.profiles.remove.useMutation({
     onSuccess: () => {
@@ -292,7 +292,12 @@ function ProfileTableRow({
         <TableCell>
           <div className="text-sm font-medium">
             {p.brand ? `${p.brand} ` : ""}
-            {p.model}
+            {p.name}
+            {p.own && (
+              <span className="ml-1.5 whitespace-nowrap rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                {(wholePlatform && p.orgName) || t.devices.ownProfile}
+              </span>
+            )}
           </div>
           <div className="text-xs text-muted-foreground">{p.label}</div>
         </TableCell>
@@ -335,12 +340,14 @@ function ProfileTableRow({
         <TableCell className="text-right font-mono text-sm">
           {ctrlCount > 0 ? ctrlCount : t.settings.controlNone}
         </TableCell>
+        <TableCell className="text-right font-mono text-sm">{p.devices || "—"}</TableCell>
         <TableCell className="text-right">
           <div className="flex items-center justify-end gap-1">
             {/* Wave 5 / T3: guided bench verification turns draft → bench_verified */}
-            {canConfigure ? <ProfileVerifyWizard
+            {mayChange ? <ProfileVerifyWizard
               id={p.id}
               model={p.model}
+              name={p.name}
               label={p.label}
               verificationStatus={p.verificationStatus}
               allowUnverifiedControl={p.allowUnverifiedControl}
@@ -360,10 +367,15 @@ function ProfileTableRow({
               <Download className="h-4 w-4" />
             </Button>
             {canConfigure && (
+              <Button variant="ghost" size="sm" onClick={() => setCopying(true)} aria-label={`${t.settings.copyProfile}: ${p.name}`} title={t.settings.copyProfile}>
+                <Copy className="h-4 w-4" />
+              </Button>
+            )}
+            {mayChange && (
               <ConfirmButton
-                title={`${t.settings.removeProfile}: ${p.model}`}
+                title={`${t.settings.removeProfile}: ${p.name}`}
                 description={t.settings.removeProfileHint}
-                disabled={removeProfile.isPending}
+                disabled={removeProfile.isPending || p.devices > 0}
                 onConfirm={() => removeProfile.mutate({ id: p.id })}
               />
             )}
@@ -381,125 +393,12 @@ function ProfileTableRow({
       </TableRow>
       {expanded && (
         <TableRow>
-          <TableCell colSpan={8} className="bg-muted/40 p-4">
-            <RegisterMapEditor id={p.id} initialMap={registerMap} />
+          <TableCell colSpan={9} className="bg-muted/40 p-4">
+            <RegisterMapEditor profile={p} onCopy={() => setCopying(true)} />
           </TableCell>
         </TableRow>
       )}
+      {copying && <CopyProfileDialog profile={p} onClose={() => setCopying(false)} onCopied={onCopied} />}
     </>
-  );
-}
-
-// The register-map editor — the old ProfileCard body (same patch logic, same
-// profiles.updateMap call) mounted ONLY while its row is expanded.
-function RegisterMapEditor({ id, initialMap }: { id: number; initialMap: RegisterDef[] }) {
-  const { t } = useI18n();
-  const { canConfigure } = useAccess();
-  const utils = trpc.useUtils();
-  const [map, setMap] = useState<RegisterDef[]>(initialMap);
-  // Reset the draft when a different profile's map arrives. React's documented
-  // way to do this is to adjust state during render, not in an effect: an
-  // effect renders the stale map first and then immediately re-renders.
-  const [syncedMap, setSyncedMap] = useState<RegisterDef[]>(initialMap);
-  if (initialMap !== syncedMap) {
-    setSyncedMap(initialMap);
-    setMap(initialMap);
-  }
-
-  const save = trpc.profiles.updateMap.useMutation({
-    onSuccess: () => {
-      utils.profiles.list.invalidate();
-      toast.success(t.settings.mapSaved);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-
-  const patch = (idx: number, partial: Partial<RegisterDef>) => {
-    setMap((m) => m.map((r, i) => (i === idx ? { ...r, ...partial } : r)));
-  };
-
-  return (
-    <div className="space-y-3">
-      <div className={canConfigure ? "flex justify-end" : "hidden"}>
-        <Button
-          size="sm"
-          className="gap-2"
-          disabled={save.isPending}
-          onClick={() => save.mutate({ id, registerMap: map })}
-        >
-          <Save className="h-4 w-4" /> {t.settings.saveMap}
-        </Button>
-      </div>
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>{t.settings.field}</TableHead>
-            <TableHead className="w-28">{t.settings.register}</TableHead>
-            <TableHead className="w-24">{t.settings.functionCode}</TableHead>
-            <TableHead className="w-32">{t.settings.type}</TableHead>
-            <TableHead className="w-28">{t.settings.scale}</TableHead>
-            <TableHead className="w-20">{t.settings.unit}</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {map.map((r, i) => (
-            <TableRow key={r.key}>
-              <TableCell className="text-sm">
-                {r.label} <span className="ml-1 font-mono text-xs text-muted-foreground">({r.key})</span>
-              </TableCell>
-              <TableCell>
-                <Input
-                  type="number"
-                  className="h-8 font-mono"
-                  value={r.address}
-                  onChange={(e) => patch(i, { address: Number(e.target.value) })}
-                />
-              </TableCell>
-              <TableCell>
-                <Select
-                  value={String(r.functionCode)}
-                  onValueChange={(v) => patch(i, { functionCode: Number(v) as 3 | 4 })}
-                >
-                  <SelectTrigger className="h-8">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="4">04</SelectItem>
-                    <SelectItem value="3">03</SelectItem>
-                  </SelectContent>
-                </Select>
-              </TableCell>
-              <TableCell>
-                <Select
-                  value={r.type}
-                  onValueChange={(v) => patch(i, { type: v as RegisterDef["type"] })}
-                >
-                  <SelectTrigger className="h-8">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {(["float32", "u32", "i32", "u16", "i16"] as const).map((tp) => (
-                      <SelectItem key={tp} value={tp}>
-                        {tp}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </TableCell>
-              <TableCell>
-                <Input
-                  type="number"
-                  step="any"
-                  className="h-8 font-mono"
-                  value={r.scale}
-                  onChange={(e) => patch(i, { scale: Number(e.target.value) })}
-                />
-              </TableCell>
-              <TableCell className="text-sm text-muted-foreground">{r.unit}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </div>
   );
 }

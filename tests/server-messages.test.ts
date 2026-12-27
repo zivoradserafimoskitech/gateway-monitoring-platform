@@ -17,7 +17,7 @@ const sources = ["api", "contracts"].flatMap((dir) =>
 
 /** Thrown for a person to read. OidcError is for the log: the sign-in screen
  *  only says that it did not work. */
-const FOR_PEOPLE = new Set(["TRPCError", "ControlError", "NoLinkError", "BlockedEgressError"]);
+const FOR_PEOPLE = new Set(["TRPCError", "ControlError", "NoLinkError", "BlockedEgressError", "DeviceHostError"]);
 
 const named = new Map(sources.flatMap((s) => [...s.text.matchAll(/^(?:export )?const ([A-Z_]+) = "((?:[^"\\]|\\.)*)";/gm)]).map((m) => [m[1], m[2]]));
 
