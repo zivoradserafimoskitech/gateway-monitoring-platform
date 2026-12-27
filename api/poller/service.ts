@@ -225,6 +225,7 @@ export function getPollerStatus() {
     running: started,
     devices: [...tasks.values()].map((t) => ({
       id: t.device.id,
+      orgId: t.device.orgId,
       name: t.device.name,
       host: t.device.host,
       port: t.device.port ?? 502,

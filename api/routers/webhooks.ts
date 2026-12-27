@@ -13,7 +13,9 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { createRouter, admin } from "../middleware";
 import { getDb } from "../queries/connection";
+import { thisSecond } from "../queries/time";
 import { webhookDeliveries, webhookSubscriptions } from "@db/schema";
+import { webhooks } from "../webhooks/dispatch";
 import { newSecret } from "../webhooks/sign";
 import { WEBHOOK_EVENTS } from "@contracts/webhook-events";
 import { parseEgressUrl, BlockedEgressError } from "../lib/egress";
@@ -178,8 +180,9 @@ export const webhooksRouter = createRouter({
     if (rows.length === 0) return { requeued: 0 };
     await db
       .update(webhookDeliveries)
-      .set({ status: "pending", attempts: 0, nextAttemptAt: new Date(), lastError: null })
+      .set({ status: "pending", attempts: 0, nextAttemptAt: thisSecond(), lastError: null })
       .where(inArray(webhookDeliveries.id, rows.map((r) => r.id)));
+    webhooks.soon();
     return { requeued: rows.length };
   }),
 });

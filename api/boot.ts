@@ -8,8 +8,9 @@ import { clientAddress, socketAddress } from "./lib/request";
 import { env } from "./lib/env";
 import { startMqttService, getMqttStatus } from "./mqtt/service";
 import { startPollerService } from "./poller/service";
-import { startEscalationLoop } from "./alarms/notify";
+import { startMessageLoop } from "./alarms/deliver";
 import { startOfflineLoop } from "./alarms/offline";
+import { startAlarmSweep } from "./alarms/sweep";
 import { databaseAnswers, metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
 import { deviceNetworks } from "./lib/device-host";
 import { standDown } from "./lib/leader";
@@ -55,7 +56,7 @@ await startLoop("mqtt", startMqttService);
 // Direct-connected inverters / BESS. No-op when no device has a host/port.
 await startLoop("poller", startPollerService);
 await startLoop("offline-devices", startOfflineLoop);
-await startLoop("alarm-escalation", startEscalationLoop); // v7/C2
+await startLoop("alarm-sweep", startAlarmSweep);
 await startLoop("lost-commands", async () => (await import("./control/execute")).startLostCommandLoop());
 // v7/C5: retention + downsampling (MySQL store only — TimescaleDB uses native
 // continuous aggregates + retention policies).
@@ -63,14 +64,16 @@ if ((process.env.TELEMETRY_STORE || (process.env.TIMESCALE_URL ? "timescale" : "
   await startLoop("retention", async () => (await import("./telemetry/rollup")).startRetentionLoop());
 }
 await startLoop("watchdog", startWatchdogLoop); // v7/C9
+// Messages to people and events for other systems: every replica works on both
+// queues, and claims what it sends (api/lib/outbox.ts).
+await startLoop("alarm-messages", startMessageLoop);
+await startLoop("webhooks", async () => (await import("./webhooks/dispatch")).startWebhookLoop());
 // The loops below hold a database lease each (api/lib/leader.ts), so exactly
 // one replica acts: two EMS controllers would fight over a setpoint, two
-// webhook queues would deliver everything twice, two export builders would
-// publish a truncated archive.
+// export builders would publish a truncated archive.
 await startLoop("ems", async () => (await import("./ems/controller")).startEmsLoop()); // v8/D1
 await startLoop("reports", async () => (await import("./reports/scheduler")).startReportLoop()); // v8/D3
 await startLoop("ota", async () => (await import("./ota/manager")).startOtaLoop()); // v8/D5
-await startLoop("webhooks", async () => (await import("./webhooks/dispatch")).startWebhookLoop()); // §9.15
 await startLoop("exports", async () => (await import("./orgs/export")).startExportLoop()); // §9.14
 await startLoop("org-deletion", async () => (await import("./orgs/purge")).startDeletionLoop()); // §9.14
 await startLoop("battery-health", async () => (await import("./ems/soh-tracker")).startSohLoop()); // §9.5

@@ -6,6 +6,7 @@ import {
   applyRota,
   onDutyChannelIds,
   shiftCovers,
+  whoIsTold,
   type ShiftRow,
   type SuppressionRow,
 } from "../contracts/oncall";
@@ -181,5 +182,36 @@ describe("applyRota", () => {
 
   it("does not report a gap when there was nothing to notify anyway", () => {
     expect(applyRota([], new Set<number>())).toEqual({ channels: [], gap: false });
+  });
+});
+
+describe("whoIsTold", () => {
+  const channel = (id: number, orgId: number | null) => ({ id, orgId });
+  const shift = (channelId: number, orgId: number | null, over: Partial<ShiftRow> = {}) => ({
+    channelId,
+    orgId,
+    dayOfWeekMask: 127,
+    startMin: 0,
+    endMin: 0,
+    timezone: "UTC",
+    enabled: true,
+    ...over,
+  });
+  const NOON = D("2026-03-10T12:00:00Z");
+  const night = { startMin: 1320, endMin: 360 };
+
+  it("keeps the rota of each owner apart", () => {
+    const channels = [channel(1, 7), channel(2, 7), channel(3, null), channel(4, null)];
+    // The platform's shift says nothing about who is on duty at organisation 7.
+    expect(whoIsTold(channels, [shift(4, null)], NOON)).toEqual({ channels: [channels[0], channels[1], channels[3]], gaps: [] });
+    expect(whoIsTold(channels, [shift(2, 7)], NOON)).toEqual({ channels: [channels[1], channels[2], channels[3]], gaps: [] });
+    // Nor does one of theirs for a channel that is not theirs.
+    expect(whoIsTold(channels, [shift(3, 7)], NOON).gaps).toEqual([7]);
+  });
+
+  it("tells all channels of an owner with nobody on duty, and says whose they are", () => {
+    const channels = [channel(1, 7), channel(2, 7), channel(3, null)];
+    expect(whoIsTold(channels, [shift(1, 7, night), shift(3, null)], NOON)).toEqual({ channels, gaps: [7] });
+    expect(whoIsTold([], [shift(1, 7, night)], NOON)).toEqual({ channels: [], gaps: [] });
   });
 });

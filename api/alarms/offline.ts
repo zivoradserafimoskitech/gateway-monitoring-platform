@@ -8,10 +8,12 @@
 // Behind a gateway that has gone silent nothing is known about the devices.
 // People are told about the gateway, once, and about a device only when its
 // gateway goes on reporting without it.
+import { deviceOfflineText, gatewayOfflineText } from "@contracts/alarm-texts";
 import { and, count, eq, exists, inArray, isNotNull, lt, max, not, or, sql } from "drizzle-orm";
 import { alarms, gateways, meters } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { guarded } from "../lib/error-reporting";
+import { maintenanceAt } from "./quiet";
 import { closeAlarms, openAlarm } from "./system";
 
 export const MIN_OFFLINE_AFTER_MS = 120_000;
@@ -48,8 +50,8 @@ export async function offlineSweep(listening: Listening, now = Date.now()): Prom
 
   // What reports again. First, as the devices of a gateway that has returned
   // are given their time from here on.
-  await closeAlarms("meterOffline", exists(db.select({ one: sql`1` }).from(meters).where(and(eq(meters.id, alarms.meterId), eq(meters.status, "online")))));
-  await closeAlarms("gatewayOffline", exists(db.select({ one: sql`1` }).from(gateways).where(and(eq(gateways.id, alarms.gatewayId), eq(gateways.status, "online")))));
+  await closeAlarms(and(eq(alarms.metric, "meterOffline"), eq(meters.status, "online")));
+  await closeAlarms(and(eq(alarms.metric, "gatewayOffline"), eq(gateways.status, "online")));
   if (heard.length === 0) return;
 
   // An alarm for this very silence, whatever became of it since: one that a
@@ -107,17 +109,20 @@ export async function offlineSweep(listening: Listening, now = Date.now()): Prom
   }
 
   const lostGateways = await db
-    .select({ id: gateways.id, uid: gateways.uid, name: gateways.name, devices: count(meters.id) })
+    .select({ id: gateways.id, uid: gateways.uid, name: gateways.name, orgId: gateways.orgId, siteId: gateways.siteId, devices: count(meters.id) })
     .from(gateways)
     .leftJoin(meters, eq(meters.gatewayId, gateways.id))
     .where(and(eq(gateways.status, "offline"), inArray(gateways.transport, heardGateways), isNotNull(gateways.lastSeenAt), not(gatewayReported)))
-    .groupBy(gateways.id, gateways.uid, gateways.name);
+    .groupBy(gateways.id, gateways.uid, gateways.name, gateways.orgId, gateways.siteId);
   for (const { devices, ...g } of lostGateways) {
+    // Switched off for planned work. If it is not back by the end of it, the
+    // next look finds it again.
+    if (await maintenanceAt(g, now)) continue;
     await openAlarm({
       gatewayId: g.id,
       metric: "gatewayOffline",
       severity: "critical",
-      message: `Gateway ${g.name} (${g.uid}) stopped reporting${devices > 0 ? `, and its ${devices} device${devices === 1 ? "" : "s"} with it` : ""}`,
+      message: gatewayOfflineText(g.name, g.uid, devices),
     });
   }
 
@@ -125,6 +130,8 @@ export async function offlineSweep(listening: Listening, now = Date.now()): Prom
     .select({
       id: meters.id,
       name: meters.name,
+      orgId: meters.orgId,
+      siteId: sql<number | null>`coalesce(${meters.siteId}, ${gateways.siteId})`,
       gatewayId: meters.gatewayId,
       transport: gateways.transport,
       lastSeenAt: meters.lastSeenAt,
@@ -148,12 +155,13 @@ export async function offlineSweep(listening: Listening, now = Date.now()): Prom
     const from = Math.max(heardFrom(m.transport, m.lastSeenAt), ms(m.gatewayBackAt));
     const until = m.transport === "tcp" ? now : ms(m.gatewaySeenAt);
     if (until - from <= offlineThresholdMs(m.pollIntervalSec)) continue;
+    if (await maintenanceAt(m, now)) continue;
     await openAlarm({
       meterId: m.id,
       gatewayId: m.gatewayId,
       metric: "meterOffline",
       severity: "warning",
-      message: `Device ${m.name} stopped reporting`,
+      message: deviceOfflineText(m.name),
     });
   }
 }

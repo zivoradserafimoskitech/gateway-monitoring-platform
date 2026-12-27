@@ -8,7 +8,7 @@ import type { OidcProvider, User } from "@db/schema";
 import type { TrpcContext } from "../context";
 import { NO_PASSWORD } from "../lib/auth";
 import { decryptSecret } from "../lib/totp";
-import { assertEgressAllowed } from "../lib/egress";
+import { request, type Outgoing } from "../lib/egress";
 import {
   buildAuthUrl,
   decideLogin,
@@ -42,15 +42,22 @@ export function invalidateJwksCache(): void {
   jwksCache.clear();
 }
 
+/** Ask the identity provider, under the same guard as every other address that
+ *  people enter. */
+async function fromProvider<T>(what: string, url: string, asked: Outgoing): Promise<T> {
+  const res = await request(url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 256 * 1024, ...asked });
+  if (res.status < 200 || res.status >= 300) throw new OidcError(`${what} failed: HTTP ${res.status}`);
+  try {
+    return JSON.parse(res.body) as T;
+  } catch {
+    throw new OidcError(`${what} failed: the answer is not JSON`);
+  }
+}
+
 async function fetchJwks(uri: string, force = false): Promise<Jwk[]> {
   const hit = jwksCache.get(uri);
   if (hit && Date.now() - hit.at < (force ? JWKS_FORCE_MIN_AGE_MS : JWKS_TTL_MS)) return hit.keys;
-  // The same SSRF guard as every other outbound target: an IdP URL is
-  // configuration, and configuration gets edited.
-  await assertEgressAllowed(uri);
-  const res = await fetch(uri, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!res.ok) throw new OidcError(`JWKS fetch failed: HTTP ${res.status}`);
-  const body = (await res.json()) as { keys?: Jwk[] };
+  const body = await fromProvider<{ keys?: Jwk[] }>("JWKS fetch", uri, { method: "GET" });
   if (!Array.isArray(body.keys) || body.keys.length === 0) throw new OidcError("JWKS contains no keys");
   jwksCache.set(uri, { at: Date.now(), keys: body.keys });
   return body.keys;
@@ -181,7 +188,6 @@ async function personVouchedFor(
   seen: { email: string },
 ): Promise<User> {
   const db = getDb();
-  await assertEgressAllowed(provider.tokenEndpoint);
   const body = new URLSearchParams({
     grant_type: "authorization_code",
     code,
@@ -197,14 +203,7 @@ async function personVouchedFor(
     const secret = decryptSecret(provider.clientSecretEnc);
     headers.authorization = `Basic ${Buffer.from(`${provider.clientId}:${secret}`).toString("base64")}`;
   }
-  const res = await fetch(provider.tokenEndpoint, {
-    method: "POST",
-    headers,
-    body,
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new OidcError(`token exchange failed: HTTP ${res.status}`);
-  const tokens = (await res.json()) as { id_token?: string };
+  const tokens = await fromProvider<{ id_token?: string }>("token exchange", provider.tokenEndpoint, { headers, body: body.toString() });
   if (!tokens.id_token) throw new OidcError("the identity provider returned no id_token");
 
   let jwks = await fetchJwks(provider.jwksUri);

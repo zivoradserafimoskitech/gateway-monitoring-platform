@@ -9,15 +9,18 @@
 // emitter is worse than leaving it out — an integrator who subscribes to it
 // will conclude the condition never happened.
 export const WEBHOOK_EVENTS = [
-  // An alarm was raised and is live. Covers every rule kind, including the
-  // gateway-offline and frozen-register detectors.
+  // An alarm was raised, by a rule or by the platform itself (a gateway that
+  // stopped reporting, a setpoint a device does not take).
   "alarm.raised",
   // An alarm was raised but no one was paged, because a suppression was in
   // force. Published deliberately: an integration that mirrors alarm state
   // must not conclude the condition did not occur just because a human
   // decided not to be woken for it.
   "alarm.suppressed",
-  // The condition went away on its own and the alarm closed.
+  // Somebody has seen it and is looking after it.
+  "alarm.acknowledged",
+  // The alarm is closed: the condition went away, or a person closed it
+  // (`resolvedBy`: "condition" or "person").
   "alarm.resolved",
   // A setpoint was written to plant, with its outcome. This is the event an
   // auditor asks for: who changed what on the equipment, and did it take.

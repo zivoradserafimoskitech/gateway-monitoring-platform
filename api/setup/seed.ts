@@ -1,16 +1,16 @@
 // What an empty installation needs before anybody can use it: device profiles,
-// one organization, and one account that can manage the platform.
+// one organization, and one account that can manage the platform. And what every
+// new organization starts with.
 import crypto from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { DEFAULT_REGISTER_MAPS } from "@contracts/modbus";
-import { deviceProfiles, orgMemberships, orgs, users } from "@db/schema";
-import type { InsertDeviceProfile } from "@db/schema";
+import { alarmRules, deviceProfiles, orgMemberships, orgs, users } from "@db/schema";
+import type { InsertAlarmRule, InsertDeviceProfile } from "@db/schema";
 import { DEVICE_PROFILE_LIBRARY } from "@db/device-profile-library";
 import { SUNSPEC_PROFILES, type SunspecProfileEntry } from "@db/sunspec-profiles";
 import { hashPassword } from "../lib/auth";
-import type { getDb } from "../queries/connection";
+import type { Db } from "../queries/connection";
 
-type Db = ReturnType<typeof getDb>;
 
 // ─── Device profiles ─────────────────────────────────────────────────────────
 
@@ -107,11 +107,43 @@ export interface AdminSeedResult {
   generatedPassword?: string;
 }
 
+// ─── Alarm rules ─────────────────────────────────────────────────────────────
+
+/** The limits of the public grid at low voltage (EN 50160): 230 V ± 10 % and
+ *  50 Hz ± 1 %. A minute long, as a motor that starts is no reason to call. */
+export const GRID_RULES: Array<Pick<InsertAlarmRule, "name" | "metric" | "operator" | "threshold" | "severity">> = [
+  ...["L1", "L2", "L3"].flatMap((phase) => [
+    { name: `Overvoltage ${phase}`, metric: `voltage${phase}`, operator: "gt" as const, threshold: 253, severity: "warning" as const },
+    { name: `Undervoltage ${phase}`, metric: `voltage${phase}`, operator: "lt" as const, threshold: 207, severity: "warning" as const },
+  ]),
+  { name: "Frequency high", metric: "frequencyHz", operator: "gt", threshold: 50.5, severity: "info" },
+  { name: "Frequency low", metric: "frequencyHz", operator: "lt", threshold: 49.5, severity: "info" },
+];
+
+/** The rules an organization starts with, to be changed or removed by it.
+ *  Without those that the platform has for everybody: they would only call
+ *  people a second time. */
+export async function seedRules(db: Pick<Db, "select" | "insert">, orgId: number): Promise<void> {
+  const shared = await db
+    .select({ metric: alarmRules.metric, operator: alarmRules.operator })
+    .from(alarmRules)
+    .where(and(isNull(alarmRules.orgId), isNull(alarmRules.meterId), eq(alarmRules.enabled, true)));
+  const missing = GRID_RULES.filter((r) => !shared.some((s) => s.metric === r.metric && s.operator === r.operator));
+  if (missing.length > 0) await db.insert(alarmRules).values(missing.map((r) => ({ ...r, durationSec: 60, orgId })));
+}
+
+/** A new organization, with what it starts with. */
+export async function createOrg(db: Db, name: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    const [org] = await tx.insert(orgs).values({ name }).$returningId();
+    await seedRules(tx, org.id);
+    return org.id;
+  });
+}
+
 async function firstOrg(db: Db, name: string): Promise<number> {
   const have = await db.select({ id: orgs.id }).from(orgs).orderBy(orgs.id).limit(1);
-  if (have[0]) return have[0].id;
-  const ins = await db.insert(orgs).values({ name }).$returningId();
-  return ins[0].id;
+  return have[0]?.id ?? (await createOrg(db, name));
 }
 
 /**

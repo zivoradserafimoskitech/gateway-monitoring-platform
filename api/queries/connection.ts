@@ -28,6 +28,10 @@ export function createUtcPool(extra: mysql.PoolOptions = {}): mysql.Pool {
 
 let instance: ReturnType<typeof createWriteDb> | undefined;
 
+export type Db = ReturnType<typeof getDb>;
+/** What the callback of a transaction works with. */
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export function getDb() {
   if (!instance) {
     instance = createWriteDb();

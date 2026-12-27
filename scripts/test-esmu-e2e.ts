@@ -19,7 +19,7 @@ import { getDb } from "../api/queries/connection";
 import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
-import { invalidateRulesCache } from "../api/mqtt/handlers";
+import { ruleWatch } from "../api/alarms/rules";
 import { startSimulator, type SimProfile } from "./device-simulator";
 import { DEVICE_PROFILE_LIBRARY } from "../db/device-profile-library";
 import { addDirectDevice, clearFleet, demoOrg } from "./lib/demo-fleet";
@@ -146,7 +146,7 @@ async function main() {
     .insert(alarmRules)
     .values({ name: "ESMU-T string low SOC", metric: "socPercent", operator: "lt", threshold: 30, severity: "warning", meterId: s1.id, orgId })
     .$returningId();
-  invalidateRulesCache();
+  ruleWatch.forgetRules();
 
   sim.setFault(1, 1); // stack → bmsStatusCode 8 (fault), breaker opens
   sim.setSoc(2, 20); // string 1 → SOC 20

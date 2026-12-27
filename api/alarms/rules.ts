@@ -1,0 +1,283 @@
+// The rules people have made about measurements: is a value out of its limits,
+// for long enough, and is it back.
+//
+// An alarm is raised once for each time this happens. One that a person has
+// closed does not come back while the value stays where it is; it takes a new
+// breach. So what is out of its limits is remembered, in alarm_breach_state:
+// measurements are balanced over the replicas, and each sees only a part of
+// them. The table decides whenever something changes. In between a copy of it
+// is enough, and a value that is all right costs nothing but a comparison.
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { ruleAlarmText } from "@contracts/alarm-texts";
+import { METRIC_NAMES, metricUnit } from "@contracts/metric-names";
+import type { RegisterDef } from "@contracts/modbus";
+import { alarmBreachState, alarmRules, alarms } from "@db/schema";
+import type { AlarmRule, Meter } from "@db/schema";
+import { getDb } from "../queries/connection";
+import { isDuplicateKey } from "../queries/errors";
+import { thisSecond } from "../queries/time";
+import { getTelemetryStore } from "../telemetry";
+import { announce } from "./announce";
+import { alarmTransition, type BreachRecord } from "./hysteresis";
+import { maintenanceAt, placeOf } from "./quiet";
+import { confirmStuck, stuckStep, type StuckRecord } from "./stuck";
+import { closeAlarms, isOpen } from "./system";
+
+const RULES_KEPT_MS = 30_000;
+const BREACHES_KEPT_MS = 5_000;
+
+const NO_BREACH: BreachRecord = { breached: false, since: null, raisedAt: null };
+
+interface Rules {
+  everybody: AlarmRule[];
+  ofOrg: Map<number, AlarmRule[]>;
+  ofMeter: Map<number, AlarmRule[]>;
+}
+
+/** Something read from the database and used again for a while. Asked for by
+ *  many at once, it is read once. */
+class Kept<T> {
+  private readonly forMs: number;
+  private readonly read: () => Promise<T>;
+  private value: { at: number; is: T } | null = null;
+  private reading: Promise<T> | null = null;
+
+  constructor(forMs: number, read: () => Promise<T>) {
+    this.forMs = forMs;
+    this.read = read;
+  }
+
+  get(): Promise<T> | T {
+    if (this.value && Date.now() - this.value.at < this.forMs) return this.value.is;
+    this.reading ??= this.read()
+      .then((is) => {
+        this.value = { at: Date.now(), is };
+        return is;
+      })
+      .finally(() => {
+        this.reading = null;
+      });
+    return this.reading;
+  }
+
+  forget(): void {
+    this.value = null;
+  }
+}
+
+const push = (map: Map<number, AlarmRule[]>, id: number, rule: AlarmRule): void => void map.set(id, [...(map.get(id) ?? []), rule]);
+const keyOf = (ruleId: number, meterId: number): string => `${ruleId}:${meterId}`;
+
+/** One replica's view of the rules. The application has one, a test may have
+ *  two to play two replicas. */
+export class RuleWatch {
+  private readonly rules = new Kept(RULES_KEPT_MS, () => this.readRules());
+  private readonly breaches = new Kept(BREACHES_KEPT_MS, () => this.readBreaches());
+  /** Changed here while the table was being read: what was read may be older. */
+  private changed = new Map<string, BreachRecord | null>();
+  /** How long each value has stood still, for the rules about that. */
+  private runs = new Map<string, StuckRecord>();
+
+  /** Judge the new values of a device. `registers`: its profile, for the names
+   *  of quantities the platform does not know itself. */
+  async check(meter: Meter, values: Record<string, number>, registers: RegisterDef[] = []): Promise<void> {
+    const { everybody, ofOrg, ofMeter } = await this.rules.get();
+    const own = meter.orgId === null ? [] : (ofOrg.get(meter.orgId) ?? []);
+    for (const rule of [...everybody, ...own, ...(ofMeter.get(meter.id) ?? [])]) {
+      // A device that has changed hands is none of the rule's business any more.
+      if (rule.orgId !== null && rule.orgId !== meter.orgId) continue;
+      const value = values[rule.metric];
+      if (value === undefined || !Number.isFinite(value)) continue;
+      await this.judge(rule, meter, value, registers);
+    }
+  }
+
+  /** After a change to the rules here; other replicas notice within 30 s. */
+  forgetRules(): void {
+    this.rules.forget();
+    this.runs.clear();
+  }
+
+  /** What is open or remembered because of a rule goes with it. */
+  async forgetRule(ruleId: number, by: number | null): Promise<void> {
+    this.forgetRules();
+    await closeAlarms(eq(alarms.ruleId, ruleId), by);
+    await getDb().delete(alarmBreachState).where(eq(alarmBreachState.ruleId, ruleId));
+    this.breaches.forget();
+  }
+
+  private async readRules(): Promise<Rules> {
+    const rules: Rules = { everybody: [], ofOrg: new Map(), ofMeter: new Map() };
+    for (const rule of await getDb().select().from(alarmRules).where(eq(alarmRules.enabled, true))) {
+      if (rule.meterId !== null) push(rules.ofMeter, rule.meterId, rule);
+      else if (rule.orgId !== null) push(rules.ofOrg, rule.orgId, rule);
+      else rules.everybody.push(rule);
+    }
+    return rules;
+  }
+
+  private async readBreaches(): Promise<Map<string, BreachRecord>> {
+    this.changed = new Map();
+    const db = getDb();
+    const [stored, open] = await Promise.all([
+      db.select().from(alarmBreachState).where(eq(alarmBreachState.breached, true)),
+      db.select({ ruleId: alarms.ruleId, meterId: alarms.meterId, at: alarms.triggeredAt }).from(alarms).where(and(isOpen, isNotNull(alarms.ruleId), isNotNull(alarms.meterId))),
+    ]);
+    const known = new Map<string, BreachRecord>();
+    // An open alarm is a breach that is known, whatever the table says.
+    for (const a of open) known.set(keyOf(a.ruleId!, a.meterId!), { breached: true, since: a.at.getTime(), raisedAt: a.at.getTime() });
+    for (const b of stored) {
+      const key = keyOf(b.ruleId, b.meterId);
+      known.set(key, { breached: true, since: b.since?.getTime() ?? null, raisedAt: b.raisedAt?.getTime() ?? known.get(key)?.raisedAt ?? null });
+    }
+    for (const [key, is] of this.changed) this.put(known, key, is);
+    return known;
+  }
+
+  private put(known: Map<string, BreachRecord>, key: string, is: BreachRecord | null): void {
+    if (is) known.set(key, is);
+    else known.delete(key);
+  }
+
+  private async know(key: string, is: BreachRecord | null): Promise<void> {
+    this.changed.set(key, is);
+    this.put(await this.breaches.get(), key, is);
+  }
+
+  private async judge(rule: AlarmRule, meter: Meter, value: number, registers: RegisterDef[]): Promise<void> {
+    const key = keyOf(rule.id, meter.id);
+    const now = Date.now();
+    const known = (await this.breaches.get()).get(key);
+    const breached =
+      rule.operator === "stuck"
+        ? await this.standsStill(rule, meter.id, value, known !== undefined && known.raisedAt !== null, now)
+        : rule.operator === "gt"
+          ? value > rule.threshold
+          : value < rule.threshold;
+    if (breached === null) return; // not to be found out just now
+    if (!breached) {
+      if (known) await this.over(rule, meter.id);
+      return;
+    }
+    const is = known ?? (await this.begin(rule.id, meter.id, now));
+    if (alarmTransition(is, true, now, rule.durationSec * 1000).action === "raise") await this.raise(rule, meter, value, registers, is, now);
+  }
+
+  /** A breach that is new here. Another replica may have seen it before. */
+  private async begin(ruleId: number, meterId: number, now: number): Promise<BreachRecord> {
+    const db = getDb();
+    const at = sql.param(thisSecond(now), alarmBreachState.since);
+    // `breached` last: the others ask for its value before this.
+    await db.execute(sql`
+      INSERT INTO alarm_breach_state (rule_id, meter_id, breached, since, raised_at) VALUES (${ruleId}, ${meterId}, 1, ${at}, NULL)
+      ON DUPLICATE KEY UPDATE since = IF(breached, since, VALUES(since)), raised_at = IF(breached, raised_at, NULL), breached = 1`);
+    const [row] = await db
+      .select()
+      .from(alarmBreachState)
+      .where(and(eq(alarmBreachState.ruleId, ruleId), eq(alarmBreachState.meterId, meterId)))
+      .limit(1);
+    if (!row) return NO_BREACH; // and over again, says another replica
+    const is = { breached: true, since: row.since?.getTime() ?? now, raisedAt: row.raisedAt?.getTime() ?? null };
+    await this.know(keyOf(ruleId, meterId), is);
+    return is;
+  }
+
+  private async raise(rule: AlarmRule, meter: Meter, value: number, registers: RegisterDef[], is: BreachRecord, now: number): Promise<void> {
+    // Not during planned work. It is still remembered, and raised afterwards if
+    // it goes on.
+    if (await maintenanceAt(await placeOf(meter), now)) return;
+    const register = registers.find((r) => r.key === rule.metric);
+    const message = ruleAlarmText(
+      {
+        rule: rule.name,
+        operator: rule.operator,
+        threshold: rule.threshold,
+        durationSec: rule.durationSec,
+        metric: METRIC_NAMES[rule.metric] ?? register?.label ?? rule.metric,
+        unit: metricUnit(rule.metric) || (register?.unit ?? ""),
+      },
+      value,
+    ).slice(0, 500);
+    const at = new Date(now);
+    let id: number | null = null;
+    const claimed = await getDb().transaction(async (tx) => {
+      const [asItIs] = await tx.select().from(alarmRules).where(eq(alarmRules.id, rule.id)).limit(1);
+      const same = asItIs?.enabled && (["name", "operator", "threshold", "durationSec", "severity"] as const).every((k) => asItIs[k] === rule[k]);
+      if (!same) {
+        this.rules.forget(); // changed on another replica: the next value is judged by the new one
+        return false;
+      }
+      const [claim] = await tx
+        .update(alarmBreachState)
+        .set({ raisedAt: at })
+        .where(
+          and(eq(alarmBreachState.ruleId, rule.id), eq(alarmBreachState.meterId, meter.id), eq(alarmBreachState.breached, true), isNull(alarmBreachState.raisedAt)),
+        );
+      if (claim.affectedRows !== 1) {
+        this.breaches.forget(); // raised, or over, on another replica
+        return false;
+      }
+      try {
+        [{ id }] = await tx
+          .insert(alarms)
+          .values({
+            ruleId: rule.id,
+            meterId: meter.id,
+            gatewayId: meter.gatewayId,
+            metric: rule.metric,
+            value,
+            threshold: rule.threshold,
+            severity: rule.severity,
+            message,
+            status: "active",
+            triggeredAt: at,
+          })
+          .$returningId();
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err; // else: one is open already
+      }
+      return true;
+    });
+    if (claimed) await this.know(keyOf(rule.id, meter.id), { ...is, raisedAt: now });
+    if (id !== null) await announce(id);
+  }
+
+  private async over(rule: AlarmRule, meterId: number): Promise<void> {
+    // The alarm first: if this stops half-way, the next value ends it.
+    await closeAlarms(and(eq(alarms.ruleId, rule.id), eq(alarms.meterId, meterId)));
+    await getDb()
+      .delete(alarmBreachState)
+      .where(and(eq(alarmBreachState.ruleId, rule.id), eq(alarmBreachState.meterId, meterId)));
+    await this.know(keyOf(rule.id, meterId), null);
+  }
+
+  /**
+   * Has the value not moved for as long as the rule says? The device looks
+   * healthy then and the value is within all limits, while it goes on into
+   * control and into reports. null = the stored values could not be asked.
+   */
+  private async standsStill(rule: AlarmRule, meterId: number, value: number, raised: boolean, now: number): Promise<boolean | null> {
+    const key = keyOf(rule.id, meterId);
+    const windowMs = Math.max(0, rule.threshold) * 1000;
+    const before = this.runs.get(key);
+    const step = stuckStep(before, value, now, windowMs);
+    this.runs.set(key, step.next);
+    if (!raised && step.kind !== "suspect") return false;
+    // Raised already: what this replica has seen of it is enough. If it has seen
+    // nothing yet, having just started, the stored values know.
+    if (raised && before) return step.kind !== "changed";
+    try {
+      const changedAt = await getTelemetryStore().lastChangeSince(meterId, rule.metric, value, new Date(now - windowMs));
+      const { stuck, next } = confirmStuck(step.next, changedAt?.getTime() ?? null, now, windowMs);
+      this.runs.set(key, next);
+      return stuck;
+    } catch (err) {
+      // Neither raised nor ended because a query failed: the next value asks again.
+      if (raised) this.runs.delete(key);
+      console.warn(`[alarms] cannot tell whether ${rule.metric} of device ${meterId} stands still:`, err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+}
+
+export const ruleWatch = new RuleWatch();

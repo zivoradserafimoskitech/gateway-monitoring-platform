@@ -50,7 +50,7 @@ export function MaintenanceWindowsCard() {
     },
     onError: (e) => toast.error(e.message),
   });
-  const remove = trpc.notifications.removeMaintenance.useMutation({
+  const remove = trpc.notifications.endMaintenance.useMutation({
     onSuccess: invalidate,
     onError: (e) => toast.error(e.message),
   });

@@ -1,49 +1,54 @@
 // Alarms the platform raises itself: a device or gateway that went silent, a
-// setpoint that cannot be delivered, a part of the platform that stopped.
+// setpoint that cannot be delivered, a part of the platform that stopped. And
+// the end of every alarm, whoever raised it.
 //
 // Every replica may notice the same condition. The unique active_dedup_key
 // (rule:meter:gateway:metric) lets one of them open the alarm, and closing is
-// counted, so people are told once about each.
-import { and, eq, inArray, type SQL } from "drizzle-orm";
+// a conditional update that only one can win, so people are told once.
+import { and, eq, ne, type SQL } from "drizzle-orm";
 import { alarms } from "@db/schema";
 import type { InsertAlarm } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { isDuplicateKey } from "../queries/errors";
-import { notifyAlarmBreach, notifyAlarmResolved } from "./notify";
+import { announce, announceOver } from "./announce";
+import { locatedAlarms } from "./located";
 
 export type SystemAlarm = Pick<InsertAlarm, "metric" | "message"> &
   Partial<Pick<InsertAlarm, "meterId" | "gatewayId" | "severity" | "value" | "threshold">>;
 
 /** Open an alarm and tell people, unless it is open already. */
 export async function openAlarm(alarm: SystemAlarm): Promise<boolean> {
+  let id: number;
   try {
-    const [row] = await getDb()
+    [{ id }] = await getDb()
       .insert(alarms)
       .values({ ...alarm, message: alarm.message.slice(0, 500), status: "active", triggeredAt: new Date() })
       .$returningId();
-    void notifyAlarmBreach(row.id);
-    return true;
   } catch (err) {
     if (isDuplicateKey(err)) return false;
     throw err;
   }
+  await announce(id);
+  return true;
 }
 
-/** Close open alarms that match and tell people. An acknowledged one too: the
- *  condition is over either way. */
-export async function closeAlarms(metric: string, where?: SQL): Promise<number> {
+export const isOpen = ne(alarms.status, "resolved");
+
+/** Close the open alarms that match and tell people. An acknowledged one too:
+ *  the condition is over either way. `by`: the person who has closed it; null =
+ *  it ended by itself. */
+export async function closeAlarms(which: SQL | undefined, by: number | null = null): Promise<number> {
   const db = getDb();
-  const open = inArray(alarms.status, ["active", "acknowledged"]);
-  const rows = await db.select({ id: alarms.id }).from(alarms).where(and(eq(alarms.metric, metric), open, where));
   let closed = 0;
-  for (const { id } of rows) {
-    const [res] = await db
-      .update(alarms)
-      .set({ status: "resolved", resolvedAt: new Date() })
-      .where(and(eq(alarms.id, id), open));
-    if (res.affectedRows !== 1) continue; // another replica was first
-    closed++;
-    void notifyAlarmResolved(id);
+  for (const a of await locatedAlarms().where(and(isOpen, which))) {
+    const end = { status: "resolved" as const, resolvedAt: new Date(), resolvedBy: by };
+    const done = await db.transaction(async (tx) => {
+      const [res] = await tx.update(alarms).set(end).where(and(eq(alarms.id, a.alarm.id), isOpen));
+      if (res.affectedRows !== 1) return false; // another replica was first
+      await announceOver(tx, { ...a, alarm: { ...a.alarm, ...end } });
+      return true;
+    });
+    if (done) closed++;
   }
   return closed;
 }

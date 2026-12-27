@@ -15,7 +15,7 @@ import { getDb } from "../api/queries/connection";
 import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
-import { invalidateRulesCache } from "../api/mqtt/handlers";
+import { ruleWatch } from "../api/alarms/rules";
 import { startSimulator, type SimProfile } from "./device-simulator";
 import { DEVICE_PROFILE_LIBRARY } from "../db/device-profile-library";
 import { addDirectDevice, clearFleet, demoOrg } from "./lib/demo-fleet";
@@ -136,7 +136,7 @@ async function main() {
     .insert(alarmRules)
     .values({ name: "E2E low SOC", metric: "socPercent", operator: "lt", threshold: 30, severity: "warning", meterId: bessTarget.id })
     .$returningId();
-  invalidateRulesCache();
+  ruleWatch.forgetRules();
 
   sim.setFault(invTarget.unitId!, 32);
   sim.setSoc(bessTarget.unitId!, 20);

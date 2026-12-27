@@ -74,10 +74,16 @@ describe("classify", () => {
     expect(r.kind === "retry" && r.error).toBe("no response");
   });
 
-  it("3xx is not a receipt — fetch follows redirects, so one that surfaces is a misconfiguration", () => {
-    // Retried rather than buried: a redirect that reached us unfollowed says
-    // something about the endpoint, and calling it "delivered" would tell the
-    // subscriber their integration is healthy when nothing received the body.
+  it("spans a little over four hours, as the documentation says", () => {
+    let total = 0;
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) total += backoffMs(attempt);
+    expect(MAX_ATTEMPTS).toBe(13);
+    expect(total / 3_600_000).toBeCloseTo(4.42, 1);
+  });
+
+  it("3xx is not a receipt: nobody has taken the body", () => {
+    // Redirects are not followed (api/lib/egress.ts). Tried again rather than
+    // buried: moving a service is a thing that people put right.
     expect(classify(302, null, 1).kind).toBe("retry");
   });
 });

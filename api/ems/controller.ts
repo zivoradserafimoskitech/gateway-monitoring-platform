@@ -16,7 +16,8 @@
 // that holds after a restart and on another replica as well.
 //
 // One replica controls at a time (lease "ems-controller").
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { gridAlarmText, readable, setpointAlarmText } from "@contracts/alarm-texts";
 import { modelName } from "@contracts/profiles";
 import { alarms, gridLimits } from "@db/schema";
 import type { EmsDeviceState, Meter } from "@db/schema";
@@ -94,7 +95,7 @@ function planJobs(s: Snapshot, wants: ReturnType<typeof decide>["wants"]): { job
   return { jobs, notes };
 }
 
-const settled = async (meterId: number): Promise<void> => void (await closeAlarms("emsControlFailed", eq(alarms.meterId, meterId)));
+const settled = async (meterId: number): Promise<void> => void (await closeAlarms(and(eq(alarms.metric, "emsControlFailed"), eq(alarms.meterId, meterId))));
 
 /** Bring one device to its target and record how that went. */
 async function perform({ meter, channel, row, want, writes, reachable }: Job): Promise<void> {
@@ -131,7 +132,7 @@ async function perform({ meter, channel, row, want, writes, reachable }: Job): P
       metric: "emsControlFailed",
       meterId: meter.id,
       severity: "critical",
-      message: `${meter.name} does not take its setpoint of ${want.target} ${unit} (${origin}): ${outcome.detail}`,
+      message: setpointAlarmText(meter.name, readable(want.target, unit), want.source, outcome.detail),
     });
   }
 }
@@ -171,7 +172,7 @@ async function reportSites(s: Snapshot, sites: SiteGridState[]): Promise<void> {
     if (site.overKw === null) continue; // cannot be told now
     if (site.overKw < 1) {
       if (overSince.delete(site.siteId) || s.now - startedAt < 10 * 60_000) {
-        await closeAlarms("gridLimitExceeded", eq(alarms.meterId, site.pccMeterId));
+        await closeAlarms(and(eq(alarms.metric, "gridLimitExceeded"), eq(alarms.meterId, site.pccMeterId)));
       }
       continue;
     }
@@ -185,7 +186,7 @@ async function reportSites(s: Snapshot, sites: SiteGridState[]): Promise<void> {
       severity: "critical",
       threshold: max,
       value: (max ?? 0) + site.overKw,
-      message: `The grid connection has been over its ${site.limit} limit of ${max} kW for ${Math.round((s.now - since) / 60_000)} minutes, by ${site.overKw.toFixed(1)} kW now`,
+      message: gridAlarmText(site.limit!, site.overKw, max ?? 0, (s.now - since) / 1000),
     });
   }
 }

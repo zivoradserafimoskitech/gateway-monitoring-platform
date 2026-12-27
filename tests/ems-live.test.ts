@@ -338,7 +338,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     for (let i = 0; i < 4; i++) await round();
     expect(await openAlarms()).toEqual([`gridLimitExceeded:${grid.id}`]);
     const [alarm] = await db.select().from(alarms);
-    expect(alarm).toMatchObject({ value: 50, threshold: 40, message: expect.stringContaining("import limit of 40 kW") });
+    expect(alarm).toMatchObject({ value: 50, threshold: 40, message: "The grid connection takes 10 kW more than its limit of 40 kW, for 3 min now" });
     site.load = 30;
     await round();
     expect(await openAlarms()).toEqual([]);

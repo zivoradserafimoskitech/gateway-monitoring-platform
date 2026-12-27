@@ -6,7 +6,7 @@
 // of downtime on their side should not be a permanent hole in their data.
 
 /** Attempts before a delivery is given up on and marked dead. */
-export const MAX_ATTEMPTS = 8;
+export const MAX_ATTEMPTS = 13;
 
 /** First delay, doubled each attempt. */
 const BASE_DELAY_MS = 10_000;
@@ -17,7 +17,7 @@ const MAX_DELAY_MS = 3_600_000;
 /**
  * Backoff for the Nth attempt (1-based), WITHOUT jitter.
  *
- * 10s, 20s, 40s, 80s, …, capped at an hour. Eight attempts spans a little
+ * 10s, 20s, 40s, 80s, …, capped at an hour. Thirteen attempts span a little
  * over four hours, which covers the two failures that actually happen — a
  * restart and a short outage — without keeping a dead endpoint in the queue
  * for days.
@@ -50,17 +50,19 @@ export type DeliveryOutcome =
   | { kind: "dead"; status: number | null; error: string };
 
 /**
+ * Refused for good, or only for now? A 4xx says that the request is wrong, and
+ * the same again will not be right. 408, 425 and 429 mean something else: come
+ * back later.
+ */
+export const isPermanent = (status: number): boolean => status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+
+/**
  * What to do about one attempt's result.
  *
  * The split that matters is 4xx versus 5xx. A 5xx or a network error means
  * "not now" — the receiver is broken and will likely recover. A 4xx means
- * "not ever": the receiver is telling us this request is wrong, and sending
- * the identical bytes another seven times will not make it right. Retrying
- * those is how a queue fills with deliveries that can never succeed.
- *
- * Two 4xx codes are exceptions, because they do not mean what the rest of the
- * range means: 408 (request timeout) and 429 (rate limited) are both explicit
- * requests to come back later.
+ * "not ever" (see isPermanent). Retrying those is how a queue fills with
+ * deliveries that can never succeed.
  */
 export function classify(
   status: number | null,
@@ -70,8 +72,7 @@ export function classify(
 ): DeliveryOutcome {
   if (status !== null && status >= 200 && status < 300) return { kind: "delivered", status };
   const msg = error ?? (status === null ? "no response" : `HTTP ${status}`);
-  const permanent = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
-  if (permanent) return { kind: "dead", status, error: msg };
+  if (status !== null && isPermanent(status)) return { kind: "dead", status, error: msg };
   if (attempt >= maxAttempts) return { kind: "dead", status, error: `${msg} (gave up after ${attempt} attempts)` };
   return { kind: "retry", status, error: msg };
 }

@@ -15,11 +15,15 @@ CREATE TABLE `alarm_notifications` (
 	`alarm_id` bigint unsigned NOT NULL,
 	`channel_id` bigint unsigned NOT NULL,
 	`kind` enum('initial','escalation','resolved') NOT NULL DEFAULT 'initial',
-	`status` enum('sent','failed') NOT NULL,
+	`status` enum('sent','failed','pending','skipped') NOT NULL,
+	`attempts` int NOT NULL DEFAULT 0,
+	`next_attempt_at` timestamp,
+	`sent_at` timestamp,
 	`error` varchar(500),
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
-	CONSTRAINT `alarm_notifications_id` PRIMARY KEY(`id`)
+	CONSTRAINT `alarm_notifications_id` PRIMARY KEY(`id`),
+	CONSTRAINT `alarm_notif_once_uniq` UNIQUE(`alarm_id`,`kind`,`channel_id`)
 );
 
 CREATE TABLE `alarm_rules` (
@@ -63,8 +67,11 @@ CREATE TABLE `alarms` (
 	`status` enum('active','acknowledged','resolved') NOT NULL DEFAULT 'active',
 	`suppressed_reason` varchar(255),
 	`triggered_at` timestamp NOT NULL DEFAULT (now()),
+	`announced_at` timestamp,
 	`acknowledged_at` timestamp,
+	`acknowledged_by` bigint unsigned,
 	`resolved_at` timestamp,
+	`resolved_by` bigint unsigned,
 	`active_dedup_key` varchar(100) GENERATED ALWAYS AS ((case when status in ('active','acknowledged') then concat(coalesce(rule_id,0), ':', coalesce(meter_id,0), ':', coalesce(gateway_id,0), ':', metric) else null end)) VIRTUAL,
 	CONSTRAINT `alarms_id` PRIMARY KEY(`id`),
 	CONSTRAINT `alarms_active_dedup_uniq` UNIQUE(`active_dedup_key`)
@@ -485,6 +492,7 @@ CREATE TABLE `notification_channels` (
 	`target` varchar(1000) NOT NULL,
 	`escalation` int NOT NULL DEFAULT 0,
 	`enabled` int NOT NULL DEFAULT 1,
+	`language` varchar(5) NOT NULL DEFAULT 'en',
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `notification_channels_id` PRIMARY KEY(`id`)
@@ -815,7 +823,8 @@ CREATE TABLE `webhook_subscriptions` (
 );
 
 CREATE INDEX `alarm_notif_alarm_idx` ON `alarm_notifications` (`alarm_id`);
-CREATE INDEX `alarm_notif_kind_idx` ON `alarm_notifications` (`alarm_id`,`kind`,`channel_id`);
+CREATE INDEX `alarm_notif_due_idx` ON `alarm_notifications` (`status`,`next_attempt_at`);
+CREATE INDEX `alarm_notif_channel_idx` ON `alarm_notifications` (`channel_id`,`status`);
 CREATE INDEX `alarm_notif_org_idx` ON `alarm_notifications` (`org_id`);
 CREATE INDEX `alarm_rules_org_idx` ON `alarm_rules` (`org_id`);
 CREATE INDEX `alarm_supp_scope_idx` ON `alarm_suppressions` (`scope`,`ref_id`);

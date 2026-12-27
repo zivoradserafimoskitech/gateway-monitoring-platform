@@ -1,12 +1,14 @@
-// Outbound-request guard for user-supplied URLs (webhook notification
-// channels). Without it an operator can point a channel at the cloud metadata
-// service or any internal host and use delivery status as an oracle —
-// server-side request forgery with the platform's own network position.
+// Requests to addresses that people have given: webhooks, and the endpoints of
+// an identity provider. Without a guard anybody who may set up a channel could
+// point it at the cloud's metadata service or an internal host, and read from
+// "delivered" or "failed" what is there.
 //
-// Default is deny-private. On-premise installations that legitimately post to
-// an internal collector set WEBHOOK_ALLOW_PRIVATE=true.
-import dns from "node:dns/promises";
-import net from "node:net";
+// Private addresses are refused. An installation that legitimately posts to a
+// collector of its own sets WEBHOOK_ALLOW_PRIVATE=true.
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import net, { type LookupFunction } from "node:net";
 
 export class BlockedEgressError extends Error {}
 
@@ -49,6 +51,11 @@ export function isPrivateAddress(ip: string): boolean {
   return true; // not an address we can reason about — refuse
 }
 
+const PRIVATE = "The address leads into a private network";
+
+/** An IPv6 address stands in brackets in a URL. */
+const bare = (hostname: string): string => hostname.replace(/^\[|\]$/g, "");
+
 /**
  * Validate shape only (no DNS). Safe to call from input validation, where a
  * blocking lookup per keystroke is undesirable.
@@ -66,32 +73,95 @@ export function parseEgressUrl(raw: string): URL {
   if (url.username || url.password) {
     throw new BlockedEgressError("The address must not hold a user name or a password");
   }
-  if (!allowPrivate() && net.isIP(url.hostname) && isPrivateAddress(url.hostname)) {
-    throw new BlockedEgressError("The address leads into a private network");
+  if (!allowPrivate() && net.isIP(bare(url.hostname)) && isPrivateAddress(bare(url.hostname))) {
+    throw new BlockedEgressError(PRIVATE);
   }
   return url;
 }
 
-/**
- * Full check including DNS resolution. Call this immediately before the
- * request so a name that resolved publicly at creation time cannot be
- * re-pointed at an internal host later (DNS rebinding).
- */
-export async function assertEgressAllowed(raw: string): Promise<URL> {
-  const url = parseEgressUrl(raw);
-  if (allowPrivate()) return url;
-  if (net.isIP(url.hostname)) return url; // already checked above
-  let addrs: { address: string }[];
-  try {
-    addrs = await dns.lookup(url.hostname, { all: true });
-  } catch {
-    throw new BlockedEgressError(`There is no host ${url.hostname}`);
-  }
-  if (addrs.length === 0) throw new BlockedEgressError(`There is no host ${url.hostname}`);
-  for (const a of addrs) {
-    if (isPrivateAddress(a.address)) {
-      throw new BlockedEgressError("The address leads into a private network");
+/** Every address of a name has to be a public one. */
+function checkAddresses(hostname: string, addresses: Array<{ address: string }>): void {
+  if (addresses.length === 0) throw new BlockedEgressError(`There is no host ${hostname}`);
+  if (!allowPrivate() && addresses.some((a) => isPrivateAddress(a.address))) throw new BlockedEgressError(PRIVATE);
+}
+
+/** Looks a name up once, for the check and for the connection: looked up a
+ *  second time it could lead elsewhere. */
+const checkedLookup: LookupFunction = (hostname, options, callback) => {
+  dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+    try {
+      if (err && err.code !== "ENOTFOUND") throw err; // the name service itself failed: worth another try
+      checkAddresses(hostname, err ? [] : addresses);
+    } catch (e) {
+      return callback(e as NodeJS.ErrnoException, "");
     }
-  }
-  return url;
+    if (options.all) callback(null, addresses);
+    else callback(null, addresses[0].address, addresses[0].family);
+  });
+};
+
+export interface Outgoing {
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  /** How much of the answer is of interest; the rest is not read. */
+  maxBytes?: number;
+}
+
+export interface Answer {
+  status: number;
+  body: string;
+  /** "Come back in …", for 429 and 503. */
+  retryAfterMs: number | null;
+}
+
+function retryAfter(header: string | undefined): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/**
+ * A request to an address a person has given. Redirects are not followed: they
+ * lead to an address that nobody has checked.
+ */
+export async function request(
+  raw: string,
+  { method = "POST", headers = {}, body, timeoutMs = 10_000, maxBytes = 8 * 1024 }: Outgoing = {},
+): Promise<Answer> {
+  const url = parseEgressUrl(raw);
+  const client = url.protocol === "https:" ? https : http;
+  return new Promise<Answer>((resolve, reject) => {
+    const req = client.request(url, {
+      method,
+      headers: body === undefined ? headers : { "content-length": String(Buffer.byteLength(body)), ...headers },
+      lookup: checkedLookup,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const failed = (err: Error): void =>
+      reject(err.name === "AbortError" || err.name === "TimeoutError" ? new Error(`no answer within ${timeoutMs / 1000} s`) : err);
+    req.on("error", failed);
+    req.on("response", (res) => {
+      const parts: Buffer[] = [];
+      let size = 0;
+      const done = (): void =>
+        resolve({
+          status: res.statusCode ?? 0,
+          body: Buffer.concat(parts).subarray(0, maxBytes).toString("utf8"),
+          retryAfterMs: retryAfter(res.headers["retry-after"]),
+        });
+      res.on("data", (part: Buffer) => {
+        parts.push(part);
+        size += part.length;
+        if (size < maxBytes) return;
+        done();
+        res.destroy();
+      });
+      res.on("end", done);
+      res.on("error", failed);
+    });
+    req.end(body);
+  });
 }

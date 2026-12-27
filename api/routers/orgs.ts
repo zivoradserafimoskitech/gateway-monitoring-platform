@@ -19,6 +19,7 @@ import {
 import type { Gateway } from "@db/schema";
 import { modelName } from "@contracts/profiles";
 import { INVALID_UID, isGatewayUid } from "@contracts/topics";
+import { ruleWatch } from "../alarms/rules";
 import { DOWNLOAD_TTL_MIN, newDownloadToken } from "../orgs/export";
 import { deletionDueAt, DELETION_GRACE_DAYS } from "../orgs/purge";
 import { TELEMETRY_RAW_DAYS } from "../telemetry/retention";
@@ -28,6 +29,7 @@ import { clearMeterCache } from "../mqtt/handlers";
 import { evictGatewayCache } from "../mqtt/service";
 import { moveToOrg } from "../poller/direct-gateway";
 import { isDuplicateKey } from "../queries/errors";
+import { createOrg } from "../setup/seed";
 import { assertRowOrg, assertSiteOf, isSuper, orgForNew, orgWhere } from "../lib/org-scope";
 
 async function assertOrgExists(id: number): Promise<void> {
@@ -78,8 +80,9 @@ export const orgsRouter = createRouter({
     const db = getDb();
     const existing = await db.select({ id: orgs.id }).from(orgs).where(eq(orgs.name, input.name)).limit(1);
     if (existing[0]) throw new TRPCError({ code: "CONFLICT", message: "Organization name already exists" });
-    const res = await db.insert(orgs).values({ name: input.name }).$returningId();
-    return { id: res[0].id };
+    const id = await createOrg(db, input.name);
+    ruleWatch.forgetRules();
+    return { id };
   }),
 
   // ─── Which organisation somebody acts in ───────────────────────────────────

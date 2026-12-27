@@ -8,10 +8,10 @@
 // (NOT_FOUND) for foreign-org rows so existence isn't leaked.
 // Mutations: target row's orgId must match the caller's org → 403 FORBIDDEN;
 // creations stamp orgId = caller's org (a platform administrator may name one).
-import { eq, type SQL, type Column } from "drizzle-orm";
+import { eq, isNull, or, type SQL, type Column } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { getDb } from "../queries/connection";
-import { gateways, meters, sites } from "@db/schema";
+import { gateways, meters, orgs, sites } from "@db/schema";
 
 export interface Caller {
   orgId: number | null;
@@ -109,4 +109,43 @@ export async function assertSiteOf(user: Caller | null, siteId: number | null | 
   const org = await siteOrg(siteId);
   assertOrgWrite(user, org, "Site");
   if (org !== (orgId ?? null)) throw new TRPCError({ code: "BAD_REQUEST", message: "Site belongs to another organization" });
+}
+
+// ─── What may also belong to nobody, and then holds for everybody ────────────
+// Alarm rules, channels, planned work: the platform has some of its own, for
+// every organisation. All see them, and only a platform administrator changes
+// them.
+interface Owned {
+  orgId: number | null;
+}
+
+/** What the caller sees: their organisation's, and what holds for everybody. */
+export const ownOrShared = (user: Caller | null, column: Column): SQL | undefined =>
+  isSuper(user) ? undefined : or(eq(column, user!.orgId ?? -1), isNull(column));
+
+export const mayChange = (user: Caller | null, row: Owned): boolean => isSuper(user) || row.orgId === user!.orgId;
+
+export function assertMayChange<T extends Owned>(user: Caller | null, row: T | undefined, what: string): asserts row is T {
+  if (row && row.orgId === null && !isSuper(user)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: `${what} applies to every organization: only a platform administrator can change it` });
+  }
+  assertOrgWrite(user, row?.orgId, what);
+}
+
+/** Whose something new is that is about no device or site in particular. Who
+ *  looks at the whole platform has to say so: null = everybody's. */
+export async function ownerOrShared(user: Caller | null, orgId: number | null | undefined): Promise<number | null> {
+  if (!isSuper(user)) {
+    if (orgId !== undefined && orgId !== user!.orgId) {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Only a platform administrator can do this for other organizations" });
+    }
+    return stampOrg(user);
+  }
+  if (orgId == null) {
+    if (user && orgId === undefined) throw new TRPCError({ code: "BAD_REQUEST", message: "Say for whom this is: for one organization, or for everybody" });
+    return null;
+  }
+  const [org] = await getDb().select({ id: orgs.id }).from(orgs).where(eq(orgs.id, orgId)).limit(1);
+  if (!org) throw new TRPCError({ code: "NOT_FOUND", message: "Organization not found" });
+  return orgId;
 }

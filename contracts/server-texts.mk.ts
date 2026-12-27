@@ -26,7 +26,6 @@ export const things: Record<string, string> = {
   Provider: "Провајдерот",
   Registration: "Регистрацијата",
   Rollout: "Дистрибуцијата",
-  Rule: "Правилото",
   Schedule: "Распоредот",
   Shift: "Смената",
   Site: "Локацијата",
@@ -43,6 +42,10 @@ export const messages: Record<string, string> = {
     "{} важи за сите организации: може да го менува само администратор на платформата",
   "Something went wrong on the server": "Нешто тргна наопаку на серверот",
   "The end must be after the beginning": "Крајот мора да биде по почетокот",
+  "The end must be in the future": "Крајот мора да биде во иднина",
+  "This is over already": "Ова веќе заврши",
+  "Only a platform administrator can do this for other organizations": "За други организации ова може само администратор на платформата",
+  "Say for whom this is: for one organization, or for everybody": "Избери за кого е: за една организација или за сите",
   "Unknown time zone": "Непозната временска зона",
 
   // ── Signing in, and one's own account ──
@@ -221,6 +224,12 @@ export const messages: Record<string, string> = {
   "The highest charge must be above the lowest": "Највисокото полнење мора да биде над најниското",
 
   // ── Being told about alarms, and other systems ──
+  "This alarm is already over": "Алармот веќе заврши",
+  "Give a time between one minute and seven days for a value that does not change":
+    "За вредност што не се менува внеси време меѓу една минута и седум дена",
+  "A gateway that stops reporting raises an alarm by itself: no rule is needed":
+    "Гејтвеј што престана да праќа податоци сам крева аларм: не треба правило",
+  "A test has just been sent: wait half a minute": "Штотуку е испратена проба: почекај половина минута",
   "Give the full address, starting with https://": "Внеси ја целата адреса, со https:// на почетокот",
   "The address must start with https://": "Адресата мора да почнува со https://",
   "The address must not hold a user name or a password": "Адресата не смее да содржи корисничко име или лозинка",
@@ -230,8 +239,6 @@ export const messages: Record<string, string> = {
   "For Telegram, give <bot token>:<chat id>, like 123456789:AA…xyz:-1001234567890":
     "За Telegram внеси <токен на ботот>:<број на разговорот>, на пр. 123456789:AA…xyz:-1001234567890",
   "This is not an email address": "Ова не е адреса на е-пошта",
-  "Only a platform administrator can create a channel for every organization":
-    "Канал за сите организации може да направи само администратор на платформата",
   "A shift on no day of the week would never be on duty": "Избери барем еден ден: инаку смената никогаш нема да биде дежурна",
   "The report was made, but the mail server did not take it: {}": "Извештајот е изработен, но серверот за пошта не го прими: {}",
 

@@ -3,7 +3,7 @@
 // and chatId="AAH..." and every send failed, while the old validation regex
 // rejected every real token outright.
 import { test, expect } from "vitest";
-import { parseTelegramTarget } from "../api/alarms/notify";
+import { parseTelegramTarget } from "../api/alarms/channels";
 
 const TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
 

@@ -12,7 +12,7 @@ import { TRPCError } from "@trpc/server";
 import mqtt, { type MqttClient } from "mqtt";
 import { eq } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { gateways, meters, alarmRules, commands, deviceRegistrations } from "@db/schema";
+import { gateways, meters, commands, deviceRegistrations } from "@db/schema";
 import type { Gateway } from "@db/schema";
 import { defaultTopicPrefix, defaultTransport, downlinkTopic, isReservedUid } from "@contracts/topics";
 import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache } from "./handlers";
@@ -200,20 +200,6 @@ async function onMessage(topic: string, payload: Buffer): Promise<void> {
   }
 }
 
-// Seed sensible default alarm rules (EN 50160 voltage/frequency limits) on first run.
-async function ensureDefaultRules(): Promise<void> {
-  const db = getDb();
-  const existing = await db.select({ id: alarmRules.id }).from(alarmRules).limit(1);
-  if (existing.length > 0) return;
-  await db.insert(alarmRules).values([
-    { name: "Overvoltage", metric: "voltageL1", operator: "gt", threshold: 253, severity: "warning" },
-    { name: "Undervoltage", metric: "voltageL1", operator: "lt", threshold: 207, severity: "warning" },
-    { name: "Frequency high", metric: "frequencyHz", operator: "gt", threshold: 50.5, severity: "info" },
-    { name: "Frequency low", metric: "frequencyHz", operator: "lt", threshold: 49.5, severity: "info" },
-  ]);
-  console.log("[mqtt] seeded default alarm rules");
-}
-
 // Pre-warm gateway/meter caches from the DB at startup. Without this, the first
 // message wave after a restart costs a metadata query per reading — thousands of
 // concurrent SELECTs against MySQL before anything gets written.
@@ -351,9 +337,7 @@ export function startMqttService(): MqttService {
   void (async () => {
     for (let waitMs = 1000; ; waitMs = Math.min(waitMs * 2, 30_000)) {
       try {
-        // Seeds the device profiles and default rules on a first run.
-        await getRegisterMaps();
-        await ensureDefaultRules();
+        await getRegisterMaps(); // seeds the device profiles on a first run
         await warmCaches();
         break;
       } catch (err) {

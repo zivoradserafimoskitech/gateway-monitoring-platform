@@ -6,12 +6,17 @@ import { join } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { messages, things } from "../src/i18n/server-messages.mk";
-import { serverMessage } from "../src/i18n/server-messages";
+import { GRID_RULES } from "../api/setup/seed";
+import { deviceOfflineText, gatewayOfflineText, gridAlarmText, ruleAlarmText, setpointAlarmText } from "../contracts/alarm-texts";
+import { alarmTexts } from "../contracts/alarm-texts.mk";
+import { METRIC_NAMES, metricName } from "../contracts/metric-names";
+import { messages, things } from "../contracts/server-texts.mk";
+import { sentence, serverMessage } from "../contracts/server-texts";
 
 const sources = ["api", "contracts"].flatMap((dir) =>
   readdirSync(dir, { recursive: true, encoding: "utf8" })
-    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    // The catalogues themselves do not count: they hold every text.
+    .filter((f) => f.endsWith(".ts") && !/\.(test|mk)\.ts$/.test(f))
     .map((f) => ({ file: join(dir, f), text: readFileSync(join(dir, f), "utf8") })),
 );
 
@@ -35,6 +40,9 @@ function texts(n: ts.Expression): string[] {
   return ["{}"];
 }
 
+/** Said in the language of the reader wherever it is used: sentence("…", …). */
+const PHRASES = new Set(["sentence", "line"]);
+
 function thrown(): Array<{ at: string; text: string }> {
   const found: Array<{ at: string; text: string }> = [];
   for (const { file, text } of sources) {
@@ -54,6 +62,7 @@ function thrown(): Array<{ at: string; text: string }> {
             : arg,
         );
       }
+      if (ts.isCallExpression(n) && PHRASES.has(n.expression.getText())) add(n, n.arguments[0]);
       // The rules for an input: z.string().regex(…, "what is wrong with it").
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && /^(refine|regex)$/.test(n.expression.name.text)) {
         add(n, n.arguments[1]);
@@ -64,6 +73,33 @@ function thrown(): Array<{ at: string; text: string }> {
   }
   return found;
 }
+
+const overvoltage = { rule: "Overvoltage L1", metric: metricName("voltageL1"), unit: "V", threshold: 253, durationSec: 0 };
+const undervoltage = { ...overvoltage, rule: "Влез", threshold: 207 };
+
+/** One of each kind, as the platform makes them. */
+const alarmsSay: Record<string, string> = {
+  [ruleAlarmText({ ...overvoltage, operator: "gt" }, 253.39999389648438)]: "Пренапон L1: Напон L1 е 253,4 V, над 253 V",
+  [ruleAlarmText({ ...overvoltage, operator: "gt", durationSec: 60 }, 256)]: "Пренапон L1: Напон L1 е 256 V, над 253 V веќе 1 мин",
+  [ruleAlarmText({ ...undervoltage, operator: "lt" }, 200)]: "Влез: Напон L1 е 200 V, под 207 V",
+  [ruleAlarmText({ ...undervoltage, operator: "lt", durationSec: 45 }, 200)]: "Влез: Напон L1 е 200 V, под 207 V веќе 45 с",
+  [ruleAlarmText({ ...undervoltage, operator: "stuck", threshold: 5400 }, 231.5)]: "Влез: Напон L1 стои на 231,5 V веќе 1 ч 30 мин",
+  [setpointAlarmText("BESS", "-20 kW", "schedule", "no answer from the device")]:
+    "BESS не ја прифаќа зададената вредност од -20 kW (од распоредот): нема одговор од уредот",
+  [gridAlarmText("import", 12.34, 100, 7200)]: "Приклучокот зема 12,3 kW повеќе од границата од 100 kW, веќе 2 ч",
+  [gridAlarmText("export", 5, 30.5, 90)]: "Приклучокот предава 5 kW повеќе од границата од 30,5 kW, веќе 90 с",
+  [deviceOfflineText("Инвертер 1")]: "Уредот Инвертер 1 престана да праќа податоци",
+  [gatewayOfflineText("Хала", "8671", 0)]: "Гејтвејот Хала (8671) престана да праќа податоци",
+  [gatewayOfflineText("Хала", "8671", 1)]: "Гејтвејот Хала (8671) престана да праќа податоци, а со него и неговиот уред",
+  [gatewayOfflineText("Хала", "8671", 3)]: "Гејтвејот Хала (8671) престана да праќа податоци, а со него и неговите 3 уреди",
+  "Planned work: Changing the transformer": "Планирана работа: Changing the transformer",
+};
+
+/** Is this what one of the texts above was made from? */
+const madeInto = (en: string): boolean => {
+  const like = new RegExp(`^${en.split("{}").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(.+)")}$`);
+  return Object.keys(alarmsSay).some((t) => like.test(t));
+};
 
 describe("messages of the server in Macedonian", () => {
   const all = thrown();
@@ -83,13 +119,25 @@ describe("messages of the server in Macedonian", () => {
   it("holds nothing the server does not say", () => {
     const source = sources.map((s) => s.text.replace(/\\"/g, '"')).join("\n");
     const told = new Set(all.map((m) => m.text));
-    const gone = Object.keys(messages).filter((en) => {
-      if (told.has(en)) return false;
+    const names = new Set(GRID_RULES.map((r) => r.name));
+    const gone = Object.keys({ ...messages, ...alarmTexts }).filter((en) => {
+      if (told.has(en) || names.has(en) || madeInto(en)) return false;
       // Not thrown but returned, or put into another message.
       return !en.split("{}").every((part) => source.includes(part.trim()));
     });
     expect(gone).toEqual([]);
     expect(Object.keys(things).filter((en) => !source.includes(`"${en}"`) && !source.includes(`${en} not found`))).toEqual([]);
+  });
+
+  it("covers what alarms say", () => {
+    const untranslated = (texts: string[]) => texts.filter((t) => sentence(t, Array(9).fill("X"), "mk") === sentence(t, Array(9).fill("X"), "en"));
+    expect(untranslated([...new Set(Object.values(METRIC_NAMES))])).toEqual([]);
+    expect(untranslated(GRID_RULES.map((r) => r.name))).toEqual([]);
+
+    expect(Object.fromEntries(Object.keys(alarmsSay).map((en) => [en, serverMessage(en, "mk")]))).toEqual(alarmsSay);
+    for (const by of ["stop", "grid", "peak", "plan", "schedule", "release"] as const) {
+      expect(serverMessage(setpointAlarmText("X", "1 kW", by, "Timed out"), "mk")).not.toMatch(/ by | to /);
+    }
   });
 
   it("carries over what differs, translated where it can be", () => {

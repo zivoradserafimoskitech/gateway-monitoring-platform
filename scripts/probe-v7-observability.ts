@@ -72,7 +72,6 @@ async function main() {
   probe("healthy tick raises no watchdog alarms", Number(afterHealthy.n) === 0, { active: Number(afterHealthy.n) });
 
   // forced condition via the same insert path used by the watchdog
-  await import("../api/alarms/notify");
   const insertWatchdog = async () =>
     db
       .insert(alarms)
@@ -80,7 +79,7 @@ async function main() {
         ruleId: null, meterId: null, gatewayId: null,
         metric: "platformWatchdogPoller",
         severity: "critical",
-        message: "Platform watchdog: simulated stall (probe)",
+        message: "Platform: simulated stall (probe)",
         status: "active",
         triggeredAt: new Date(),
       })

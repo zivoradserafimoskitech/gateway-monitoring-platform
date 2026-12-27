@@ -107,7 +107,7 @@ export function shiftCovers(shift: ShiftRow, now: Date): boolean {
  *
  * Note this can legitimately return an EMPTY set — shifts exist but none
  * covers right now. That is a real gap in the rota, and callers treat it as
- * such (see coverageGap) rather than silently falling back to everyone.
+ * such rather than silently falling back to everyone.
  */
 export function onDutyChannelIds(shifts: ShiftRow[], now: Date): Set<number> | null {
   const live = shifts.filter((s) => s.enabled);
@@ -136,4 +136,35 @@ export function applyRota<T extends { id: number }>(
   const filtered = candidates.filter((c) => onDuty.has(c.id));
   if (filtered.length === 0 && candidates.length > 0) return { channels: candidates, gap: true };
   return { channels: filtered, gap: false };
+}
+
+/** Whose a channel is, and so a shift of it. null = the platform's own: such a
+ *  channel is told about everybody's alarms. */
+interface Owned {
+  orgId: number | null;
+}
+
+/**
+ * Who is told, out of `candidates`, and whose rota has a hole just now.
+ *
+ * Every owner has a rota of their own. Taken together, one shift of a channel
+ * of the platform would make an organisation look as if it had a rota too, with
+ * none of its channels on duty.
+ */
+export function whoIsTold<T extends { id: number } & Owned>(
+  candidates: T[],
+  shifts: Array<ShiftRow & Owned>,
+  now: Date,
+): { channels: T[]; gaps: Array<number | null> } {
+  const channels: T[] = [];
+  const gaps: Array<number | null> = [];
+  for (const owner of new Set(candidates.map((c) => c.orgId))) {
+    const duty = applyRota(
+      candidates.filter((c) => c.orgId === owner),
+      onDutyChannelIds(shifts.filter((s) => s.orgId === owner), now),
+    );
+    channels.push(...duty.channels);
+    if (duty.gap) gaps.push(owner);
+  }
+  return { channels, gaps };
 }

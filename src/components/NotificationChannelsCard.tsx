@@ -34,7 +34,7 @@ export function NotificationChannelsCard() {
     },
     onError: (e) => toast.error(e.message),
   });
-  const toggle = trpc.notifications.toggleChannel.useMutation({ onSuccess: invalidate, onError: (e) => toast.error(e.message) });
+  const toggle = trpc.notifications.updateChannel.useMutation({ onSuccess: invalidate, onError: (e) => toast.error(e.message) });
   const remove = trpc.notifications.removeChannel.useMutation({
     onSuccess: () => {
       invalidate();
@@ -42,8 +42,6 @@ export function NotificationChannelsCard() {
     },
     onError: (e) => toast.error(e.message),
   });
-
-  const truncate = (s: string) => (s.length > 18 ? `${s.slice(0, 10)}…${s.slice(-4)}` : s);
 
   return (
     <Card>
@@ -103,9 +101,7 @@ export function NotificationChannelsCard() {
               <TableRow key={c.id} className={c.enabled ? "" : "opacity-50"}>
                 <TableCell>{c.name}</TableCell>
                 <TableCell>{c.type}</TableCell>
-                <TableCell className="font-mono text-xs" title={c.type === "email" ? c.target : undefined}>
-                  {c.type === "email" ? c.target : truncate(c.target)}
-                </TableCell>
+                <TableCell className="font-mono text-xs">{c.target ?? "—"}</TableCell>
                 <TableCell>{c.escalation ? "✓" : "—"}</TableCell>
                 <TableCell>
                   {canConfigure ? (

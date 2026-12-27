@@ -44,7 +44,7 @@ describe("splitting .sql files", () => {
   });
 
   it("splits every shipped file into statements that start with a verb", () => {
-    const verb = /^(ALTER|CREATE|UPDATE|INSERT|DROP|SELECT|CALL|GRANT|DO|COMMENT)\b/i;
+    const verb = /^(ALTER|CREATE|UPDATE|INSERT|DELETE|DROP|SELECT|CALL|GRANT|DO|COMMENT)\b/i;
     for (const s of splitMysql(snapshot)) expect(s).toMatch(verb);
     for (const m of readMigrations(MIGRATIONS)) {
       const parts = splitMysql(m.body);

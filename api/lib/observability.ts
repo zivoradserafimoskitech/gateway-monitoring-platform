@@ -2,9 +2,9 @@
 // middleware, and a platform watchdog that raises (and auto-resolves) alarms
 // when ingestion itself is unhealthy (MQTT disconnected, poller stalled).
 // Watchdog alarms flow through the normal C2 notification path.
-import { gte, lt, sql } from "drizzle-orm";
+import { eq, gte, lt, sql, type SQL } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { replicaHeartbeats } from "@db/schema";
+import { alarms, replicaHeartbeats } from "@db/schema";
 import { getTelemetryStats } from "../telemetry";
 import { getMqttStatus } from "../mqtt/service";
 import { getPollerStatus } from "../poller/service";
@@ -118,6 +118,9 @@ export function httpRequestDone(method: string, rawPath: string, status: number,
 const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 
 interface InventoryCounts {
+  /** To people and to other systems: not sent yet, and given up within a day. */
+  messages: { waiting: number; failed: number };
+  events: { waiting: number; failed: number };
   activeAlarms: number;
   gatewaysOnline: number;
   gatewaysOffline: number;
@@ -137,7 +140,16 @@ async function inventoryCounts(): Promise<InventoryCounts | null> {
       sql`select sum(status = 'online') as online, sum(status != 'online') as offline from gateways`,
     );
     const meterRow = await one<{ n: number }>(sql`select count(*) as n from meters`);
+    const queue = async (table: SQL, givenUp: string): Promise<{ waiting: number; failed: number }> => {
+      const row = await one<{ waiting: number | null; failed: number | null }>(
+        sql`select sum(status = 'pending') as waiting, sum(status = ${givenUp}) as failed from ${table}
+            where status = 'pending' or (status = ${givenUp} and created_at > now() - interval 1 day)`,
+      );
+      return { waiting: Number(row?.waiting ?? 0), failed: Number(row?.failed ?? 0) };
+    };
     return {
+      messages: await queue(sql`alarm_notifications`, "failed"),
+      events: await queue(sql`webhook_deliveries`, "dead"),
       activeAlarms: Number(alarmRow?.n ?? 0),
       gatewaysOnline: Number(gwRow?.online ?? 0),
       gatewaysOffline: Number(gwRow?.offline ?? 0),
@@ -221,6 +233,14 @@ export async function metricsText(): Promise<string> {
       "# HELP enertrek_meters_total Registered meters/devices",
       "# TYPE enertrek_meters_total gauge",
       `enertrek_meters_total ${inventory.meters}`,
+      "# HELP enertrek_outbox_waiting Messages about alarms and webhook events that have not been delivered yet",
+      "# TYPE enertrek_outbox_waiting gauge",
+      `enertrek_outbox_waiting{queue="alarm-messages"} ${inventory.messages.waiting}`,
+      `enertrek_outbox_waiting{queue="webhooks"} ${inventory.events.waiting}`,
+      "# HELP enertrek_outbox_failed_last_day Those given up of the last 24 hours",
+      "# TYPE enertrek_outbox_failed_last_day gauge",
+      `enertrek_outbox_failed_last_day{queue="alarm-messages"} ${inventory.messages.failed}`,
+      `enertrek_outbox_failed_last_day{queue="webhooks"} ${inventory.events.failed}`,
     );
   }
   lines.push(
@@ -279,16 +299,22 @@ export function componentDown(beats: Heartbeat[], component: string): Heartbeat 
   return mine.length > 0 && mine.every((b) => !b.ok) ? mine[0] : null;
 }
 
+const DEAF = {
+  stopped: "it receives nothing from the devices, because the MQTT client is not running",
+  disconnected: "it receives nothing from the devices, because there is no connection to the MQTT broker",
+  refused: "it receives nothing from the devices, because the MQTT broker refuses the subscription",
+};
+
 /** What this replica knows about itself. A component it does not run is absent. */
 function ownBeats(): Heartbeat[] {
   const mqtt = getMqttStatus();
   const receiving = mqtt.running && mqtt.subscribed;
-  const why = !mqtt.running ? "not running" : !mqtt.connected ? "disconnected" : "connected but not subscribed";
+  const deaf = !mqtt.running ? DEAF.stopped : !mqtt.connected ? DEAF.disconnected : DEAF.refused;
   const beats: Heartbeat[] = [
     {
       component: "mqtt",
       ok: receiving,
-      detail: receiving ? null : `MQTT ingestion is ${why}${mqtt.running && mqtt.lastError ? ` (${mqtt.lastError})` : ""}`,
+      detail: receiving ? null : mqtt.running && mqtt.lastError ? `${deaf} (${mqtt.lastError})` : deaf,
     },
   ];
   const failed = loopStates().filter((l) => !l.started);
@@ -308,15 +334,15 @@ function ownBeats(): Heartbeat[] {
     beats.push({
       component: "poller",
       ok: !stalled,
-      detail: stalled ? `${devices.length} Modbus device(s) configured but no successful poll in the last 5 minutes` : null,
+      detail: stalled ? `none of the ${devices.length} directly connected devices has answered in the last 5 minutes` : null,
     });
   }
   return beats;
 }
 
 async function setWatchdogCondition(metric: string, down: Heartbeat | null): Promise<void> {
-  if (down) await openAlarm({ metric, severity: "critical", message: `Platform watchdog: ${down.detail ?? "failing"}` });
-  else await closeAlarms(metric);
+  if (down) await openAlarm({ metric, severity: "critical", message: `Platform: ${down.detail}` });
+  else await closeAlarms(eq(alarms.metric, metric));
 }
 
 // Exported for the C9 probe (scripts/probe-v7-observability.ts).

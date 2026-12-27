@@ -18,6 +18,7 @@ import {
   primaryKey,
 } from "drizzle-orm/mysql-core";
 import type { ControlSource, SetpointStatus, SocBlock } from "@contracts/ems";
+import type { Language } from "@contracts/server-texts";
 
 // ─── Sites ───────────────────────────────────────────────────────────────────
 export const sites = mysqlTable(
@@ -201,7 +202,7 @@ export const alarmRules = mysqlTable(
   {
     id: serial("id").primaryKey(),
     name: varchar("name", { length: 255 }).notNull(),
-    // metric key, e.g. voltageL1, activePowerKw, frequencyHz, powerFactor, gatewayOffline
+    // metric key, e.g. voltageL1, activePowerKw, frequencyHz, powerFactor
     metric: varchar("metric", { length: 64 }).notNull(),
     // gt/lt compare the value against `threshold`. "stuck" is §9.7 data
     // quality: the value has not CHANGED for `threshold` seconds, which is the
@@ -364,8 +365,14 @@ export const alarms = mysqlTable(
     // anyone wanted silenced.
     suppressedReason: varchar("suppressed_reason", { length: 255 }),
     triggeredAt: timestamp("triggered_at").notNull().defaultNow(),
+    // When it was handed to the channels. NULL: nobody has been told yet, and
+    // the sweep (api/alarms/announce.ts) does so as soon as nothing silences it.
+    announcedAt: timestamp("announced_at"),
     acknowledgedAt: timestamp("acknowledged_at"),
+    acknowledgedBy: bigint("acknowledged_by", { mode: "number", unsigned: true }),
     resolvedAt: timestamp("resolved_at"),
+    // The person who closed it. NULL: the condition ended by itself.
+    resolvedBy: bigint("resolved_by", { mode: "number", unsigned: true }),
     // v5 #7: race-proof alarm dedup. While an alarm is active/acknowledged this
     // generated key holds rule:meter:gateway:metric; resolving NULLs it (MySQL
     // allows many NULLs in a unique index). Concurrent evaluators can't insert
@@ -814,6 +821,8 @@ export const notificationChannels = mysqlTable(
     // alarms; escalation=false receive the initial breach notification.
     escalation: int("escalation").notNull().default(0),
     enabled: int("enabled").notNull().default(1),
+    // The language in which people are told (contracts/server-texts.ts).
+    language: varchar("language", { length: 5 }).$type<Language>().notNull().default("en"),
     // Owning org. NULL = global channel (superadmin-managed) — it receives
     // every org's alarms, which is why only a superadmin may create one.
     // Without this column every tenant's alarms went to every tenant's
@@ -835,7 +844,13 @@ export const alarmNotifications = mysqlTable(
     // it clears. Without it an operator who got the page never learns the
     // condition ended.
     kind: mysqlEnum("kind", ["initial", "escalation", "resolved"]).notNull().default("initial"),
-    status: mysqlEnum("status", ["sent", "failed"]).notNull(),
+    // A queue (api/alarms/deliver.ts): "pending" until it has gone out or has
+    // been given up. "skipped": there was no more need to tell.
+    status: mysqlEnum("status", ["sent", "failed", "pending", "skipped"]).notNull(),
+    attempts: int("attempts").notNull().default(0),
+    // While it is being sent: when it is taken for lost and sent again.
+    nextAttemptAt: timestamp("next_attempt_at"),
+    sentAt: timestamp("sent_at"),
     error: varchar("error", { length: 500 }),
     // Denormalized from the alarm's meter/gateway so delivery history can be
     // listed per tenant without joining the whole alarm chain.
@@ -844,7 +859,10 @@ export const alarmNotifications = mysqlTable(
   },
   (t) => [
     index("alarm_notif_alarm_idx").on(t.alarmId),
-    index("alarm_notif_kind_idx").on(t.alarmId, t.kind, t.channelId),
+    // A channel is told once about each: whichever replica gets there first.
+    uniqueIndex("alarm_notif_once_uniq").on(t.alarmId, t.kind, t.channelId),
+    index("alarm_notif_due_idx").on(t.status, t.nextAttemptAt),
+    index("alarm_notif_channel_idx").on(t.channelId, t.status),
     index("alarm_notif_org_idx").on(t.orgId),
   ],
 );

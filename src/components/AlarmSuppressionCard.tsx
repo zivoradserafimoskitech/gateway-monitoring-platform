@@ -60,7 +60,7 @@ export function AlarmSuppressionCard() {
     },
     onError: (e) => toast.error(e.message),
   });
-  const remove = trpc.notifications.removeSuppression.useMutation({
+  const remove = trpc.notifications.endSuppression.useMutation({
     onSuccess: invalidate,
     onError: (e) => toast.error(e.message),
   });
