@@ -3,8 +3,8 @@
 //   1. Read verification   — poll every key, flag range/scaling anomalies
 //   2. Sign convention     — command 5% discharge (via the EXISTING gated
 //                            control path — the commissioning override must be
-//                            on for a draft profile), record whether
-//                            batteryPowerKw reads positive or negative
+//                            on for a draft profile) and say what the battery
+//                            does; the platform reads batteryPowerKw itself
 //   3. Control round-trip  — write+read-back per writable key, raw vs scaled
 //   4. Range confirmation  — min/max = nameplate, not the register range
 // Completion is ADMIN-ONLY and clears the commissioning override.
@@ -59,8 +59,6 @@ interface ReadRow {
   flags: string[];
 }
 
-const isPowerKey = (key: string, unit?: string): boolean => /power/i.test(key) || unit === "kW" || unit === "W";
-
 export function ProfileVerifyWizard({
   id,
   model,
@@ -69,6 +67,8 @@ export function ProfileVerifyWizard({
   allowUnverifiedControl,
   dischargePositive,
   controllable,
+  needsSign,
+  readsBatteryPower,
 }: {
   id: number;
   model: string;
@@ -77,6 +77,8 @@ export function ProfileVerifyWizard({
   allowUnverifiedControl: boolean;
   dischargePositive: boolean | null;
   controllable: ControllableMap | null;
+  needsSign: boolean;
+  readsBatteryPower: boolean;
 }) {
   const { t } = useI18n();
   const s = t.settings;
@@ -91,6 +93,8 @@ export function ProfileVerifyWizard({
   const [readError, setReadError] = useState<string | null>(null);
   const [readConfirmed, setReadConfirmed] = useState(false);
   const [signRecorded, setSignRecorded] = useState<boolean | null>(dischargePositive);
+  /** The battery discharges because the wizard told it to. */
+  const [running, setRunning] = useState(false);
   const [roundTripsOk, setRoundTripsOk] = useState<string[]>([]);
   const [roundTripResults, setRoundTripResults] = useState<Record<string, { status: string; detail: string; expectedRaw: number; raw?: number; scaled?: number }>>({});
   const [roundTripValues, setRoundTripValues] = useState<Record<string, string>>({});
@@ -106,11 +110,8 @@ export function ProfileVerifyWizard({
   );
 
   const writableKeys = Object.keys(controllable ?? {});
-  const powerSetpointKey = writableKeys.find((k) => isPowerKey(k, controllable?.[k]?.unit));
-  const needsSign = !!powerSetpointKey;
-  const nameplateMax = powerSetpointKey ? Math.max(Math.abs(controllable![powerSetpointKey].min), Math.abs(controllable![powerSetpointKey].max)) : 0;
 
-  // Step gating (mirrors api/profile-import/verify.ts benchStepStates):
+  // The steps are taken in order: read → sign → control → range.
   const readDone = readConfirmed;
   const signDone = !needsSign || signRecorded !== null;
   const controlDone = writableKeys.every((k) => roundTripsOk.includes(k));
@@ -126,10 +127,11 @@ export function ProfileVerifyWizard({
     onError: (e) => toast.error(e.message),
   });
   const verifySign = trpc.profiles.verifySign.useMutation({
-    onSuccess: (_r, v) => {
-      setSignRecorded(v.dischargePositive);
+    onSuccess: (res) => {
+      setSignRecorded(res.dischargePositive);
+      setRunning(false);
       utils.profiles.list.invalidate();
-      toast.success(s.verifySignRecorded);
+      if (!res.setpointTurned) toast.success(s.verifySignRecorded);
     },
     onError: (e) => toast.error(e.message),
   });
@@ -137,7 +139,8 @@ export function ProfileVerifyWizard({
     onSuccess: () => utils.profiles.list.invalidate(),
     onError: (e) => toast.error(e.message),
   });
-  const discharge = trpc.control.execute.useMutation({
+  const signTest = trpc.profiles.signTestPower.useMutation({
+    onSuccess: (res, v) => setRunning(v.run && res.ok),
     onError: (e) => toast.error(e.message),
   });
   const roundTrip = trpc.profiles.verifyControlRoundTrip.useMutation({
@@ -269,54 +272,53 @@ export function ProfileVerifyWizard({
         {/* Step 2 — sign convention */}
         <div className={stepClass(readDone, signDone)}>
           <p className="text-sm font-semibold">{s.verifyStepSign}</p>
-          {needsSign ? (
+          {needsSign || readsBatteryPower ? (
             <>
-              <p className="text-xs text-muted-foreground">{s.verifySignHint}</p>
-              <div className="flex flex-wrap items-center gap-2">
-                {isAdmin &&
-                  (allowUnverifiedControl ? (
-                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
-                      ⚠ {s.commissioningOverride}
-                    </span>
-                  ) : (
-                    <Button variant="outline" size="sm" disabled={setOverride.isPending} onClick={() => setOverride.mutate({ id, allowUnverifiedControl: true })}>
-                      {s.verifyEnableOverride}
+              {needsSign && (
+                <>
+                  <p className="text-xs text-muted-foreground">{s.verifySignHint}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isAdmin &&
+                      (allowUnverifiedControl ? (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
+                          ⚠ {s.commissioningOverride}
+                        </span>
+                      ) : (
+                        <Button variant="outline" size="sm" disabled={setOverride.isPending} onClick={() => setOverride.mutate({ id, allowUnverifiedControl: true })}>
+                          {s.verifyEnableOverride}
+                        </Button>
+                      ))}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={deviceId == null || (verificationStatus === "draft" && !allowUnverifiedControl) || signTest.isPending}
+                      onClick={() => deviceId != null && signTest.mutate({ profileId: id, deviceId, run: !running })}
+                    >
+                      {running ? s.verifyStopDischarge : s.verifyCommandDischarge}
                     </Button>
-                  ))}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={deviceId == null || !allowUnverifiedControl || discharge.isPending}
-                  onClick={() =>
-                    deviceId != null &&
-                    powerSetpointKey &&
-                    discharge.mutate({ meterId: deviceId, key: powerSetpointKey, value: Math.round(nameplateMax * 0.05 * 100) / 100 })
-                  }
-                >
-                  {s.verifyCommandDischarge} ({powerSetpointKey} = {Math.round(nameplateMax * 0.05 * 100) / 100} {controllable?.[powerSetpointKey!]?.unit ?? ""})
-                </Button>
-                {discharge.data && <span className="text-xs text-muted-foreground">{discharge.data.detail}</span>}
-              </div>
+                    {signTest.data && <span className="text-xs text-muted-foreground">{signTest.data.detail}</span>}
+                  </div>
+                </>
+              )}
               <p className="text-sm font-medium">{s.verifySignQuestion}</p>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant={signRecorded === true ? "default" : "outline"}
-                  disabled={deviceId == null || verifySign.isPending}
-                  onClick={() => deviceId != null && verifySign.mutate({ profileId: id, deviceId, dischargePositive: true })}
-                >
-                  {s.verifyPositive}
-                </Button>
-                <Button
-                  size="sm"
-                  variant={signRecorded === false ? "default" : "outline"}
-                  disabled={deviceId == null || verifySign.isPending}
-                  onClick={() => deviceId != null && verifySign.mutate({ profileId: id, deviceId, dischargePositive: false })}
-                >
-                  {s.verifyNegative}
-                </Button>
-                {signRecorded !== null && <span className="text-xs text-emerald-700">✓ {s.verifySignRecorded}</span>}
+              <div className="flex flex-wrap items-center gap-2">
+                {([true, false] as const).map((discharging) => (
+                  <Button
+                    key={String(discharging)}
+                    size="sm"
+                    variant="outline"
+                    disabled={deviceId == null || (needsSign && !running) || verifySign.isPending}
+                    onClick={() => deviceId != null && verifySign.mutate({ profileId: id, deviceId, discharging, commanded: running })}
+                  >
+                    {discharging ? s.verifyDischarges : s.verifyCharges}
+                  </Button>
+                ))}
+                {signRecorded !== null && (
+                  <span className="text-xs text-emerald-700">✓ {signRecorded ? s.verifySignSame : s.verifySignTurned}</span>
+                )}
               </div>
+              {verifySign.data?.setpointTurned && <p className="text-sm text-amber-700">{s.verifySetpointTurned}</p>}
+              {verifySign.data?.stopped === false && <p className="text-sm text-red-600">{s.verifyNotStopped}</p>}
             </>
           ) : (
             <p className="text-xs text-muted-foreground">{s.verifySignNotNeeded}</p>

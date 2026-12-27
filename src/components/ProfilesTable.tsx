@@ -55,6 +55,7 @@ export interface ProfileRowData {
   dischargePositive: boolean | null;
   controllable: unknown;
   registerMap: unknown;
+  needsSignTest: boolean;
 }
 
 // Wave 5 / T1: verification status badge — draft profiles block control
@@ -349,6 +350,8 @@ function ProfileTableRow({
               allowUnverifiedControl={p.allowUnverifiedControl}
               dischargePositive={p.dischargePositive}
               controllable={controllable}
+              needsSign={p.needsSignTest}
+              readsBatteryPower={registerMap.some((d) => d.key === "batteryPowerKw")}
             />
             <Button
               variant="ghost"

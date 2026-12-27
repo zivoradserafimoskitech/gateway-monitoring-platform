@@ -8,7 +8,7 @@ import { getTelemetryWriter, getTelemetryStore } from "../telemetry";
 import { markMeterSeen } from "./liveness";
 import type { MetricKey, RegisterDef } from "@contracts/modbus";
 import { DEFAULT_REGISTER_MAPS, DEFAULT_METER_PHASES } from "@contracts/modbus";
-import { parseResponse, decodeRegisters, registerSpan, buildBlocks, mapForUnit } from "../modbus";
+import { parseResponse, decodeRegisters, inPlatformSign, registerSpan, buildBlocks, mapForUnit } from "../modbus";
 import { isInMaintenance, notifyAlarmBreach, notifyAlarmResolved } from "../alarms/notify";
 import { alarmTransition } from "../alarms/hysteresis";
 import { confirmStuck, stuckStep, type StuckRecord } from "../alarms/stuck";
@@ -17,10 +17,16 @@ import { pump, takeAnswer, takeBatch } from "./c30-bus";
 import type { C30Request, Gateway, Meter } from "@db/schema";
 
 // ─── Register maps (DB-backed, seeded from defaults) ────────────────────────
+interface ProfileMeta {
+  deviceType: string;
+  brand: string | null;
+  /** Its batteryPowerKw is positive while charging. */
+  chargePositive: boolean;
+}
 let profileCache: {
   at: number;
   maps: Map<string, RegisterDef[]>;
-  meta: Map<string, { deviceType: string; brand: string | null }>;
+  meta: Map<string, ProfileMeta>;
 } | null = null;
 
 export async function getRegisterMaps(): Promise<Map<string, RegisterDef[]>> {
@@ -39,17 +45,17 @@ export async function getRegisterMaps(): Promise<Map<string, RegisterDef[]>> {
     rows = await db.select().from(deviceProfiles);
   }
   const maps = new Map<string, RegisterDef[]>();
-  const meta = new Map<string, { deviceType: string; brand: string | null }>();
+  const meta = new Map<string, ProfileMeta>();
   for (const r of rows) {
-    maps.set(r.model, r.registerMap as RegisterDef[]);
-    meta.set(r.model, { deviceType: r.deviceType, brand: r.brand });
+    maps.set(r.model, inPlatformSign(r.registerMap as RegisterDef[], r.dischargePositive));
+    meta.set(r.model, { deviceType: r.deviceType, brand: r.brand, chargePositive: r.dischargePositive === false });
   }
   profileCache = { at: Date.now(), maps, meta };
   return maps;
 }
 
 // v6/R10: profile metadata (deviceType/brand) for auto-provisioning.
-export async function getProfileMeta(): Promise<Map<string, { deviceType: string; brand: string | null }>> {
+export async function getProfileMeta(): Promise<Map<string, ProfileMeta>> {
   await getRegisterMaps();
   return profileCache!.meta;
 }
@@ -627,6 +633,7 @@ export async function handleG30Message(
   }
   const readings = parseG30Payload(payload);
   const maps = await getRegisterMaps();
+  const profiles = await getProfileMeta();
   let count = 0;
   for (const r of readings) {
     const meter = await ensureMeter(gateway, r.addr, r.model);
@@ -636,6 +643,7 @@ export async function handleG30Message(
     // v6/R8: also accept the profile's open keys (PV/BESS/weather telemetry).
     const values = normalizeValues(r.data, hints, map?.map((d) => d.key));
     if (Object.keys(values).length === 0) continue;
+    if (values.batteryPowerKw !== undefined && profiles.get(meter.model)?.chargePositive) values.batteryPowerKw = 0 - values.batteryPowerKw;
     await persistTelemetry(meter, values, r.data);
     count++;
   }

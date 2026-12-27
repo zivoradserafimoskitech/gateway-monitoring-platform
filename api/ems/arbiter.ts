@@ -230,7 +230,7 @@ export function decideBatteries(input: {
       if (asItIs <= c.thresholdKw && asItIs >= c.thresholdKw - band) wanted = running.target;
     }
     const kw = Math.max(base, Math.min(wanted, most));
-    if (kw > base) raise(kw, `${show(without)} without it, limit ${show(c.thresholdKw)}`, null);
+    if (kw > base) raise(kw, `the meter would show ${show(without)}, limit ${show(c.thresholdKw)}`, null);
     else if (blocked && !out.has(b.meterId)) raise(0, blockedReason(blocked, b.soc, limits), blocked);
   }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { limitChannel, powerChannel, standstillWrites, toLimitPct } from "./power";
+import { encodeSetpoint } from "../control/encode";
+import { limitChannel, powerChannel, standstillWrites, toLimitPct, turnedAround } from "./power";
 
 const kw = (address: number, min: number, max: number, extra = {}) => ({ address, min, max, unit: "kW", ...extra });
 
@@ -47,6 +48,30 @@ describe("powerChannel", () => {
     expect(powerChannel({ overVoltageTrip: { address: 1, min: 0, max: 900, unit: "V" } })).toBeNull();
     // A register that cannot say "stop" is no way to run a battery.
     expect(powerChannel({ activePowerSetpointKw: kw(1, 5, 50) })).toBeNull();
+  });
+});
+
+describe("turnedAround", () => {
+  const writes = (map: Parameters<typeof powerChannel>[0], kw: number) =>
+    powerChannel(map)!.writes(kw).map((w) => [map[w.key].address, encodeSetpoint(map[w.key], w.value).raw]);
+
+  it("makes a signed register count the other way", () => {
+    const map = { activePowerKw: { address: 7, min: -50, max: 50, scale: 10, unit: "kW" } };
+    expect(writes(map, 20)).toEqual([[7, 200]]);
+    expect(writes(turnedAround(map)!, 20)).toEqual([[7, -200]]);
+    expect(turnedAround(turnedAround(map)!)).toEqual(map);
+  });
+
+  it("gives each of two registers the other's name", () => {
+    const map = { chargePowerKw: { address: 1, min: 0, max: 40 }, dischargePowerKw: { address: 2, min: 0, max: 50 }, mode: { address: 9, min: 0, max: 3 } };
+    const turned = turnedAround(map)!;
+    expect(writes(turned, 20)).toEqual([[2, 0], [1, 20]]);
+    expect(turned.mode).toBe(map.mode);
+    expect(turnedAround({ dischargePowerKw: map.dischargePowerKw })).toEqual({ chargePowerKw: map.dischargePowerKw });
+  });
+
+  it("is nothing where the power cannot be set", () => {
+    expect(turnedAround({ activePowerLimitPct: { address: 1, min: 0, max: 100, unit: "%" } })).toBeNull();
   });
 });
 

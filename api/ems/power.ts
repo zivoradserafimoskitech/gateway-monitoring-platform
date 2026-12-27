@@ -74,6 +74,22 @@ export function powerChannel(map: ControllableMap): PowerChannel | null {
   return powers.length === 1 ? signedChannel(...powers[0]) : null;
 }
 
+/**
+ * The same map for a device that charges when it is told to discharge: a signed
+ * register counts the other way round, and of two registers each has the
+ * other's name. Null when the power cannot be set at all.
+ */
+export function turnedAround(map: ControllableMap): ControllableMap | null {
+  const channel = powerChannel(map);
+  if (!channel) return null;
+  const { chargePowerKw: charge, dischargePowerKw: discharge, ...rest } = map;
+  const [{ key }] = channel.writes(0);
+  if (key !== "chargePowerKw" && key !== "dischargePowerKw") {
+    return { ...map, [key]: { ...map[key], scale: -(map[key].scale ?? 1) } };
+  }
+  return { ...rest, ...(discharge && { chargePowerKw: discharge }), ...(charge && { dischargePowerKw: charge }) };
+}
+
 /** The register that limits an inverter's production, as % of rated power. */
 export const LIMIT_KEY = "activePowerLimitPct";
 

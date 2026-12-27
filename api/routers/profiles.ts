@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { createRouter, authed, operator, admin } from "../middleware";
 import { getDb } from "../queries/connection";
 import { commissioningSignoffs, deviceProfiles, sites, gateways, meters } from "@db/schema";
+import type { Meter } from "@db/schema";
 import { siteChecklist, FRESHNESS_MS } from "../commissioning/evaluate";
 import { checklistSummary } from "@contracts/commissioning";
 import { type RegisterDef } from "@contracts/modbus";
@@ -20,9 +21,12 @@ import {
   type ImportError,
 } from "../profile-import/csv";
 import { readDeviceRegisters, type LiveValue } from "../profile-import/preview";
-import { computeReadFlags, hasPowerSetpoint, nameplateAbsMax } from "../profile-import/verify";
+import { computeReadFlags, nameplateAbsMax, needsSignTest } from "../profile-import/verify";
 import { ControlError, executeAndLog, UNVERIFIED_OVERRIDE_WARNING } from "../control/execute";
-import { encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
+import { controllableProblem, encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
+import { abilities } from "../ems/abilities";
+import { powerChannel, turnedAround, type RegisterWrite } from "../ems/power";
+import { getTelemetryStore } from "../telemetry";
 
 // v7/C8: reject non-IANA timezones at the API boundary (Intl is the validator).
 function assertValidTz(tz: string): void {
@@ -58,8 +62,12 @@ const registerDefSchema = z.object({
 
 export const profilesRouter = createRouter({
   list: authed.query(async () => {
-    const db = getDb();
-    return db.select().from(deviceProfiles).orderBy(deviceProfiles.model);
+    const rows = await getDb().select().from(deviceProfiles).orderBy(deviceProfiles.model);
+    return rows.map((p) => ({
+      ...p,
+      power: abilities({ controllable: p.controllable, verification: p.verificationStatus, override: p.allowUnverifiedControl }).power,
+      needsSignTest: needsSignTest(p.deviceType, parseJson<ControllableMap>(p.controllable)),
+    }));
   }),
 
   // Device profiles are a GLOBAL catalogue shared by every tenant, and the
@@ -344,21 +352,72 @@ export const profilesRouter = createRouter({
       return { ok: res.ok, error: res.error, nameplateAbsMax: nameplate ?? null, rows };
     }),
 
-  // Step 2 — sign convention: record the operator's answer to "we commanded a
-  // small discharge; does batteryPowerKw read positive or negative?" on the
-  // profile. The discharge command itself goes through control.execute — on a
-  // draft profile that requires allowUnverifiedControl (no bypass here).
+  // Step 2 — which way round the device counts. First a small discharge is
+  // commanded, through the same control path as everything else: on a draft
+  // profile that requires allowUnverifiedControl.
+  signTestPower: operator
+    .input(z.object({ profileId: z.number(), deviceId: z.number(), run: z.boolean() }))
+    .mutation(async ({ input, ctx }) => {
+      const profile = await loadProfile(input.profileId);
+      const meter = await loadMeterForVerify(ctx.user, input.deviceId);
+      assertModelMatch(profile, meter);
+      const channel = powerChannel(parseJson<ControllableMap>(profile.controllable) ?? {});
+      if (!channel || channel.maxKw <= 0) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "The profile has no register that sets this device's discharge power." });
+      }
+      const kw = input.run ? Math.round(channel.maxKw * SIGN_TEST_SHARE * 100) / 100 : 0;
+      const result = await writeAll(meter, channel.writes(kw), ctx.user?.id ?? null);
+      return { kw, ...result };
+    }),
+
+  // Then the operator says what the battery does. What its register shows at
+  // that moment is read here: a person who had to report both used to turn the
+  // sign back when the test was repeated on a profile that was right already.
   verifySign: operator
-    .input(z.object({ profileId: z.number(), deviceId: z.number(), dischargePositive: z.boolean() }))
+    .input(
+      z.object({
+        profileId: z.number(),
+        deviceId: z.number(),
+        discharging: z.boolean(),
+        /** The battery is doing this because signTestPower told it to discharge. */
+        commanded: z.boolean().default(false),
+      }),
+    )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const profile = await loadProfile(input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
-      await db.update(deviceProfiles).set({ dischargePositive: input.dischargePositive }).where(eq(deviceProfiles.id, profile.id));
+      const controllable = parseJson<ControllableMap>(profile.controllable) ?? {};
+      const channel = powerChannel(controllable);
+      const reads = await batteryPowerByDevice(profile, meter);
+      if (reads !== null && Math.abs(reads) < Math.max(0.05, 0.005 * (channel?.maxKw ?? 0))) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `batteryPowerKw reads ${reads} kW, which is too little to tell a direction. Wait until the battery has started, or run it at a higher power, and answer again.`,
+        });
+      }
+      const stopped = input.commanded && channel ? (await writeAll(meter, channel.writes(0), ctx.user?.id ?? null)).ok : true;
+
+      // Told to discharge, and it charges: the setpoint counts the other way.
+      if (input.commanded && !input.discharging) {
+        const turned = turnedAround(controllable)!;
+        const problem = Object.values(turned).flatMap((def) => controllableProblem(def) ?? []).at(0);
+        if (problem) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `The battery charges when it is told to discharge, and the setpoint cannot simply be turned round (${problem}). Correct the register map.`,
+          });
+        }
+        await db.update(deviceProfiles).set({ controllable: turned, dischargePositive: null }).where(eq(deviceProfiles.id, profile.id));
+        invalidateProfileCache();
+        return { setpointTurned: true as const, reads, dischargePositive: null, stopped };
+      }
+
+      const dischargePositive = reads === null || (reads > 0) === input.discharging;
+      await db.update(deviceProfiles).set({ dischargePositive }).where(eq(deviceProfiles.id, profile.id));
       invalidateProfileCache();
-      const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, profile.id)).limit(1);
-      return rows[0];
+      return { setpointTurned: false as const, reads, dischargePositive, stopped };
     }),
 
   // Step 3 — control round-trip: write a small safe value for ONE writable
@@ -439,12 +498,12 @@ export const profilesRouter = createRouter({
       const db = getDb();
       const profile = await loadProfile(input.profileId);
       const controllable = parseJson<ControllableMap>(profile.controllable);
-      if (hasPowerSetpoint(controllable) && profile.dischargePositive === null) {
+      if (needsSignTest(profile.deviceType, controllable) && profile.dischargePositive === null) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
-            "Sign convention not recorded — this profile has a controllable power setpoint, so bench " +
-            "verification requires the step-2 answer (does batteryPowerKw read positive while discharging?).",
+            "Sign convention not recorded — the power of this battery can be set, so bench verification " +
+            "requires step 2 (does it discharge when told to, and what does batteryPowerKw read then?).",
         });
       }
       const verifiedNotes =
@@ -500,6 +559,43 @@ async function loadMeterForVerify(user: Parameters<typeof assertOrgWrite>[0], de
   if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
   assertOrgWrite(user, rows[0].orgId, "Device"); // v8/D2
   return rows[0];
+}
+
+/** Part of the rated power that is commanded to see which way the battery goes. */
+const SIGN_TEST_SHARE = 0.05;
+
+/** A power setpoint, all of its registers. */
+async function writeAll(meter: Meter, writes: RegisterWrite[], userId: number | null): Promise<{ ok: boolean; detail: string }> {
+  const details: string[] = [];
+  let ok = true;
+  for (const w of writes) {
+    try {
+      const result = await executeAndLog(meter, w.key, w.value, userId);
+      ok &&= result.status === "ok";
+      details.push(result.detail);
+    } catch (err) {
+      if (err instanceof ControlError) throw new TRPCError({ code: "BAD_REQUEST", message: err.message });
+      throw err;
+    }
+  }
+  return { ok, detail: details.join("; ") };
+}
+
+/** The battery's power as the device itself signs it; null when it does not
+ *  report one, and there is nothing to be turned round. */
+async function batteryPowerByDevice(profile: Awaited<ReturnType<typeof loadProfile>>, meter: Meter): Promise<number | null> {
+  const def = (parseJson<RegisterDef[]>(profile.registerMap) ?? []).find((d) => d.key === "batteryPowerKw");
+  if (!def) return null;
+  const live = await readDeviceRegisters(meter, [def]);
+  const value = live.values.batteryPowerKw?.value;
+  if (value !== undefined) return value;
+  // Behind a G30 nothing can be asked; its last report is in the platform's sign.
+  const last = (await getTelemetryStore().recentForControl([meter.id])).get(meter.id)?.batteryPowerKw?.value;
+  if (last !== undefined) return profile.dischargePositive === false ? 0 - last : last;
+  throw new TRPCError({
+    code: "BAD_REQUEST",
+    message: `batteryPowerKw could not be read: ${live.values.batteryPowerKw?.error ?? live.error ?? "no recent value"}`,
+  });
 }
 
 function assertModelMatch(profile: { model: string }, meter: { model: string }): void {

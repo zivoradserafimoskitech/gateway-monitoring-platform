@@ -100,6 +100,7 @@ function profileRow(over: Record<string, unknown> = {}) {
     id: 1,
     model: "vendor-x-bess-100",
     label: "Vendor X BESS 100kW",
+    deviceType: "bess",
     verificationStatus: "draft",
     allowUnverifiedControl: false,
     dischargePositive: null,
@@ -185,17 +186,64 @@ test("verifyRead: device/profile model mismatch and viewer RBAC rejected", async
 
 // ─── verifySign ─────────────────────────────────────────────────────────────
 
-test("verifySign: records the operator's sign-convention answer on the profile", async () => {
-  await caller("operator").verifySign({ profileId: 1, deviceId: 5, dischargePositive: true });
+const reads = (value: number) => void (state.live.values = { batteryPowerKw: { key: "batteryPowerKw", raw: value * 10, value } });
+
+test("verifySign: the operator says what the battery does, the register's sign is read", async () => {
+  const answer = (discharging: boolean) => caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging });
+  reads(4.9);
+  assert.deepEqual(await answer(true), { setpointTurned: false, reads: 4.9, dischargePositive: true, stopped: true });
   assert.deepEqual(state.updates.at(-1), { dischargePositive: true });
-  await caller("operator").verifySign({ profileId: 1, deviceId: 5, dischargePositive: false });
-  assert.deepEqual(state.updates.at(-1), { dischargePositive: false });
+  assert.equal((await answer(false)).dischargePositive, false);
+  reads(-4.9);
+  assert.equal((await answer(true)).dischargePositive, false);
+  assert.equal((await answer(false)).dischargePositive, true);
+  // Repeated on a profile that is known to count the other way: same answer.
+  state.profiles = [profileRow({ dischargePositive: false })];
+  assert.equal((await answer(true)).dischargePositive, false);
+});
+
+test("verifySign: nothing is recorded while the battery is not moving, or cannot be read", async () => {
+  reads(0.1);
+  await assert.rejects(caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging: true }), /too little to tell/);
+  state.live = { ok: false, error: "no answer", values: {} };
+  await assert.rejects(caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging: true }), /could not be read: no answer/);
+  assert.deepEqual(state.updates, []);
+});
+
+test("signTestPower: 5 % through the draft gate, and stopped again with the answer", async () => {
+  const run = (on: boolean) => caller("operator").signTestPower({ profileId: 1, deviceId: 5, run: on });
+  await assert.rejects(run(true), (e: Error) => e instanceof TRPCError && /is unverified/.test(e.message));
+  state.profiles = [profileRow({ allowUnverifiedControl: true })];
+  assert.equal((await run(true)).kw, 5);
+  reads(4.9);
+  const res = await caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging: true, commanded: true });
+  assert.equal(res.stopped, true);
+  assert.deepEqual(commandRows().slice(-2).map((c) => [c.controlKey, c.controlValue]), [["activePowerSetpointKw", 5], ["activePowerSetpointKw", 0]]);
+  assert.equal((await run(false)).kw, 0);
+});
+
+test("verifySign: a battery that charges when told to discharge gets its setpoint turned round", async () => {
+  state.profiles = [profileRow({ allowUnverifiedControl: true })];
+  reads(-4.9);
+  const res = await caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging: false, commanded: true });
+  // Not recorded yet: the corrected setpoint has to be tried first.
+  assert.deepEqual([res.setpointTurned, res.dischargePositive, res.stopped], [true, null, true]);
+  assert.deepEqual(state.updates.at(-1), {
+    controllable: { activePowerSetpointKw: { ...CONTROLLABLE.activePowerSetpointKw, scale: -10 } },
+    dischargePositive: null,
+  });
+  // An unsigned register cannot count below zero: that is for a person to solve.
+  state.profiles = [profileRow({ allowUnverifiedControl: true, controllable: { activePowerSetpointKw: { address: 1, min: 0, max: 100, type: "u16", unit: "kW" } } })];
+  await assert.rejects(
+    caller("operator").verifySign({ profileId: 1, deviceId: 5, discharging: false, commanded: true }),
+    /cannot simply be turned round/,
+  );
 });
 
 test("verifySign: unknown profile → NOT_FOUND", async () => {
   state.profiles = [];
   await assert.rejects(
-    caller("operator").verifySign({ profileId: 99, deviceId: 5, dischargePositive: true }),
+    caller("operator").verifySign({ profileId: 99, deviceId: 5, discharging: true }),
     (e: Error) => e instanceof TRPCError && e.code === "NOT_FOUND",
   );
 });

@@ -2,7 +2,7 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
 import { shiftedAddress, type RegisterDef } from "../contracts/modbus";
-import { decodeRegisters } from "../api/modbus";
+import { inPlatformSign, decodeRegisters } from "../api/modbus";
 
 test("shiftedAddress: no stride → unchanged", () => {
   const def: RegisterDef = { key: "socPercent", label: "SOC", address: 105, functionCode: 4, type: "u16", scale: 1, unit: "" };
@@ -63,4 +63,24 @@ test("decodeRegisters: u32 is high-word first", () => {
   buf.writeUInt16BE(0x0000, 10); // low word → 65536 * 0.1 = 6553.6
   const { values } = decodeRegisters(defs, buf, 0);
   assert.ok(Math.abs(values.energyTotalKwh - 6553.6) < 1e-9);
+});
+
+test("inPlatformSign: a battery that counts charging as positive is turned as it is read", () => {
+  const map = [
+    { key: "batteryPowerKw", label: "P", address: 0, functionCode: 3 as const, type: "i16" as const, scale: 0.1, offset: 1, min: -50, max: 20, unit: "kW" },
+    { key: "socPercent", label: "SoC", address: 1, functionCode: 3 as const, type: "u16" as const, scale: 1, unit: "%" },
+  ];
+  const read = (raw: number, dischargePositive: boolean | null) => {
+    const buf = Buffer.alloc(4);
+    buf.writeInt16BE(raw, 0);
+    buf.writeUInt16BE(55, 2);
+    const { values, rejected } = decodeRegisters(inPlatformSign(map, dischargePositive), buf, 0);
+    return { ...values, rejected: rejected.length };
+  };
+  for (const known of [true, null]) assert.deepEqual(read(-300, known), { batteryPowerKw: -29, socPercent: 55, rejected: 0 });
+  assert.deepEqual(read(-300, false), { batteryPowerKw: 29, socPercent: 55, rejected: 0 });
+  assert.ok(Object.is(read(-10, false).batteryPowerKw, 0)); // never −0
+  // The plausible range turns with it: 25 kW of charging is still too much.
+  assert.deepEqual(read(240, false), { socPercent: 55, rejected: 1 });
+  assert.deepEqual(read(-500, false), { batteryPowerKw: 49, socPercent: 55, rejected: 0 });
 });

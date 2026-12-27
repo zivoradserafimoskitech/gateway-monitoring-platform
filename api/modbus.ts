@@ -192,6 +192,19 @@ export function decodeRawValue(def: RegisterDef, data: Buffer, baseAddress: numb
   }
 }
 
+/**
+ * The platform counts a battery's power as + = discharge. A device that counts
+ * the other way round (device_profiles.discharge_positive = false) has the
+ * value turned as it is read, so that nothing further on needs to know.
+ */
+export function inPlatformSign(map: RegisterDef[], dischargePositive: boolean | null): RegisterDef[] {
+  if (dischargePositive !== false) return map;
+  const turned = (v: number | undefined): number | undefined => (v === undefined ? undefined : -v);
+  return map.map((d) =>
+    d.key === "batteryPowerKw" ? { ...d, scale: -d.scale, offset: turned(d.offset), min: turned(d.max), max: turned(d.min) } : d,
+  );
+}
+
 export function decodeRegisters(
   map: RegisterDef[],
   data: Buffer,
@@ -202,7 +215,7 @@ export function decodeRegisters(
   for (const def of map) {
     const raw = decodeRawValue(def, data, baseAddress);
     if (raw !== undefined && Number.isFinite(raw)) {
-      const v = Math.round((raw * def.scale + (def.offset ?? 0)) * 10000) / 10000;
+      const v = Math.round((raw * def.scale + (def.offset ?? 0)) * 10000) / 10000 + 0; // no −0
       if ((def.min !== undefined && v < def.min) || (def.max !== undefined && v > def.max)) {
         rejected.push({ key: def.key, value: v });
         continue;

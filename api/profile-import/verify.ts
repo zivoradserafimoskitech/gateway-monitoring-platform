@@ -1,21 +1,18 @@
 // Wave 5 / T3: bench verification workflow — PURE logic.
 //
-// This module holds everything the guided wizard (Settings → Device profiles →
-// Verify) and the profiles.verify* endpoints need that does NOT touch the bus
-// or the DB, so it can be unit-tested standalone:
-//
-//  1. Read-verification flags (step 1): per-key plausibility heuristics on
-//     live-decoded values — declared min/max violations plus scaling-error
-//     smells (SoC > 100 %, voltage > 1000 V, power beyond the nameplate).
-//  2. Wizard step gating: which of the 4 steps (read → sign → control →
-//     range) is available/done, and whether completion may be offered.
+// What the guided wizard (Settings → Device profiles → Verify) and the
+// profiles.verify* endpoints need that does NOT touch the bus or the DB:
+// plausibility flags for live values (declared min/max violations and
+// scaling-error smells: SoC > 100 %, voltage > 1000 V, power beyond the
+// nameplate), and which profiles need their direction tried.
 //
 // Sign convention (step 2) is THE safety-critical record: vendors disagree
 // whether batteryPowerKw reads positive or negative while discharging, and
 // getting it backwards means the optimiser charges at the evening peak while
 // believing it is discharging — plausible on every dashboard, and expensive.
 
-import type { ControllableMap } from "../control/execute";
+import type { ControllableMap } from "../control/encode";
+import { powerChannel } from "../ems/power";
 
 export type VerifyFlag = "out_of_range" | "implausible_soc" | "implausible_voltage" | "beyond_nameplate";
 
@@ -34,22 +31,16 @@ const isSocKey = (key: string): boolean => /soc/i.test(key) && /percent|pct|%/i.
 const isVoltageKey = (key: string, unit?: string): boolean => /volt/i.test(key) || unit === "V";
 const isPowerKey = (key: string, unit?: string): boolean => /power/i.test(key) || unit === "kW" || unit === "W";
 
-/** |min|,|max| envelope across controllable power setpoints — the nameplate. */
+/** The greatest power the device can be told, kW; undefined when none. */
 export function nameplateAbsMax(controllable: ControllableMap | null | undefined): number | undefined {
-  if (!controllable) return undefined;
-  let out: number | undefined;
-  for (const [key, def] of Object.entries(controllable)) {
-    if (!isPowerKey(key, def.unit)) continue;
-    const bound = Math.max(Math.abs(def.min), Math.abs(def.max));
-    out = out === undefined ? bound : Math.max(out, bound);
-  }
-  return out;
+  const channel = powerChannel(controllable ?? {});
+  return channel ? Math.max(-channel.minKw, channel.maxKw) : undefined;
 }
 
-/** True when the profile has a controllable power setpoint — those profiles
- *  MUST record the sign convention before they can become bench_verified. */
-export function hasPowerSetpoint(controllable: ControllableMap | null | undefined): boolean {
-  return nameplateAbsMax(controllable) !== undefined;
+/** A battery whose power is set by the platform MUST have its direction tried
+ *  before the profile can become bench_verified. */
+export function needsSignTest(deviceType: string, controllable: ControllableMap | null | undefined): boolean {
+  return deviceType === "bess" && powerChannel(controllable ?? {}) !== null;
 }
 
 /**
@@ -69,54 +60,4 @@ export function computeReadFlags(row: VerifyReadRow, nameplate?: number): Verify
     flags.push("beyond_nameplate");
   }
   return flags;
-}
-
-// ─── Wizard step gating ─────────────────────────────────────────────────────
-
-export type BenchStepId = "read" | "sign" | "control" | "range";
-
-export interface BenchStepState {
-  id: BenchStepId;
-  /** Available = previous steps are done (wizard order is enforced). */
-  available: boolean;
-  done: boolean;
-}
-
-/** Persisted/recorded progress the gating function reasons about. */
-export interface BenchProgress {
-  /** Step 1: operator confirmed the live read table is plausible. */
-  readConfirmed: boolean;
-  /** Step 2: dischargePositive recorded on the profile (null = never). */
-  dischargePositive: boolean | null;
-  /** Step 3: writable keys with a successful write + read-back round-trip. */
-  roundTripsOk: string[];
-  /** Step 4: operator confirmed min/max match the nameplate. */
-  rangeConfirmed: boolean;
-}
-
-/**
- * Compute the wizard state. Steps are strictly sequential:
- *   read → sign (skipped when no power setpoint) → control (needs every
- *   writable key round-tripped; no writable keys = trivially done) → range
- *   (skipped when there are no writable bounds to confirm) → completable.
- */
-export function benchStepStates(
-  opts: { controllable: ControllableMap | null | undefined },
-  progress: BenchProgress,
-): { steps: BenchStepState[]; completable: boolean } {
-  const writableKeys = Object.keys(opts.controllable ?? {});
-  const needsSign = hasPowerSetpoint(opts.controllable);
-  const readDone = progress.readConfirmed;
-  const signDone = !needsSign || progress.dischargePositive !== null;
-  const controlDone = writableKeys.every((k) => progress.roundTripsOk.includes(k));
-  const rangeNeeded = writableKeys.length > 0;
-  const rangeDone = !rangeNeeded || progress.rangeConfirmed;
-
-  const steps: BenchStepState[] = [
-    { id: "read", available: true, done: readDone },
-    { id: "sign", available: readDone, done: signDone },
-    { id: "control", available: readDone && signDone, done: controlDone },
-    { id: "range", available: readDone && signDone && controlDone, done: rangeDone },
-  ];
-  return { steps, completable: readDone && signDone && controlDone && rangeDone };
 }

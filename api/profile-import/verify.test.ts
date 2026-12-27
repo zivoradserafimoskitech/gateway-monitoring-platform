@@ -1,13 +1,8 @@
 // Wave 5 / T3: unit tests for the PURE bench-verification logic —
-// read-verification flag heuristics and the wizard step gating.
+// read-verification flag heuristics and who needs the direction test.
 import { test } from "vitest";
 import assert from "node:assert/strict";
-import {
-  benchStepStates,
-  computeReadFlags,
-  hasPowerSetpoint,
-  nameplateAbsMax,
-} from "./verify";
+import { computeReadFlags, nameplateAbsMax, needsSignTest } from "./verify";
 
 const POWER_SETPOINT = { activePowerSetpointKw: { address: 13051, min: -100, max: 100, scale: 10, unit: "kW" } };
 
@@ -51,93 +46,23 @@ test("flags: failed read (no value) → no flags", () => {
   assert.deepEqual(computeReadFlags({ key: "socPercent", min: 0, max: 100 }), []);
 });
 
-// ─── nameplateAbsMax / hasPowerSetpoint ─────────────────────────────────────
+// ─── nameplateAbsMax / needsSignTest ────────────────────────────────────────
 
-test("nameplateAbsMax: only power-key controllables count; envelope of |min|,|max|", () => {
+test("nameplateAbsMax: what the device can be told, not what merely bounds it", () => {
   assert.equal(nameplateAbsMax({ modeRegister: { address: 1, min: 0, max: 3 } }), undefined);
+  assert.equal(nameplateAbsMax({ activePowerLimitPct: { address: 1, min: 0, max: 100, unit: "%" } }), undefined);
   assert.equal(
     nameplateAbsMax({
-      chargeLimitKw: { address: 1, min: 0, max: 50, unit: "kW" },
-      activePowerSetpointKw: { address: 2, min: -100, max: 100, unit: "kW" },
+      chargeLimitKw: { address: 1, min: 0, max: 150, unit: "kW" },
+      activePowerSetpointKw: { address: 2, min: -100, max: 80, unit: "kW" },
     }),
     100,
   );
-  assert.equal(hasPowerSetpoint(POWER_SETPOINT), true);
-  assert.equal(hasPowerSetpoint({ modeRegister: { address: 1, min: 0, max: 3 } }), false);
-  assert.equal(hasPowerSetpoint(null), false);
 });
 
-// ─── benchStepStates (wizard gating) ────────────────────────────────────────
-
-const NO_PROGRESS = { readConfirmed: false, dischargePositive: null, roundTripsOk: [], rangeConfirmed: false };
-
-test("gating: nothing done → only step 1 available, not completable", () => {
-  const { steps, completable } = benchStepStates({ controllable: POWER_SETPOINT }, NO_PROGRESS);
-  assert.deepEqual(
-    steps.map((s) => [s.id, s.available, s.done]),
-    [
-      ["read", true, false],
-      ["sign", false, false],
-      ["control", false, false],
-      ["range", false, false],
-    ],
-  );
-  assert.equal(completable, false);
-});
-
-test("gating: strict sequence — control unavailable until sign recorded, range until control done", () => {
-  const afterRead = benchStepStates(
-    { controllable: POWER_SETPOINT },
-    { ...NO_PROGRESS, readConfirmed: true },
-  );
-  assert.equal(afterRead.steps[1].available, true); // sign
-  assert.equal(afterRead.steps[2].available, false); // control locked
-  assert.equal(afterRead.completable, false);
-
-  const afterSign = benchStepStates(
-    { controllable: POWER_SETPOINT },
-    { ...NO_PROGRESS, readConfirmed: true, dischargePositive: true },
-  );
-  assert.equal(afterSign.steps[2].available, true);
-  assert.equal(afterSign.steps[2].done, false); // round-trip still missing
-  assert.equal(afterSign.steps[3].available, false);
-
-  const full = benchStepStates(
-    { controllable: POWER_SETPOINT },
-    { readConfirmed: true, dischargePositive: false, roundTripsOk: ["activePowerSetpointKw"], rangeConfirmed: true },
-  );
-  assert.equal(full.completable, true);
-  assert.ok(full.steps.every((s) => s.done));
-});
-
-test("gating: profile WITHOUT a power setpoint skips the sign step", () => {
-  const { steps, completable } = benchStepStates(
-    { controllable: { modeRegister: { address: 1, min: 0, max: 3 } } },
-    { ...NO_PROGRESS, readConfirmed: true, roundTripsOk: ["modeRegister"], rangeConfirmed: true },
-  );
-  assert.equal(steps[1].done, true); // sign trivially done
-  assert.equal(completable, true);
-});
-
-test("gating: profile with no writable keys — control trivially done, range not needed", () => {
-  const { steps, completable } = benchStepStates(
-    { controllable: null },
-    { ...NO_PROGRESS, readConfirmed: true },
-  );
-  assert.equal(steps[2].done, true);
-  assert.equal(steps[3].done, true);
-  assert.equal(completable, true);
-});
-
-test("gating: multiple writable keys need ALL round-tripped", () => {
-  const ctrl = {
-    activePowerSetpointKw: { address: 1, min: -100, max: 100, unit: "kW" },
-    modeRegister: { address: 2, min: 0, max: 3 },
-  };
-  const partial = benchStepStates(
-    { controllable: ctrl },
-    { readConfirmed: true, dischargePositive: true, roundTripsOk: ["modeRegister"], rangeConfirmed: true },
-  );
-  assert.equal(partial.steps[2].done, false);
-  assert.equal(partial.completable, false);
+test("needsSignTest: batteries whose power can be set", () => {
+  assert.equal(needsSignTest("bess", POWER_SETPOINT), true);
+  assert.equal(needsSignTest("inverter", POWER_SETPOINT), false);
+  assert.equal(needsSignTest("bess", { modeRegister: { address: 1, min: 0, max: 3 } }), false);
+  assert.equal(needsSignTest("bess", null), false);
 });
