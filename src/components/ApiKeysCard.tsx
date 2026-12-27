@@ -1,189 +1,175 @@
-// v9.1/B2: API-key management card on Settings (admin only). The raw etk_ key
-// is shown EXACTLY once after creation — afterwards only the prefix identifies
-// it. Revocation is immediate (api_keys cache evicted server-side).
+// Keys with which other programs come in through the REST interface.
 import { useState } from "react";
-import { trpc } from "@/providers/trpc";
+import { KeyRound, Plus } from "lucide-react";
+import { rightsOf, scopesFor, type KeyRight } from "@contracts/api-scopes";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
+import { useNow } from "@/hooks/use-now";
+import { useOwner } from "@/hooks/use-owner";
 import { useI18n } from "@/i18n";
+import { ConfirmButton } from "@/components/ConfirmButton";
+import { FormDialog } from "@/components/FormDialog";
+import { OwnerBadge, OwnerField } from "@/components/Owner";
+import { ShownOnce } from "@/components/ShownOnce";
 import { fmtTime } from "@/components/shared";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Badge } from "@/components/ui/badge";
-import { Check, Copy, KeyRound, Loader2, Plus, Ban } from "lucide-react";
-import { toast } from "sonner";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
-// audit wave 4: 4-scope model. No scopes ticked = read-only key (was full
-// access). Labels live in the apiKeysScopes i18n section.
-type Scope = "read" | "control" | "telemetry:read" | "ems:write";
-const ALL_SCOPES: Scope[] = ["read", "control", "telemetry:read", "ems:write"];
-const scopeLabelKey = (s: Scope) =>
-  s === "telemetry:read" ? "telemetryRead" : s === "ems:write" ? "emsWrite" : s;
+type Key = Outputs["apiKeys"]["list"][number];
+/** Every key can read. */
+const EXTRA = ["history", "plans"] as const satisfies KeyRight[];
+
+function KeyDialog({ onClose, onMade }: { onClose: () => void; onMade: (key: { name: string; key: string }) => void }) {
+  const { t } = useI18n();
+  const k = t.apiKeys;
+  const utils = trpc.useUtils();
+  const owner = useOwner({ everybody: false });
+  const [name, setName] = useState("");
+  const [until, setUntil] = useState("");
+  const [extra, setExtra] = useState<KeyRight[]>([]);
+  const create = trpc.apiKeys.create.useMutation({
+    onSuccess: (made) => {
+      void utils.apiKeys.list.invalidate();
+      onMade(made);
+    },
+  });
+  return (
+    <FormDialog
+      title={k.add}
+      action={t.common.add}
+      ready={name.trim() !== "" && owner.known}
+      pending={create.isPending}
+      onClose={onClose}
+      onConfirm={() =>
+        create.mutate({
+          name: name.trim(),
+          orgId: owner.owner ?? undefined,
+          // To the end of that day, where the person is.
+          expiresAt: until ? new Date(`${until}T23:59:59`).toISOString() : undefined,
+          scopes: scopesFor(["read", ...extra]),
+        })
+      }
+    >
+      <div className="space-y-1.5">
+        <Label htmlFor="key-name">{t.common.name}</Label>
+        <Input id="key-name" value={name} maxLength={255} placeholder={k.namePlaceholder} onChange={(e) => setName(e.target.value)} />
+      </div>
+      <OwnerField id="key-owner" choice={owner} />
+      <div className="space-y-2">
+        <Label>{k.mayTitle}</Label>
+        <p className="text-sm">{k.may.read}</p>
+        {EXTRA.map((r) => (
+          <label key={r} className="flex items-start gap-2 text-sm">
+            <Checkbox
+              className="mt-0.5"
+              checked={extra.includes(r)}
+              onCheckedChange={(on) => setExtra((now) => (on === true ? [...now, r] : now.filter((x) => x !== r)))}
+            />
+            {k.may[r]}
+          </label>
+        ))}
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="key-until">{k.expires}</Label>
+        <Input id="key-until" type="date" value={until} onChange={(e) => setUntil(e.target.value)} />
+        <p className="text-xs text-muted-foreground">{k.expiresHint}</p>
+      </div>
+    </FormDialog>
+  );
+}
 
 export function ApiKeysCard() {
   const { t } = useI18n();
+  const k = t.apiKeys;
   const { isAdmin } = useAccess();
+  const now = useNow();
   const utils = trpc.useUtils();
-  // dataUpdatedAt is used below as "now" when marking a key expired: reading
-  // the clock during render is impure, and the list is only as fresh as its
-  // last fetch regardless.
   const keys = trpc.apiKeys.list.useQuery(undefined, { enabled: isAdmin });
-  const [name, setName] = useState("");
-  // audit P1-7/wave-4: optional expiry + scope restriction (no scopes ticked = read-only).
-  const [expiry, setExpiry] = useState("");
-  const [scopes, setScopes] = useState<Scope[]>([]);
-  const [freshKey, setFreshKey] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const toggleScope = (s: Scope) =>
-    setScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
-
-  const create = trpc.apiKeys.create.useMutation({
-    onSuccess: (res) => {
-      void utils.apiKeys.list.invalidate();
-      setName("");
-      setExpiry("");
-      setScopes([]);
-      setFreshKey(res.key); // the ONLY time the raw key exists anywhere
-      toast.success(t.apiKeys.created);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  const revoke = trpc.apiKeys.revoke.useMutation({
-    onSuccess: () => {
-      void utils.apiKeys.list.invalidate();
-      toast.success(t.apiKeys.revoked);
-    },
-    onError: (e) => toast.error(e.message),
-  });
+  const revoke = trpc.apiKeys.revoke.useMutation({ onSettled: () => void utils.apiKeys.list.invalidate() });
+  const [adding, setAdding] = useState(false);
+  const [made, setMade] = useState<{ name: string; key: string } | null>(null);
   if (!isAdmin) return null;
 
-  const copy = async () => {
-    if (!freshKey) return;
-    try {
-      await navigator.clipboard.writeText(freshKey);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error(t.apiKeys.copyFailed);
-    }
-  };
-
+  const stateOf = (key: Key) => (key.revokedAt ? "revoked" : key.expiresAt && key.expiresAt.getTime() <= now ? "expired" : "active");
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4" /> {t.apiKeys.title}
+          <KeyRound className="h-4 w-4" /> {k.title}
         </CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="flex flex-wrap gap-2">
-          <Input className="max-w-56" placeholder={t.apiKeys.namePlaceholder} value={name} onChange={(e) => setName(e.target.value)} />
-          <Input
-            className="max-w-44"
-            type="date"
-            title={t.apiKeys.expires}
-            value={expiry}
-            onChange={(e) => setExpiry(e.target.value)}
-          />
-          {ALL_SCOPES.map((s) => (
-            <label key={s} className="flex items-center gap-1.5 text-sm">
-              <Checkbox checked={scopes.includes(s)} onCheckedChange={() => toggleScope(s)} />
-              {t.apiKeysScopes[scopeLabelKey(s)]}
-            </label>
-          ))}
-          <span className="self-center text-xs text-muted-foreground">{t.apiKeysScopes.hint}</span>
-          <Button
-            size="sm"
-            disabled={create.isPending || !name.trim()}
-            onClick={() =>
-              create.mutate({
-                name: name.trim(),
-                expiresAt: expiry ? new Date(`${expiry}T23:59:59Z`).toISOString() : undefined,
-                scopes: scopes.length ? scopes : undefined,
-              })
-            }
-          >
-            {create.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
-            {t.common.add}
+        <CardDescription>{k.hint}</CardDescription>
+        <CardAction>
+          <Button size="sm" onClick={() => setAdding(true)}>
+            <Plus className="h-4 w-4" /> {t.common.add}
           </Button>
-        </div>
-
-        {freshKey && (
-          <div className="rounded-md border border-amber-300 bg-amber-50 p-3">
-            <p className="mb-1 text-xs font-medium text-amber-800">{t.apiKeys.showOnce}</p>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 break-all rounded bg-card px-2 py-1 font-mono text-xs">{freshKey}</code>
-              <Button size="sm" variant="outline" onClick={() => void copy()}>
-                {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setFreshKey(null)}>
-                {t.apiKeys.done}
-              </Button>
-            </div>
-          </div>
-        )}
-
+        </CardAction>
+      </CardHeader>
+      <CardContent>
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{t.orgs.name}</TableHead>
-              <TableHead>{t.apiKeys.prefix}</TableHead>
-              <TableHead>{t.apiKeys.lastUsed}</TableHead>
-              <TableHead>{t.apiKeys.expires}</TableHead>
-              <TableHead>{t.apiKeys.scopes}</TableHead>
-              <TableHead>{t.apiKeys.status}</TableHead>
+              <TableHead>{t.common.name}</TableHead>
+              <TableHead>{k.mayTitle}</TableHead>
+              <TableHead>{k.lastUsed}</TableHead>
+              <TableHead>{k.expires}</TableHead>
+              <TableHead>{t.common.status}</TableHead>
               <TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {(keys.data ?? []).map((k) => (
-              <TableRow key={k.id} className={k.revokedAt ? "opacity-50" : ""}>
-                <TableCell>{k.name}</TableCell>
-                <TableCell className="font-mono text-xs">{k.prefix}…</TableCell>
-                <TableCell className="text-xs text-muted-foreground">
-                  {fmtTime(k.lastUsedAt)}
-                </TableCell>
-                <TableCell className="text-xs">
-                  {k.expiresAt ? (
-                    <span className="flex items-center gap-1">
-                      {fmtTime(k.expiresAt)}
-                      {new Date(k.expiresAt).getTime() <= keys.dataUpdatedAt && (
-                        <Badge variant="destructive">{t.apiKeys.expiredStatus}</Badge>
-                      )}
-                    </span>
-                  ) : (
-                    <span className="text-muted-foreground">{t.apiKeys.noExpiry}</span>
-                  )}
-                </TableCell>
-                <TableCell className="text-xs">
-                  {k.scopes && k.scopes.length ? (
-                    <span className="flex gap-1">
-                      {k.scopes.map((s) => (
-                        <Badge key={s} variant="secondary">
-                          {s}
-                        </Badge>
-                      ))}
-                    </span>
-                  ) : (
-                    <span className="text-muted-foreground">{t.apiKeysScopes.legacyReadOnly}</span>
-                  )}
-                </TableCell>
-                <TableCell>{k.revokedAt ? t.apiKeys.revokedStatus : t.apiKeys.activeStatus}</TableCell>
-                <TableCell className="text-right">
-                  {!k.revokedAt && (
-                    <Button size="sm" variant="ghost" disabled={revoke.isPending} onClick={() => revoke.mutate({ id: k.id })}>
-                      <Ban className="h-3 w-3 text-red-500" />
-                    </Button>
-                  )}
+            {(keys.data ?? []).map((key) => {
+              const state = stateOf(key);
+              return (
+                <TableRow key={key.id} className={state === "active" ? undefined : "text-muted-foreground"}>
+                  <TableCell className="font-medium">
+                    {key.name}
+                    <OwnerBadge of={key} />
+                    <span className="block font-mono text-xs font-normal text-muted-foreground">{key.prefix}…</span>
+                  </TableCell>
+                  <TableCell className="min-w-40 text-sm whitespace-normal">
+                    {rightsOf(key)
+                      .map((r) => k.rights[r])
+                      .join(", ") || "—"}
+                  </TableCell>
+                  <TableCell className="text-xs whitespace-nowrap">{key.lastUsedAt ? fmtTime(key.lastUsedAt) : t.common.never}</TableCell>
+                  <TableCell className="text-xs whitespace-nowrap">{key.expiresAt ? fmtTime(key.expiresAt) : k.noExpiry}</TableCell>
+                  <TableCell className="text-sm">{k.states[state]}</TableCell>
+                  <TableCell className="text-right">
+                    {key.revokedAt ? null : (
+                      <ConfirmButton title={`${k.revoke}: ${key.name}`} description={k.revokeHint} confirmLabel={k.revoke} onConfirm={() => revoke.mutate({ id: key.id })}>
+                        <Button size="sm" variant="outline" disabled={revoke.isPending}>
+                          {k.revoke}
+                        </Button>
+                      </ConfirmButton>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            {keys.data?.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={6} className="text-sm text-muted-foreground">
+                  {k.none}
                 </TableCell>
               </TableRow>
-            ))}
+            ) : null}
           </TableBody>
         </Table>
       </CardContent>
+      {adding ? (
+        <KeyDialog
+          onClose={() => setAdding(false)}
+          onMade={(key) => {
+            setAdding(false);
+            setMade(key);
+          }}
+        />
+      ) : null}
+      {made ? <ShownOnce title={`${k.one}: ${made.name}`} secret={made.key} onClose={() => setMade(null)} /> : null}
     </Card>
   );
 }

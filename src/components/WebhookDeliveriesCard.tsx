@@ -1,112 +1,87 @@
-// §9.15: the delivery trail.
-//
-// The queue is the feature, so it has to be visible. "Did our system send it"
-// is the first question in every integration argument, and before this the
-// only answer available was a line in a server log.
-import { useState } from "react";
-import { trpc } from "@/providers/trpc";
+// What has been sent to other systems, and how it went: the first question
+// whenever two systems do not agree.
+import { RotateCcw } from "lucide-react";
+import { toast } from "sonner";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { fmtTime } from "@/components/shared";
-import { Loader2, RotateCcw } from "lucide-react";
-import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+
+const COLOUR: Record<Outputs["webhooks"]["deliveries"][number]["status"], string> = {
+  delivered: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300",
+  pending: "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300",
+  dead: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300",
+};
 
 export function WebhookDeliveriesCard() {
   const { t } = useI18n();
+  const w = t.webhooks;
   const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
-  const [limit] = useState(50);
-  const deliveries = trpc.webhooks.deliveries.useQuery({ limit }, { enabled: isAdmin, refetchInterval: 15_000 });
-
+  const deliveries = trpc.webhooks.deliveries.useQuery({ limit: 50 }, { enabled: isAdmin, refetchInterval: 15_000 });
   const redeliver = trpc.webhooks.redeliver.useMutation({
     onSuccess: () => {
-      void utils.webhooks.deliveries.invalidate();
-      toast.success(t.webhooks.redelivered);
+      void utils.webhooks.invalidate();
+      toast.success(w.redelivered);
     },
-    onError: (e) => toast.error(e.message),
   });
-
   if (!isAdmin) return null;
-  const rows = deliveries.data ?? [];
-  const label = (s: string) =>
-    s === "delivered" ? t.webhooks.statusDelivered : s === "dead" ? t.webhooks.statusDead : t.webhooks.statusPending;
-
   return (
     <Card>
       <CardHeader>
-        <CardTitle>{t.webhooks.deliveriesTitle}</CardTitle>
-        <CardDescription>{t.webhooks.deliveriesHint}</CardDescription>
+        <CardTitle>{w.deliveriesTitle}</CardTitle>
+        <CardDescription>{w.deliveriesHint}</CardDescription>
       </CardHeader>
       <CardContent>
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{t.notif.kind}</TableHead>
+              <TableHead>{t.admin.when}</TableHead>
+              <TableHead>{w.receiver}</TableHead>
+              <TableHead>{w.event}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              <TableHead>{t.webhooks.attempts}</TableHead>
-              <TableHead>{t.webhooks.response}</TableHead>
-              <TableHead>{t.webhooks.nextAttempt}</TableHead>
-              <TableHead>{t.webhooks.lastError}</TableHead>
-              <TableHead className="text-right">{t.common.actions}</TableHead>
+              <TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((d) => (
+            {(deliveries.data ?? []).map((d) => (
               <TableRow key={d.id}>
-                <TableCell className="font-mono text-xs">{d.event}</TableCell>
-                <TableCell>
-                  <span
-                    className={
-                      d.status === "delivered"
-                        ? "rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
-                        : d.status === "dead"
-                          ? "rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700 dark:bg-red-950 dark:text-red-300"
-                          : "rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
-                    }
-                  >
-                    {label(d.status)}
-                  </span>
+                <TableCell className="text-xs whitespace-nowrap text-muted-foreground">{fmtTime(d.deliveredAt ?? d.createdAt)}</TableCell>
+                <TableCell className="text-sm">{d.subscriptionName ?? "—"}</TableCell>
+                <TableCell className="text-sm">
+                  {w.eventNames[d.event]}
+                  <code className="block text-xs text-muted-foreground">{d.event}</code>
                 </TableCell>
-                <TableCell className="text-sm">{d.attempts}</TableCell>
-                <TableCell className="text-sm">{d.responseStatus ?? "—"}</TableCell>
-                <TableCell className="whitespace-nowrap text-xs">
-                  {d.status === "pending" ? fmtTime(d.nextAttemptAt) : "—"}
-                </TableCell>
-                <TableCell className="max-w-64 truncate text-xs text-muted-foreground" title={d.lastError ?? undefined}>
-                  {d.lastError ?? "—"}
+                <TableCell className="min-w-40 text-xs whitespace-normal">
+                  <span className={`rounded-full px-2 py-0.5 whitespace-nowrap ${COLOUR[d.status]}`}>{w.states[d.status]}</span>
+                  {d.lastError ? <span className="mt-1 block break-words text-muted-foreground">{inLanguageOfPage(d.lastError)}</span> : null}
+                  {d.status === "pending" && d.attempts > 0 ? (
+                    <span className="mt-1 block text-muted-foreground">
+                      {t.notif.nextTry.replace("{n}", String(d.attempts)).replace("{time}", fmtTime(d.nextAttemptAt))}
+                    </span>
+                  ) : null}
                 </TableCell>
                 <TableCell className="text-right">
-                  {/* Only a dead delivery: re-queuing one that is still
-                      pending would reset its backoff and hammer a receiver
-                      that is already being retried on schedule. */}
-                  {d.status === "dead" && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={redeliver.isPending}
-                      onClick={() => redeliver.mutate({ ids: [d.id] })}
-                    >
-                      {redeliver.isPending ? (
-                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                      ) : (
-                        <RotateCcw className="mr-1 h-3 w-3" />
-                      )}
-                      {t.webhooks.redeliver}
+                  {/* Only one that was given up: another would lose its turn. */}
+                  {d.status === "dead" ? (
+                    <Button size="sm" variant="outline" disabled={redeliver.isPending} onClick={() => redeliver.mutate({ ids: [d.id] })}>
+                      <RotateCcw className="h-3 w-3" /> {w.redeliver}
                     </Button>
-                  )}
+                  ) : null}
                 </TableCell>
               </TableRow>
             ))}
-            {rows.length === 0 && (
+            {deliveries.data?.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="text-sm text-muted-foreground">
-                  {t.common.noData}
+                <TableCell colSpan={5} className="text-sm text-muted-foreground">
+                  {w.deliveriesNone}
                 </TableCell>
               </TableRow>
-            )}
+            ) : null}
           </TableBody>
         </Table>
       </CardContent>

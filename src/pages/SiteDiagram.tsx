@@ -23,10 +23,9 @@ export default function SiteDiagram() {
   const sites = trpc.sites.list.useQuery();
   const meters = trpc.meters.list.useQuery(undefined, { refetchInterval: POLL_MS });
   const gateways = trpc.gateways.list.useQuery(undefined, { refetchInterval: POLL_MS });
-  const activeAlarms = trpc.alarms.list.useQuery(
-    { status: "active", limit: 200 },
-    { refetchInterval: POLL_MS },
-  );
+  // One that somebody has acknowledged is still there.
+  const active = trpc.alarms.list.useQuery({ status: "active", limit: 200 }, { refetchInterval: POLL_MS });
+  const acknowledged = trpc.alarms.list.useQuery({ status: "acknowledged", limit: 200 }, { refetchInterval: POLL_MS });
 
   const site = (sites.data ?? []).find((s) => s.id === siteId);
 
@@ -39,13 +38,10 @@ export default function SiteDiagram() {
     return (meters.data ?? []).filter((m) => m.siteId === siteId || siteGwIds.has(m.gatewayId));
   }, [meters.data, gateways.data, siteId]);
 
-  const alarmedIds = useMemo(() => {
-    const set = new Set<number>();
-    for (const a of activeAlarms.data ?? []) {
-      if (a.meterId !== null) set.add(a.meterId);
-    }
-    return set;
-  }, [activeAlarms.data]);
+  const alarmedIds = useMemo(
+    () => new Set([...(active.data ?? []), ...(acknowledged.data ?? [])].map((a) => a.meterId)),
+    [active.data, acknowledged.data],
+  );
 
   // Poll latest telemetry for every site device. Done through the tRPC utils
   // client (not per-device hooks) so the hook count stays constant no matter

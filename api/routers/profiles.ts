@@ -3,6 +3,7 @@ import { and, count, eq, inArray } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
+import { parseJson } from "../queries/json";
 import { isDuplicateKey } from "../queries/errors";
 import { deviceProfiles, meters, orgs } from "@db/schema";
 import type { DeviceProfile, Meter } from "@db/schema";
@@ -549,13 +550,6 @@ function sanitizeMapping(mapping: Record<string, string> | undefined): ColumnMap
 }
 
 // ─── Wave 5 / T3 helpers ────────────────────────────────────────────────────
-
-/** TiDB JSON columns can come back as strings — decode defensively. */
-function parseJson<T>(v: unknown): T | null {
-  if (v === null || v === undefined) return null;
-  if (typeof v === "string") return JSON.parse(v) as T;
-  return v as T;
-}
 
 type ProfilePatch = Partial<typeof deviceProfiles.$inferInsert>;
 

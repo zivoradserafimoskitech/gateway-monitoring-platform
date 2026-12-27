@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { and, eq, desc, isNull, or } from "drizzle-orm";
+import { desc } from "drizzle-orm";
+import { alarmCounts, locatedAlarms, visibleAlarms } from "../alarms/located";
 import { createRouter, authed } from "../middleware";
 import { getDb } from "../queries/connection";
 import { gateways, meters, alarms, sites } from "@db/schema";
@@ -35,21 +36,13 @@ export const dashboardRouter = createRouter({
     const store = getTelemetryStore();
     // #8: "today" is the UTC calendar day everywhere (was server-local midnight).
     const dayStart = new Date(Math.floor(Date.now() / 86_400_000) * 86_400_000);
-    const alarmOrgCond = isSuper(ctx.user)
-      ? eq(alarms.status, "active")
-      : and(eq(alarms.status, "active"), or(eq(meters.orgId, ctx.user?.orgId ?? -1), and(isNull(alarms.meterId), eq(gateways.orgId, ctx.user?.orgId ?? -1))));
 
     // Set-based fleet summaries — constant query count regardless of fleet size.
-    const [gwRows, meterRows, alarmRows, siteRows, latestByMeter, firstEnergyByMeter] =
+    const [gwRows, meterRows, alarmsNow, siteRows, latestByMeter, firstEnergyByMeter] =
       await Promise.all([
         db.select().from(gateways).where(orgWhere(ctx.user, gateways.orgId)),
         db.select().from(meters).where(orgWhere(ctx.user, meters.orgId)),
-        db
-          .select({ id: alarms.id })
-          .from(alarms)
-          .leftJoin(meters, eq(alarms.meterId, meters.id))
-          .leftJoin(gateways, eq(alarms.gatewayId, gateways.id))
-          .where(alarmOrgCond),
+        alarmCounts(ctx.user),
         db.select().from(sites).where(orgWhere(ctx.user, sites.orgId)),
         store.latestAll(),
         store.firstEnergyAll(dayStart),
@@ -82,7 +75,7 @@ export const dashboardRouter = createRouter({
       gatewaysTotal: gwRows.length,
       metersOnline: meterRows.filter((m) => m.status === "online").length,
       metersTotal: meterRows.length,
-      activeAlarms: alarmRows.length,
+      activeAlarms: alarmsNow.active,
       sitesTotal: siteRows.length,
       totalPowerKw: Math.round(totalPowerKw * 100) / 100,
       energyTodayKwh: Math.round(energyTodayKwh * 100) / 100,
@@ -125,20 +118,9 @@ export const dashboardRouter = createRouter({
         }));
     }),
 
+  /** The newest, over or not. */
   recentAlarms: authed.query(async ({ ctx }) => {
-    const db = getDb();
-    // v8/D2: scope through meter org (or gateway org for meter-less alarms).
-    const cond = isSuper(ctx.user)
-      ? undefined
-      : or(eq(meters.orgId, ctx.user?.orgId ?? -1), and(isNull(alarms.meterId), eq(gateways.orgId, ctx.user?.orgId ?? -1)));
-    const rows = await db
-      .select({ alarm: alarms, meterName: meters.name, gatewayName: gateways.name })
-      .from(alarms)
-      .leftJoin(meters, eq(alarms.meterId, meters.id))
-      .leftJoin(gateways, eq(alarms.gatewayId, gateways.id))
-      .where(cond)
-      .orderBy(desc(alarms.triggeredAt))
-      .limit(8);
-    return rows.map((r) => ({ ...r.alarm, meterName: r.meterName, gatewayName: r.gatewayName }));
+    const rows = await locatedAlarms().where(visibleAlarms(ctx.user)).orderBy(desc(alarms.triggeredAt), desc(alarms.id)).limit(8);
+    return rows.map(({ alarm, timezone: _zone, ...at }) => ({ ...alarm, ...at }));
   }),
 });

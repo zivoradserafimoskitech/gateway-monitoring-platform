@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { StatCard, SeverityBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -143,9 +144,9 @@ export default function Dashboard() {
               {(recent.data ?? []).map((a) => (
                 <li key={a.id} className="flex items-center justify-between gap-3 py-3">
                   <div>
-                    <p className="text-sm font-medium">{a.message}</p>
+                    <p className="text-sm font-medium">{inLanguageOfPage(a.message)}</p>
                     <p className="text-xs text-muted-foreground">
-                      {a.meterName ?? a.gatewayName ?? "—"} · {fmtTime(a.triggeredAt)}
+                      {(a.meterId !== null ? a.meterName : a.gatewayName) ?? "—"} · {fmtTime(a.triggeredAt)}
                     </p>
                   </div>
                   <SeverityBadge severity={a.severity} />

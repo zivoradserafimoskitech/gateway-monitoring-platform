@@ -7,6 +7,7 @@ import { and, asc, eq, isNull, lte, min, notInArray, or, sql } from "drizzle-orm
 import {
   DELIVERY_HEADER,
   EVENT_HEADER,
+  isWebhookEvent,
   SIGNATURE_HEADER,
   type WebhookEvent,
 } from "@contracts/webhook-events";
@@ -16,6 +17,7 @@ import { request } from "../lib/egress";
 import { guarded } from "../lib/error-reporting";
 import { outbox } from "../lib/outbox";
 import { getDb, type Db } from "../queries/connection";
+import { parseJson } from "../queries/json";
 import { thisSecond } from "../queries/time";
 import { classify, isPermanent, nextAttemptAt } from "./retry";
 import { signBody } from "./sign";
@@ -25,9 +27,10 @@ const TICK_MS = 5_000;
 /** Longer than sending can take: after this it is taken for lost. */
 const CLAIMED_MS = 60_000;
 
-/** The events column is json; read it defensively — it is user-supplied. */
-export function subscribedEvents(sub: { events: unknown }): string[] {
-  return Array.isArray(sub.events) ? sub.events.filter((e): e is string => typeof e === "string") : [];
+/** What a subscription asks for, without what is no event any more. */
+export function subscribedEvents(sub: { events: unknown }): WebhookEvent[] {
+  const events = parseJson<unknown>(sub.events);
+  return Array.isArray(events) ? events.filter(isWebhookEvent) : [];
 }
 
 /**
@@ -113,7 +116,7 @@ interface Attempt {
 }
 
 async function attempt(sub: WebhookSubscription, delivery: WebhookDelivery): Promise<Attempt> {
-  const body = JSON.stringify({ id: delivery.id, ...(delivery.payload as Record<string, unknown>) });
+  const body = JSON.stringify({ id: delivery.id, ...parseJson<Record<string, unknown>>(delivery.payload) });
   try {
     const res = await request(sub.url, {
       timeoutMs: SEND_TIMEOUT_MS,
@@ -140,7 +143,7 @@ async function sendOne(subscriptionId: number, [delivery]: WebhookDelivery[]): P
   // Switched off with some still waiting: "stop sending me things" is meant,
   // and not a burst of old ones when it is switched on again.
   if (!sub?.enabled) {
-    await db.update(webhookDeliveries).set({ status: "dead", lastError: "subscription disabled" }).where(waiting);
+    await db.update(webhookDeliveries).set({ status: "dead", lastError: "The subscription has been switched off" }).where(waiting);
     return true;
   }
   const res = await attempt(sub, delivery);

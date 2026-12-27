@@ -1,18 +1,19 @@
-// v7/C11: API-key management (admin only). The raw key is returned EXACTLY
-// once at creation; afterwards only the prefix identifies it.
+// Keys for the REST interface. The key itself is given out once, when it is
+// made; afterwards only its beginning tells one from another.
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { desc, eq } from "drizzle-orm";
 import { createRouter, admin } from "../middleware";
 import { getDb } from "../queries/connection";
-import { apiKeys } from "@db/schema";
-import { evictApiKeyCache, generateApiKey } from "../lib/api-keys";
-import { assertOrgWrite, orgWhere, stampOrg } from "../lib/org-scope";
+import { parseJson } from "../queries/json";
+import { API_SCOPES } from "@contracts/api-scopes";
+import { apiKeys, orgs } from "@db/schema";
+import { generateApiKey } from "../lib/api-keys";
+import { assertOrgWrite, orgWhere, ownerOrShared } from "../lib/org-scope";
 
 export const apiKeysRouter = createRouter({
   list: admin.query(async ({ ctx }) => {
-    const db = getDb();
-    // v8/D2: non-superadmin admin sees only their org's keys.
-    const rows = await db
+    const rows = await getDb()
       .select({
         id: apiKeys.id,
         name: apiKeys.name,
@@ -22,50 +23,48 @@ export const apiKeysRouter = createRouter({
         revokedAt: apiKeys.revokedAt,
         expiresAt: apiKeys.expiresAt,
         scopes: apiKeys.scopes,
+        orgId: apiKeys.orgId,
+        orgName: orgs.name,
       })
       .from(apiKeys)
+      .leftJoin(orgs, eq(orgs.id, apiKeys.orgId))
       .where(orgWhere(ctx.user, apiKeys.orgId))
       .orderBy(desc(apiKeys.createdAt), desc(apiKeys.id));
-    return rows;
+    return rows.map((r) => ({ ...r, scopes: parseJson<string[]>(r.scopes) }));
   }),
 
   create: admin
     .input(
       z.object({
-        name: z.string().min(1).max(255),
-        // audit P1-7: optional expiry (ISO8601) and scope restriction.
-        // audit wave 4: NULL = read-only (legacy keys) — was full access.
-        // Writes need explicit scopes ("control" + "ems:write" for PUT
-        // ems-plan, "telemetry:read" for GET /devices/:id/telemetry).
+        name: z.string().trim().min(1).max(255),
         expiresAt: z.string().datetime().optional(),
-        scopes: z.array(z.enum(["read", "control", "telemetry:read", "ems:write"])).optional(),
+        // Without scopes a key may only read; see contracts/api-scopes.ts.
+        scopes: z.array(z.enum(API_SCOPES)).optional(),
+        /** For a platform administrator. */
+        orgId: z.number().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const db = getDb();
+      const orgId = await ownerOrShared(ctx.user, input.orgId);
+      // A key opens the data of its organisation: one of nobody opens nothing.
+      if (orgId === null) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an organization first" });
+      Object.assign(ctx.audit, { note: input.name, orgId });
+      const expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
+      if (expiresAt && expiresAt <= new Date()) throw new TRPCError({ code: "BAD_REQUEST", message: "The end must be in the future" });
       const { raw, hash, prefix } = generateApiKey();
-      const inserted = await db
+      const [made] = await getDb()
         .insert(apiKeys)
-        .values({
-          name: input.name,
-          keyHash: hash,
-          prefix,
-          createdBy: ctx.user?.id ?? null,
-          orgId: stampOrg(ctx.user),
-          expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
-          scopes: input.scopes ?? null,
-        })
+        .values({ name: input.name, keyHash: hash, prefix, createdBy: ctx.user?.id ?? null, orgId, expiresAt, scopes: input.scopes ?? null })
         .$returningId();
-      // The ONLY time the raw key is ever returned or stored anywhere.
-      return { id: inserted[0].id, key: raw, prefix, name: input.name };
+      return { id: made.id, key: raw, prefix, name: input.name };
     }),
 
   revoke: admin.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
     const db = getDb();
-    const rows = await db.select({ orgId: apiKeys.orgId }).from(apiKeys).where(eq(apiKeys.id, input.id)).limit(1);
-    if (rows[0]) assertOrgWrite(ctx.user, rows[0].orgId, "API key"); // v8/D2
+    const [key] = await db.select({ name: apiKeys.name, orgId: apiKeys.orgId }).from(apiKeys).where(eq(apiKeys.id, input.id)).limit(1);
+    assertOrgWrite(ctx.user, key?.orgId, "API key");
+    Object.assign(ctx.audit, { note: key.name, orgId: key.orgId });
     await db.update(apiKeys).set({ revokedAt: new Date() }).where(eq(apiKeys.id, input.id));
-    evictApiKeyCache();
     return { ok: true };
   }),
 });

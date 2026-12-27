@@ -24,6 +24,7 @@ import {
 import type { NotificationChannel } from "@db/schema";
 import { send, shownTarget, wrongTarget, type ChannelType } from "../alarms/channels";
 import { forgetMaintenance } from "../alarms/quiet";
+import { escalateAfterMs } from "../alarms/sweep";
 import {
   assertMayChange,
   assertOrgWrite,
@@ -82,6 +83,9 @@ const testMessage = (name: string, lang: Language) => {
 };
 
 export const notificationsRouter = createRouter({
+  /** What was set where the server is installed. */
+  settings: authed.query(() => ({ escalateAfterMin: escalateAfterMs() / 60_000 })),
+
   // ─── Channels ──────────────────────────────────────────────────────────────
   channels: authed.query(async ({ ctx }) => {
     const db = getDb();

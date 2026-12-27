@@ -18,3 +18,14 @@ export function browserTimezone(): string {
     return "UTC";
   }
 }
+
+/** What a `datetime-local` input takes: the time on this person's clock. */
+export function toLocalInput(at: Date): string {
+  return new Date(at.getTime() - at.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+/** And back; null as long as it is not a full date and time. */
+export function fromLocalInput(text: string): Date | null {
+  const at = new Date(text);
+  return text === "" || Number.isNaN(at.getTime()) ? null : at;
+}

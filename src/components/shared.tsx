@@ -56,25 +56,6 @@ export function SeverityBadge({ severity }: { severity: "info" | "warning" | "cr
   );
 }
 
-export function AlarmStatusBadge({ status }: { status: "active" | "acknowledged" | "resolved" }) {
-  const { t } = useI18n();
-  const styles = {
-    active: "bg-red-100 text-red-700",
-    acknowledged: "bg-amber-100 text-amber-700",
-    resolved: "bg-emerald-100 text-emerald-700",
-  } as const;
-  const labels = {
-    active: t.common.active,
-    acknowledged: t.common.acknowledged,
-    resolved: t.common.resolved,
-  };
-  return (
-    <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-medium", styles[status])}>
-      {labels[status]}
-    </span>
-  );
-}
-
 export function StatCard({
   title,
   value,

@@ -86,7 +86,7 @@ export async function siteFacts(siteId: number): Promise<SiteFacts | null> {
   // Rules that cover this site: one bound to a device here, or a fleet-wide
   // rule (null meterId), which covers every device including these. Only this
   // org's rules and global ones, the same tenancy test the alarm engine applies
-  // (api/mqtt/handlers.ts): another tenant's fleet-wide rule never evaluates
+  // (api/alarms/rules.ts): another tenant's fleet-wide rule never evaluates
   // against these devices, so it must not tick this site's alarm step either.
   const ruleRows = await db
     .select({ id: alarmRules.id, meterId: alarmRules.meterId })

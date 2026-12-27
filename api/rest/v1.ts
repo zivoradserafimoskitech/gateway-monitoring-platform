@@ -24,6 +24,7 @@
 import { Hono } from "hono";
 import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
+import { parseJson } from "../queries/json";
 import { alarms, deviceProfiles, gateways, meters, sites, tariffs } from "@db/schema";
 import type { ControllableMap } from "../control/encode";
 import { powerChannel } from "../ems/power";
@@ -35,6 +36,7 @@ import { getTelemetryStore } from "../telemetry";
 import { METRIC_KEY_RE } from "../telemetry/types";
 import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
+import { scopesOf, type ApiScope } from "@contracts/api-scopes";
 import { modelName } from "@contracts/profiles";
 
 type Vars = {
@@ -42,15 +44,8 @@ type Vars = {
 };
 export const restV1 = new Hono<Vars>();
 
-// audit P1-7 + wave-4 scope model. Coarse route→scope resolution: "read"
-// covers all GET routes; "control" covers writes (PUT /devices/:id/ems-plan
-// today, POST /command in the future). Fine-grained scopes layer ON TOP of
-// the coarse one (endpointScope below). audit wave 4 FLIP (external audit,
-// constraint #3): NULL scopes = READ-ONLY (legacy keys) — was full access.
-// Role does NOT imply scope: an admin-role key without "ems:write" cannot
-// push an EMS plan.
-export type ApiScope = "read" | "control" | "telemetry:read" | "ems:write";
-
+// "read" covers whatever is read, "control" whatever is changed; some routes
+// ask for a second scope on top (endpointScope below).
 export function requiredScope(method: string): "read" | "control" {
   return method.toUpperCase() === "GET" ? "read" : "control";
 }
@@ -64,13 +59,6 @@ export function endpointScope(method: string, path: string): ApiScope | null {
   return null;
 }
 
-// NULL scopes = read-only (legacy keys): passes only the "read" check;
-// control / telemetry:read / ems:write all get 403.
-function scopeAllowed(scopes: string[] | null | undefined, scope: ApiScope): boolean {
-  if (scopes == null) return scope === "read";
-  return scopes.includes(scope);
-}
-
 restV1.use("*", async (c, next) => {
   const header = c.req.header("authorization") ?? "";
   const raw = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -78,7 +66,6 @@ restV1.use("*", async (c, next) => {
   if (!key) {
     return c.json({ error: "Unauthorized — a valid Bearer API key is required (etk_...)" }, 401);
   }
-  // audit P1-7: expiry enforcement (NULL expiresAt = never expires).
   if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) {
     return c.json({ error: "API key expired" }, 401);
   }
@@ -96,11 +83,10 @@ restV1.use("*", async (c, next) => {
       },
     );
   };
-  // audit wave 4: scope enforcement (NULL scopes = READ-ONLY legacy keys).
   const coarse = requiredScope(c.req.method);
   const extra = endpointScope(c.req.method, c.req.path);
   for (const scope of extra ? [coarse, extra] : [coarse]) {
-    if (scopeAllowed(key.scopes, scope)) continue;
+    if (scopesOf(key).includes(scope)) continue;
     await record(`DENIED(${scope}): `);
     return c.json({ error: `API key lacks required scope: ${scope}` }, 403);
   }
@@ -414,7 +400,7 @@ function parseSocLimit(v: unknown): number | null | "invalid" {
 function normalizePlan(row: PlanRow) {
   return {
     ...row,
-    setpoints: typeof row.setpoints === "string" ? JSON.parse(row.setpoints) : row.setpoints,
+    setpoints: parseJson(row.setpoints),
   };
 }
 

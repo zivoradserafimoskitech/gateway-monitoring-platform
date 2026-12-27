@@ -108,7 +108,7 @@ export function DeviceRegistrationsCard() {
             </Select>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="reg-note">{t.notif.maintNote}</Label>
+            <Label htmlFor="reg-note">{t.notif.note}</Label>
             <Input id="reg-note" value={note} onChange={(e) => setNote(e.target.value)} />
           </div>
           <div className="flex items-end">
@@ -136,7 +136,7 @@ export function DeviceRegistrationsCard() {
               <TableHead>{t.gateways.uid}</TableHead>
               {isSuper && <TableHead>{t.orgs.one}</TableHead>}
               <TableHead>{t.common.site}</TableHead>
-              <TableHead>{t.notif.maintNote}</TableHead>
+              <TableHead>{t.notif.note}</TableHead>
               <TableHead>{t.common.status}</TableHead>
               <TableHead className="text-right">{t.common.actions}</TableHead>
             </TableRow>

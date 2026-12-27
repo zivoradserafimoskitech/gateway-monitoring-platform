@@ -15,6 +15,7 @@ import {
 import type { BatteryEconomics, EmsDeviceState, EmsPeakShaving, EmsSchedule, GridLimitRow, Meter } from "@db/schema";
 import type { ControllableMap } from "../control/encode";
 import { getDb } from "../queries/connection";
+import { parseJson } from "../queries/json";
 import { getTelemetryStore } from "../telemetry";
 import type { Readings } from "../telemetry/types";
 import { loadStates } from "./state";
@@ -70,7 +71,7 @@ async function activePlans(now: Date): Promise<Map<number, ActivePlan>> {
     plans.set(meterId, {
       id: Number(r.id),
       source: String(r.source),
-      setpoints: (typeof r.setpoints === "string" ? JSON.parse(r.setpoints) : r.setpoints) as ActivePlan["setpoints"],
+      setpoints: parseJson<ActivePlan["setpoints"]>(r.setpoints) ?? [],
       minSoc: r.minSoc === null ? null : Number(r.minSoc),
       maxSoc: r.maxSoc === null ? null : Number(r.maxSoc),
     });

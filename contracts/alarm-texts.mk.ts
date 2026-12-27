@@ -139,6 +139,9 @@ export const alarmTexts: Record<string, string> = {
   // ── Why one was not sent ──
   "The channel is switched off": "Каналот е исклучен",
   "The alarm has been deleted": "Алармот е избришан",
-  "Acknowledged before it was sent": "Потврден пред да биде испратено",
-  "Over before it was sent": "Завршен пред да биде испратено",
+  "Acknowledged before it was sent": "Признаен пред да биде испратена",
+  "Over before it was sent": "Завршен пред да биде испратена",
+  "The subscription has been switched off": "Претплатата е исклучена",
+  "No answer": "Нема одговор",
+  "no answer within {} s": "нема одговор во рок од {} с",
 };

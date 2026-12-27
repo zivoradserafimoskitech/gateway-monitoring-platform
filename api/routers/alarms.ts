@@ -1,11 +1,11 @@
 // Alarms, what becomes of them, and the rules that raise them.
 import { z } from "zod";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { alarmRules, alarmSuppressions, alarms, gateways, meters, orgs } from "@db/schema";
+import { alarmRules, alarmSuppressions, alarms, meters, orgs } from "@db/schema";
 import type { AlarmRule } from "@db/schema";
 import { announceAcknowledged } from "../alarms/announce";
-import { locateAlarm, locatedAlarms, visibleAlarms, type LocatedAlarm } from "../alarms/located";
+import { alarmCounts, locateAlarm, locatedAlarms, visibleAlarms, type LocatedAlarm } from "../alarms/located";
 import { ruleWatch } from "../alarms/rules";
 import { closeAlarms } from "../alarms/system";
 import { assertMayChange, assertOrgWrite, mayChange, meterOrg, ownerOrShared, ownOrShared, type Caller } from "../lib/org-scope";
@@ -67,18 +67,7 @@ export const alarmsRouter = createRouter({
       return rows.map(({ alarm, timezone: _zone, ...at }) => ({ ...alarm, ...at }));
     }),
 
-  counts: authed.query(async ({ ctx }) => {
-    const rows = await getDb()
-      .select({ status: alarms.status, n: sql<number>`count(*)` })
-      .from(alarms)
-      .leftJoin(meters, eq(meters.id, alarms.meterId))
-      .leftJoin(gateways, eq(gateways.id, sql`coalesce(${meters.gatewayId}, ${alarms.gatewayId})`))
-      .where(visibleAlarms(ctx.user))
-      .groupBy(alarms.status);
-    const counts = { active: 0, acknowledged: 0, resolved: 0 };
-    for (const r of rows) counts[r.status] = Number(r.n);
-    return counts;
-  }),
+  counts: authed.query(({ ctx }) => alarmCounts(ctx.user)),
 
   /** "Seen, I am on it": nobody else is called about it. */
   acknowledge: operator.input(id).mutation(async ({ input, ctx }) => {

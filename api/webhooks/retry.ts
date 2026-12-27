@@ -71,8 +71,8 @@ export function classify(
   maxAttempts: number = MAX_ATTEMPTS,
 ): DeliveryOutcome {
   if (status !== null && status >= 200 && status < 300) return { kind: "delivered", status };
-  const msg = error ?? (status === null ? "no response" : `HTTP ${status}`);
+  const msg = error ?? (status === null ? "No answer" : `HTTP ${status}`);
   if (status !== null && isPermanent(status)) return { kind: "dead", status, error: msg };
-  if (attempt >= maxAttempts) return { kind: "dead", status, error: `${msg} (gave up after ${attempt} attempts)` };
+  if (attempt >= maxAttempts) return { kind: "dead", status, error: msg };
   return { kind: "retry", status, error: msg };
 }

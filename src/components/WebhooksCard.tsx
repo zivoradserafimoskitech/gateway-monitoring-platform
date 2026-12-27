@@ -1,216 +1,201 @@
-// §9.15: outbound webhook subscriptions (admin only).
-//
-// Deliberately separate from notification channels even though both POST JSON
-// at a URL. A channel is a way to tell a person; this is a way to tell a
-// system, which needs three things a channel does not have: a signature the
-// receiver can verify, a queue so a delivery that fails is retried rather than
-// dropped, and control events as well as alarms.
-//
-// The signing secret is shown exactly once, like an API key. It is stored in
-// plaintext server-side because it must be reproduced to sign each delivery —
-// but there is no reason to keep handing it back on every page load.
+// Other systems that are told about alarms and commands. Apart from the
+// channels, which are for people: here every message is signed, so that the
+// receiver can tell that it is from us, and there are events about commands.
 import { useState } from "react";
-import { trpc } from "@/providers/trpc";
-import { useAccess } from "@/hooks/use-access";
-import { useI18n } from "@/i18n";
-import { WEBHOOK_EVENTS, type WebhookEvent } from "@contracts/webhook-events";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ConfirmButton } from "@/components/ConfirmButton";
-import { fmtTime } from "@/components/shared";
-import { Check, Copy, Loader2, Plus, RefreshCw, Webhook } from "lucide-react";
+import { KeyRound, Pencil, Plus, Webhook } from "lucide-react";
 import { toast } from "sonner";
+import { WEBHOOK_EVENTS, type WebhookEvent } from "@contracts/webhook-events";
+import { trpc, type Outputs } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
+import { useOwner } from "@/hooks/use-owner";
+import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
+import { ConfirmButton } from "@/components/ConfirmButton";
+import { FormDialog } from "@/components/FormDialog";
+import { OwnerBadge, OwnerField } from "@/components/Owner";
+import { ShownOnce } from "@/components/ShownOnce";
+import { fmtTime } from "@/components/shared";
+import { Button } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+
+type Subscription = Outputs["webhooks"]["list"][number];
+interface Secret {
+  name: string;
+  secret: string;
+}
+
+function SubscriptionDialog({ subscription, onClose, onMade }: { subscription?: Subscription; onClose: () => void; onMade: (made: Secret) => void }) {
+  const { t } = useI18n();
+  const w = t.webhooks;
+  const utils = trpc.useUtils();
+  const owner = useOwner({ everybody: true });
+  const [name, setName] = useState(subscription?.name ?? "");
+  const [url, setUrl] = useState(subscription?.url ?? "");
+  const [events, setEvents] = useState<WebhookEvent[]>(subscription ? subscription.events : ["alarm.raised", "alarm.resolved"]);
+
+  const changed = () => void utils.webhooks.list.invalidate();
+  const create = trpc.webhooks.create.useMutation({
+    onSuccess: ({ secret }, { name }) => {
+      changed();
+      onMade({ name, secret });
+    },
+  });
+  const update = trpc.webhooks.update.useMutation({
+    onSuccess: () => {
+      changed();
+      toast.success(t.common.saved);
+      onClose();
+    },
+  });
+  const fields = { name: name.trim(), url: url.trim(), events };
+  return (
+    <FormDialog
+      title={subscription ? `${t.common.edit}: ${subscription.name}` : w.add}
+      action={subscription ? t.common.save : t.common.add}
+      ready={fields.name !== "" && fields.url !== "" && events.length > 0 && (subscription !== undefined || owner.known)}
+      pending={create.isPending || update.isPending}
+      onClose={onClose}
+      onConfirm={() => (subscription ? update.mutate({ id: subscription.id, ...fields }) : create.mutate({ ...fields, orgId: owner.owner }))}
+    >
+      <div className="space-y-1.5">
+        <Label htmlFor="webhook-name">{t.common.name}</Label>
+        <Input id="webhook-name" value={name} maxLength={255} onChange={(e) => setName(e.target.value)} />
+      </div>
+      {subscription ? null : <OwnerField id="webhook-owner" choice={owner} />}
+      <div className="space-y-1.5">
+        <Label htmlFor="webhook-url">{t.common.address}</Label>
+        <Input id="webhook-url" inputMode="url" value={url} maxLength={1000} placeholder="https://…" onChange={(e) => setUrl(e.target.value)} />
+      </div>
+      <div className="space-y-2">
+        <Label>{w.events}</Label>
+        {WEBHOOK_EVENTS.map((e) => (
+          <label key={e} className="flex items-start gap-2 text-sm">
+            <Checkbox
+              className="mt-0.5"
+              checked={events.includes(e)}
+              onCheckedChange={(on) => setEvents((now) => (on === true ? [...now, e] : now.filter((x) => x !== e)))}
+            />
+            <span>
+              {w.eventNames[e]} <code className="text-xs text-muted-foreground">{e}</code>
+            </span>
+          </label>
+        ))}
+        {events.length === 0 ? <p className="text-xs text-red-600">{w.eventsRequired}</p> : null}
+      </div>
+    </FormDialog>
+  );
+}
 
 export function WebhooksCard() {
   const { t } = useI18n();
+  const w = t.webhooks;
   const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
-  const subs = trpc.webhooks.list.useQuery(undefined, { enabled: isAdmin });
-
-  const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
-  const [events, setEvents] = useState<WebhookEvent[]>(["alarm.raised"]);
-  const [freshSecret, setFreshSecret] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const invalidate = () => void utils.webhooks.list.invalidate();
-  const create = trpc.webhooks.create.useMutation({
-    onSuccess: (res) => {
-      invalidate();
-      setName("");
-      setUrl("");
-      setFreshSecret(res.secret); // the only time it is shown
-      toast.success(t.webhooks.created);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  const update = trpc.webhooks.update.useMutation({ onSuccess: invalidate, onError: (e) => toast.error(e.message) });
-  const rotate = trpc.webhooks.rotateSecret.useMutation({
-    onSuccess: (res) => {
-      setFreshSecret(res.secret);
-      toast.success(t.webhooks.rotated);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  const remove = trpc.webhooks.remove.useMutation({
-    onSuccess: () => {
-      invalidate();
-      toast.success(t.webhooks.removed);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-
+  const subscriptions = trpc.webhooks.list.useQuery(undefined, { enabled: isAdmin, refetchInterval: 15_000 });
+  const changed = { onSettled: () => void utils.webhooks.invalidate() };
+  const update = trpc.webhooks.update.useMutation(changed);
+  const remove = trpc.webhooks.remove.useMutation(changed);
+  const [open, setOpen] = useState<Subscription | "new" | null>(null);
+  const [made, setMade] = useState<Secret | null>(null);
+  const rotate = trpc.webhooks.rotateSecret.useMutation();
   if (!isAdmin) return null;
-
-  const toggleEvent = (e: WebhookEvent) =>
-    setEvents((prev) => (prev.includes(e) ? prev.filter((x) => x !== e) : [...prev, e]));
-
-  const copy = async () => {
-    if (!freshSecret) return;
-    try {
-      await navigator.clipboard.writeText(freshSecret);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error(t.webhooks.copyFailed);
-    }
-  };
-
-  const rows = subs.data ?? [];
-
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Webhook className="h-4 w-4" /> {t.webhooks.title}
+          <Webhook className="h-4 w-4" /> {w.title}
         </CardTitle>
-        <CardDescription>{t.webhooks.hint}</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            className="max-w-56"
-            placeholder={t.webhooks.namePlaceholder}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
-          <Input
-            className="max-w-96 flex-1"
-            placeholder={t.webhooks.url}
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-          />
-          {WEBHOOK_EVENTS.map((e) => (
-            <label key={e} className="flex items-center gap-1.5 font-mono text-xs">
-              <Checkbox checked={events.includes(e)} onCheckedChange={() => toggleEvent(e)} />
-              {e}
-            </label>
-          ))}
-          <Button
-            size="sm"
-            disabled={create.isPending || !name.trim() || !url.trim() || events.length === 0}
-            onClick={() => create.mutate({ name: name.trim(), url: url.trim(), events })}
-          >
-            {create.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
-            {t.common.add}
+        <CardDescription>{w.hint}</CardDescription>
+        <CardAction>
+          <Button size="sm" onClick={() => setOpen("new")}>
+            <Plus className="h-4 w-4" /> {t.common.add}
           </Button>
-        </div>
-        {events.length === 0 && <p className="text-sm text-red-600">{t.webhooks.eventsRequired}</p>}
-
-        {freshSecret && (
-          <div className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950">
-            <p className="mb-1 text-xs font-medium text-amber-800 dark:text-amber-200">{t.webhooks.showOnce}</p>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 break-all rounded bg-card px-2 py-1 font-mono text-xs">{freshSecret}</code>
-              <Button size="sm" variant="outline" onClick={() => void copy()}>
-                {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-              </Button>
-            </div>
-            <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{t.webhooks.signatureHint}</p>
-          </div>
-        )}
-
+        </CardAction>
+      </CardHeader>
+      <CardContent>
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>{t.common.name}</TableHead>
-              <TableHead>{t.webhooks.url}</TableHead>
-              <TableHead>{t.webhooks.events}</TableHead>
-              <TableHead>{t.common.status}</TableHead>
-              <TableHead>{t.webhooks.lastSuccess}</TableHead>
-              <TableHead className="text-right">{t.common.actions}</TableHead>
+              <TableHead>{w.events}</TableHead>
+              <TableHead>{w.lastSuccess}</TableHead>
+              <TableHead>{t.common.enabled}</TableHead>
+              <TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((s) => {
-              const evts = Array.isArray(s.events) ? (s.events as string[]) : [];
-              return (
-                <TableRow key={s.id}>
-                  <TableCell className="font-medium">{s.name}</TableCell>
-                  <TableCell className="max-w-64 truncate font-mono text-xs" title={s.url}>
+            {(subscriptions.data ?? []).map((s) => (
+              <TableRow key={s.id} className={s.enabled ? undefined : "text-muted-foreground"}>
+                <TableCell className="font-medium">
+                  {s.name}
+                  <OwnerBadge of={s} />
+                  <span className="block max-w-72 truncate font-mono text-xs font-normal text-muted-foreground" title={s.url}>
                     {s.url}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground">{evts.join(" ")}</TableCell>
-                  <TableCell>
-                    {/* The failure count is shown, never acted on: a
-                        subscription that disables itself is how a customer
-                        finds out weeks later that their system went quiet. */}
-                    {s.consecutiveFailures > 0 ? (
-                      <span
-                        className="rounded-full bg-red-100 px-2 py-0.5 text-xs text-red-700 dark:bg-red-950 dark:text-red-300"
-                        title={s.lastError ?? undefined}
-                      >
-                        {t.webhooks.failing} ({s.consecutiveFailures})
-                      </span>
-                    ) : (
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                        {s.enabled ? t.webhooks.healthy : t.notif.disabled}
-                      </span>
-                    )}
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap text-xs">
-                    {s.lastSuccessAt ? fmtTime(s.lastSuccessAt) : t.webhooks.never}
-                  </TableCell>
-                  <TableCell className="space-x-1 text-right">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={update.isPending}
-                      onClick={() => update.mutate({ id: s.id, enabled: !s.enabled })}
-                    >
-                      {s.enabled ? t.notif.disabled : t.notif.enabled}
+                  </span>
+                </TableCell>
+                <TableCell className="min-w-40 text-sm whitespace-normal">{s.events.map((e) => w.eventNames[e]).join(", ")}</TableCell>
+                <TableCell className="max-w-72 text-xs whitespace-normal">
+                  {s.lastSuccessAt ? fmtTime(s.lastSuccessAt) : t.common.never}
+                  {/* Counted and shown, and nothing more: one that switched
+                      itself off would be missed weeks later. */}
+                  {s.consecutiveFailures > 0 ? (
+                    <span className="block break-words text-red-600">
+                      {w.failing.replace("{n}", String(s.consecutiveFailures))} {s.lastError ? inLanguageOfPage(s.lastError) : ""}
+                    </span>
+                  ) : null}
+                </TableCell>
+                <TableCell>
+                  <Switch
+                    checked={s.enabled}
+                    disabled={update.isPending && update.variables.id === s.id}
+                    aria-label={`${t.common.enabled}: ${s.name}`}
+                    onCheckedChange={(enabled) => update.mutate({ id: s.id, enabled })}
+                  />
+                </TableCell>
+                <TableCell className="text-right whitespace-nowrap">
+                  <Button size="sm" variant="ghost" aria-label={`${t.common.edit}: ${s.name}`} onClick={() => setOpen(s)}>
+                    <Pencil className="h-4 w-4" />
+                  </Button>
+                  <ConfirmButton
+                    title={`${w.rotate}: ${s.name}`}
+                    description={w.rotateHint}
+                    confirmLabel={w.rotate}
+                    onConfirm={() => rotate.mutate({ id: s.id }, { onSuccess: ({ secret }) => setMade({ name: s.name, secret }) })}
+                  >
+                    <Button size="sm" variant="ghost" title={w.rotate} aria-label={`${w.rotate}: ${s.name}`} disabled={rotate.isPending}>
+                      <KeyRound className="h-4 w-4" />
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={rotate.isPending}
-                      onClick={() => rotate.mutate({ id: s.id })}
-                      title={t.webhooks.rotate}
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                    </Button>
-                    <ConfirmButton
-                      title={t.webhooks.removeTitle}
-                      description={t.webhooks.removeHint}
-                      onConfirm={() => remove.mutate({ id: s.id })}
-                    />
-                  </TableCell>
-                </TableRow>
-              );
-            })}
-            {rows.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={6} className="text-sm text-muted-foreground">
-                  {t.webhooks.empty}
+                  </ConfirmButton>
+                  <ConfirmButton title={`${t.common.delete}: ${s.name}`} description={w.removeHint} onConfirm={() => remove.mutate({ id: s.id })} />
                 </TableCell>
               </TableRow>
-            )}
+            ))}
+            {subscriptions.data?.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={5} className="text-sm text-muted-foreground">
+                  {w.empty}
+                </TableCell>
+              </TableRow>
+            ) : null}
           </TableBody>
         </Table>
       </CardContent>
+      {open ? (
+        <SubscriptionDialog
+          subscription={open === "new" ? undefined : open}
+          onClose={() => setOpen(null)}
+          onMade={(secret) => {
+            setOpen(null);
+            setMade(secret);
+          }}
+        />
+      ) : null}
+      {made ? <ShownOnce title={`${w.secretOf}: ${made.name}`} hint={w.signatureHint} secret={made.secret} onClose={() => setMade(null)} /> : null}
     </Card>
   );
 }

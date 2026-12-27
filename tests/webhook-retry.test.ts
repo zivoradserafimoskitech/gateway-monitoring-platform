@@ -65,13 +65,12 @@ describe("classify", () => {
     expect(classify(500, null, MAX_ATTEMPTS - 1).kind).toBe("retry");
     const last = classify(500, null, MAX_ATTEMPTS);
     expect(last.kind).toBe("dead");
-    expect(last.kind === "dead" && last.error).toContain("gave up");
   });
 
   it("describes a failure with no response at all", () => {
     const r = classify(null, null, 1);
     expect(r.kind).toBe("retry");
-    expect(r.kind === "retry" && r.error).toBe("no response");
+    expect(r.kind === "retry" && r.error).toBe("No answer");
   });
 
   it("spans a little over four hours, as the documentation says", () => {

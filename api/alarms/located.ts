@@ -6,6 +6,7 @@
 import { eq, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { alarms, gateways, meters, orgs, sites, users } from "@db/schema";
+import type { Alarm } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { isSuper, type Caller } from "../lib/org-scope";
 
@@ -40,6 +41,20 @@ export const locatedAlarms = () =>
     .$dynamic();
 
 export type LocatedAlarm = Awaited<ReturnType<typeof locatedAlarms>>[number];
+
+/** How many there are of each. */
+export async function alarmCounts(user: Caller | null): Promise<Record<Alarm["status"], number>> {
+  const rows = await getDb()
+    .select({ status: alarms.status, n: sql<number>`count(*)` })
+    .from(alarms)
+    .leftJoin(meters, eq(meters.id, alarms.meterId))
+    .leftJoin(gateways, eq(gateways.id, sql`coalesce(${meters.gatewayId}, ${alarms.gatewayId})`))
+    .where(visibleAlarms(user))
+    .groupBy(alarms.status);
+  const counts = { active: 0, acknowledged: 0, resolved: 0 };
+  for (const r of rows) counts[r.status] = Number(r.n);
+  return counts;
+}
 
 export async function locateAlarm(id: number): Promise<LocatedAlarm | undefined> {
   return (await locatedAlarms().where(eq(alarms.id, id)).limit(1))[0];

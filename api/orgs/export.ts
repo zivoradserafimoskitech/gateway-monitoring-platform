@@ -148,7 +148,7 @@ async function sectionsOf(job: DataExport): Promise<Section[]> {
   // Not where they send to: a Telegram target carries the bot's token, and the
   // address of a webhook is often a secret in itself.
   add("webhookSubscriptions", webhookSubscriptions, eq(webhookSubscriptions.orgId, orgId), ["id", "name", "events", "enabled", "createdAt"]);
-  add("notificationChannels", notificationChannels, eq(notificationChannels.orgId, orgId), ["id", "name", "type", "escalation", "enabled", "createdAt"]);
+  add("notificationChannels", notificationChannels, eq(notificationChannels.orgId, orgId), ["id", "name", "type", "escalation", "enabled", "language", "createdAt"]);
   add("onCallShifts", onCallShifts, eq(onCallShifts.orgId, orgId));
   add("maintenanceWindows", maintenanceWindows, eq(maintenanceWindows.orgId, orgId));
   add("reportSchedules", reportSchedules, eq(reportSchedules.orgId, orgId));

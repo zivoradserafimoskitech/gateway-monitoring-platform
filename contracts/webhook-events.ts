@@ -29,9 +29,7 @@ export const WEBHOOK_EVENTS = [
 
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 
-export function isWebhookEvent(v: string): v is WebhookEvent {
-  return (WEBHOOK_EVENTS as readonly string[]).includes(v);
-}
+export const isWebhookEvent = (v: unknown): v is WebhookEvent => (WEBHOOK_EVENTS as readonly unknown[]).includes(v);
 
 /** Header carrying the signature, and the one carrying the delivery id. */
 export const SIGNATURE_HEADER = "x-volttrade-signature";

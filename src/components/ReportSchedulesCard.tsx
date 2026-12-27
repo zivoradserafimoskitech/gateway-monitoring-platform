@@ -134,7 +134,7 @@ export function ReportSchedulesCard() {
               <TableHead>{t.reportSched.hour}</TableHead>
               <TableHead>{t.reportSched.recipients}</TableHead>
               <TableHead>{t.reportSched.lastRun}</TableHead>
-              <TableHead>{t.apiKeys.status}</TableHead>
+              <TableHead>{t.common.status}</TableHead>
               {canOperate && <TableHead />}
             </TableRow>
           </TableHeader>
@@ -151,9 +151,9 @@ export function ReportSchedulesCard() {
                 <TableCell>
                   {canConfigure ? (
                     <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => update.mutate({ id: s.id, patch: { enabled: !s.enabled } })}>
-                      {s.enabled ? t.notif.enabled : t.notif.disabled}
+                      {s.enabled ? t.common.enabled : t.common.disabled}
                     </Button>
-                  ) : s.enabled ? t.notif.enabled : t.notif.disabled}
+                  ) : s.enabled ? t.common.enabled : t.common.disabled}
                 </TableCell>
                 {canOperate && (
                   <TableCell className="text-right">
