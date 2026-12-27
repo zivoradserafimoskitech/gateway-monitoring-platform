@@ -7,6 +7,9 @@ import { reportsRouter } from "./routers/reports";
 import { profilesRouter, sitesRouter } from "./routers/profiles";
 import { pollerRouter } from "./routers/poller";
 import { authRouter } from "./routers/auth";
+import { peopleRouter } from "./routers/people";
+import { ssoRouter } from "./routers/sso";
+import { auditRouter } from "./routers/audit";
 import { notificationsRouter } from "./routers/notifications";
 import { apiKeysRouter } from "./routers/api-keys";
 import { webhooksRouter } from "./routers/webhooks";
@@ -27,6 +30,9 @@ export const appRouter = createRouter({
   sites: sitesRouter,
   poller: pollerRouter,
   auth: authRouter,
+  people: peopleRouter,
+  sso: ssoRouter,
+  audit: auditRouter,
   notifications: notificationsRouter,
   apiKeys: apiKeysRouter,
   webhooks: webhooksRouter,

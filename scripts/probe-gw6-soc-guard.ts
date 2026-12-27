@@ -92,7 +92,7 @@ async function writeRegister(value: number): Promise<void> {
 async function main() {
   const db = getDb();
   await trpc("auth.login", { email: "admin@enertrek.local", password: "admin1234" }, "admin");
-  const key = (await trpc("apiKeys.create", { name: "probe-gw6", role: "operator", scopes: ["read", "control", "ems:write"] }, "admin")) as { id: number; key: string };
+  const key = (await trpc("apiKeys.create", { name: "probe-gw6", scopes: ["read", "control", "ems:write"] }, "admin")) as { id: number; key: string };
   const raw = key.key;
 
   const esmuRows = await db.select().from(meters).where(and(eq(meters.model, "esmu-bams-stack"), eq(meters.port, 5022))).limit(1);

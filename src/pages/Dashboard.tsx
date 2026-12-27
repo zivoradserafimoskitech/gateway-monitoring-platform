@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
-import { StatCard, SeverityBadge, fmtClock, fmtTime } from "@/components/shared";
+import { StatCard, SeverityBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Zap, Radio, Gauge, BellRing, Activity, Network } from "lucide-react";
@@ -37,9 +37,9 @@ export default function Dashboard() {
     <div className="space-y-6">
       <h1 className="text-2xl font-bold tracking-tight">{t.dashboard.title}</h1>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        <StatCard title={t.dashboard.totalPower} value={o?.totalPowerKw ?? "—"} unit="kW" icon={Zap} />
-        <StatCard title={t.dashboard.energyToday} value={o?.energyTodayKwh ?? "—"} unit="kWh" icon={Activity} />
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
+        <StatCard title={t.dashboard.totalPower} value={fmt(o?.totalPowerKw)} unit="kW" icon={Zap} />
+        <StatCard title={t.dashboard.energyToday} value={fmt(o?.energyTodayKwh)} unit="kWh" icon={Activity} />
         <StatCard
           title={t.dashboard.gatewaysOnline}
           value={`${o?.gatewaysOnline ?? 0} / ${o?.gatewaysTotal ?? 0}`}
@@ -54,9 +54,9 @@ export default function Dashboard() {
       </div>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <CardTitle>{t.dashboard.powerTrend}</CardTitle>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {rangeButtons.map((b) => (
               <Button
                 key={b.value}
@@ -93,7 +93,7 @@ export default function Dashboard() {
                   className="text-muted-foreground" unit=" kW" width={80} />
                 <Tooltip
                   labelFormatter={(v) => fmtTime(v as Date)}
-                  formatter={(value) => [`${value} kW`, t.meters.activePower]}
+                  formatter={(value) => [`${fmt(Number(value))} kW`, t.meters.activePower]}
                 />
                 <Area
                   type="monotone"
@@ -141,7 +141,7 @@ export default function Dashboard() {
           ) : (
             <ul className="divide-y">
               {(recent.data ?? []).map((a) => (
-                <li key={a.id} className="flex items-center justify-between py-3">
+                <li key={a.id} className="flex items-center justify-between gap-3 py-3">
                   <div>
                     <p className="text-sm font-medium">{a.message}</p>
                     <p className="text-xs text-muted-foreground">

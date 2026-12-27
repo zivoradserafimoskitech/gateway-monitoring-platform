@@ -79,12 +79,13 @@ const MAX_PATH_LABELS = 500;
  * Raw paths made two problems: every id and every tRPC batch combination
  * became its own time series, kept in memory for the life of the process, and
  * /api/exports/<token> put a working download credential into both the log and
- * the unauthenticated /metrics page.
+ * the unauthenticated /metrics page. (Links to invitations carry theirs behind
+ * a #, which browsers do not send; the older ones had it in the path.)
  */
 export function safePath(path: string): string {
   return path
     .split("?")[0]
-    .replace(/^(\/api\/exports\/).+$/, "$1:token")
+    .replace(/^(\/api\/exports\/|\/invite\/).+$/, "$1:token")
     .replace(/\/\d+(?=\/|$)/g, "/:id");
 }
 

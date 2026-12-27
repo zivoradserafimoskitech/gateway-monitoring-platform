@@ -23,7 +23,7 @@ function validateUrl(url: string): void {
   try {
     parseEgressUrl(url);
   } catch (e) {
-    const msg = e instanceof BlockedEgressError ? e.message : "Target must be a valid URL";
+    const msg = e instanceof BlockedEgressError ? e.message : "Give the full address, starting with https://";
     throw new TRPCError({ code: "BAD_REQUEST", message: msg });
   }
 }

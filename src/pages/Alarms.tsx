@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { SeverityBadge, AlarmStatusBadge, fmt, fmtTime } from "@/components/shared";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { ConfirmButton } from "@/components/ConfirmButton";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -30,7 +32,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus } from "lucide-react";
 import { toast } from "sonner";
 import { METRIC_UNITS, type MetricKey } from "@contracts/modbus";
 import { EXTENDED_METRIC_UNITS } from "@contracts/devices";
@@ -95,6 +97,7 @@ export default function Alarms() {
 
 function EventsTable({ status }: { status: "active" | "acknowledged" | "resolved" }) {
   const { t } = useI18n();
+  const { canOperate } = useAccess();
   const utils = trpc.useUtils();
   const events = trpc.alarms.list.useQuery({ status, limit: 200 }, { refetchInterval: 5000 });
   const ack = trpc.alarms.acknowledge.useMutation({
@@ -116,7 +119,7 @@ function EventsTable({ status }: { status: "active" | "acknowledged" | "resolved
               <TableHead>{t.alarms.value}</TableHead>
               <TableHead>{t.alarms.triggeredAt}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              <TableHead className="text-right">{t.common.actions}</TableHead>
+              {canOperate ? <TableHead className="text-right">{t.common.actions}</TableHead> : null}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -150,20 +153,22 @@ function EventsTable({ status }: { status: "active" | "acknowledged" | "resolved
                 <TableCell>
                   <AlarmStatusBadge status={a.status} />
                 </TableCell>
-                <TableCell className="text-right">
-                  <div className="flex justify-end gap-1">
-                    {a.status === "active" && (
-                      <Button size="sm" variant="outline" onClick={() => ack.mutate({ id: a.id })}>
-                        {t.alarms.acknowledge}
-                      </Button>
-                    )}
-                    {a.status !== "resolved" && (
-                      <Button size="sm" variant="ghost" onClick={() => resolve.mutate({ id: a.id })}>
-                        {t.alarms.resolve}
-                      </Button>
-                    )}
-                  </div>
-                </TableCell>
+                {canOperate ? (
+                  <TableCell className="text-right">
+                    <div className="flex justify-end gap-1">
+                      {a.status === "active" && (
+                        <Button size="sm" variant="outline" onClick={() => ack.mutate({ id: a.id })}>
+                          {t.alarms.acknowledge}
+                        </Button>
+                      )}
+                      {a.status !== "resolved" && (
+                        <Button size="sm" variant="ghost" onClick={() => resolve.mutate({ id: a.id })}>
+                          {t.alarms.resolve}
+                        </Button>
+                      )}
+                    </div>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
             {(events.data ?? []).length === 0 && (
@@ -182,6 +187,7 @@ function EventsTable({ status }: { status: "active" | "acknowledged" | "resolved
 
 function RulesTable() {
   const { t } = useI18n();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const rules = trpc.alarms.listRules.useQuery(undefined, { refetchInterval: 10000 });
   const meters = trpc.meters.list.useQuery();
@@ -213,11 +219,13 @@ function RulesTable() {
   return (
     <Card>
       <CardContent className="space-y-4 p-4">
-        <div className="flex justify-end">
-          <Button onClick={() => setOpen(true)} className="gap-2">
-            <Plus className="h-4 w-4" /> {t.alarms.addRule}
-          </Button>
-        </div>
+        {canConfigure ? (
+          <div className="flex justify-end">
+            <Button onClick={() => setOpen(true)} className="gap-2">
+              <Plus className="h-4 w-4" /> {t.alarms.addRule}
+            </Button>
+          </div>
+        ) : null}
         <Table>
           <TableHeader>
             <TableRow>
@@ -228,7 +236,7 @@ function RulesTable() {
               <TableHead>{t.alarms.severity}</TableHead>
               <TableHead>{t.alarms.appliesTo}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              <TableHead className="text-right">{t.common.actions}</TableHead>
+              {canConfigure ? <TableHead className="text-right">{t.common.actions}</TableHead> : null}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -249,14 +257,16 @@ function RulesTable() {
                 <TableCell>
                   <Switch
                     checked={r.enabled}
+                    disabled={!canConfigure}
+                    aria-label={`${t.common.enabled}: ${r.name}`}
                     onCheckedChange={(v) => toggle.mutate({ id: r.id, enabled: v })}
                   />
                 </TableCell>
-                <TableCell className="text-right">
-                  <Button variant="ghost" size="icon" onClick={() => del.mutate({ id: r.id })}>
-                    <Trash2 className="h-4 w-4 text-muted-foreground" />
-                  </Button>
-                </TableCell>
+                {canConfigure ? (
+                  <TableCell className="text-right">
+                    <ConfirmButton title={`${t.common.delete}: ${r.name}`} onConfirm={() => del.mutate({ id: r.id })} />
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
             {(rules.data ?? []).length === 0 && (

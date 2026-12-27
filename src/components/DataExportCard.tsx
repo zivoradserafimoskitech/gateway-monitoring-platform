@@ -10,6 +10,7 @@
 // "give us our data" request through whoever holds the platform account.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -37,8 +38,7 @@ function toDate(v: string): Date | null {
 
 export function DataExportCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
   // While an export is building, the row's status is the only feedback there
   // is — so this list polls rather than waiting for a manual refresh.

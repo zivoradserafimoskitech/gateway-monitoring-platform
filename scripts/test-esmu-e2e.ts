@@ -14,14 +14,15 @@
 // Run: npx tsx scripts/test-esmu-e2e.ts
 import "dotenv/config";
 import { writeFileSync, mkdirSync } from "node:fs";
-import { and, desc, eq, inArray, like } from "drizzle-orm";
+import { and, eq, inArray, like } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
-import { meters, gateways, alarmRules, alarms, orgs, telemetry, telemetryHourly } from "../db/schema";
+import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
 import { invalidateRulesCache } from "../api/mqtt/handlers";
 import { startSimulator, type SimProfile } from "./device-simulator";
 import { DEVICE_PROFILE_LIBRARY } from "../db/device-profile-library";
+import { addDirectDevice, clearFleet, demoOrg } from "./lib/demo-fleet";
 
 const PORT = 5023;
 const TEST_HOST = "127.0.0.1";
@@ -55,52 +56,20 @@ async function main() {
   });
 
   console.log("2. provisioning ESMU-T test devices (scoped to this port)");
-  const directGw = await db.select().from(gateways).where(eq(gateways.uid, "direct-tcp")).limit(1);
-  let gwId = directGw[0]?.id;
-  if (!gwId) {
-    const ins = await db
-      .insert(gateways)
-      .values({ uid: "direct-tcp", name: "Direct Modbus TCP (poller)", model: "TCP", transport: "tcp", topicPrefix: "-", status: "online" })
-      .$returningId();
-    gwId = ins[0].id;
-  }
   // Clean previous ESMU-T rows only (name-scoped; demo fleet untouched)
-  const old = await db.select({ id: meters.id }).from(meters).where(like(meters.name, "ESMU-T %"));
-  if (old.length) {
-    const oldIds = old.map((d) => d.id);
-    await db.delete(telemetry).where(inArray(telemetry.meterId, oldIds)).catch(() => undefined);
-    await db.delete(telemetryHourly).where(inArray(telemetryHourly.meterId, oldIds)).catch(() => undefined);
-    await db.delete(alarms).where(inArray(alarms.meterId, oldIds)).catch(() => undefined);
-    await db.delete(meters).where(inArray(meters.id, oldIds));
-  }
-  await db.delete(alarmRules).where(like(alarmRules.name, "ESMU-T %")).catch(() => undefined);
-  const defaultOrg = await db.select().from(orgs).where(eq(orgs.name, "Default Org")).limit(1);
-  const orgId = defaultOrg[0]?.id ?? 1;
-
-  const maxRow = await db
-    .select({ modbusAddress: meters.modbusAddress })
-    .from(meters)
-    .where(eq(meters.gatewayId, gwId))
-    .orderBy(desc(meters.modbusAddress))
-    .limit(1);
-  let slot = (maxRow[0]?.modbusAddress ?? 500) + 1;
-
+  await clearFleet(like(meters.name, "ESMU-T %"), "ESMU-T %");
+  const orgId = await demoOrg();
   for (const dev of sim.devices) {
     const isStack = dev.profile.model === "esmu-bams-stack";
-    await db.insert(meters).values({
-      gatewayId: gwId,
-      orgId,
+    await addDirectDevice(orgId, {
       name: `ESMU-T ${isStack ? "stack" : `string-${dev.unitId - 1}`} (unit ${dev.unitId})`,
       model: dev.profile.model,
       deviceType: "bess",
       brand: "ESMU",
-      phases: "three",
-      modbusAddress: slot++,
       host: TEST_HOST,
       port: PORT,
       unitId: dev.unitId,
       pollIntervalSec: 5,
-      status: "offline",
     });
   }
   const devRows = await db.select().from(meters).where(like(meters.name, "ESMU-T %"));

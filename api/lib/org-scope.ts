@@ -1,39 +1,43 @@
 // v8/D2: multi-tenancy scoping helpers.
 //
-// Model: users.orgId = home org; users.isSuperadmin sees ALL orgs. In open
-// demo mode (AUTH_REQUIRED=false, ctx.user null) everything is unrestricted —
-// scoping is fully transparent for superadmin and demo mode so existing
-// probes keep working unchanged.
+// Model: a caller acts in one organisation (api/auth/acting.ts) and sees that
+// one; a platform administrator looking at the whole platform sees all of them.
+// In open demo mode (AUTH_REQUIRED=false, no caller) everything is unrestricted.
 //
 // Reads: lists add orgWhere(ctx.user, table.orgId); by-id reads use 404
 // (NOT_FOUND) for foreign-org rows so existence isn't leaked.
 // Mutations: target row's orgId must match the caller's org → 403 FORBIDDEN;
-// creations stamp orgId = caller's org (superadmin may pass orgId explicitly).
+// creations stamp orgId = caller's org (a platform administrator may name one).
 import { eq, type SQL, type Column } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { getDb } from "../queries/connection";
-import { gateways, meters, sites, users } from "@db/schema";
-import type { User } from "@db/schema";
+import { gateways, meters, sites } from "@db/schema";
 
-export function isSuper(user: User | null | undefined): boolean {
+export interface Caller {
+  orgId: number | null;
+  /** Looks at the whole platform. */
+  isSuperadmin: boolean;
+}
+
+export function isSuper(user: Caller | null | undefined): boolean {
   if (!user) return true; // open demo mode
-  return user.isSuperadmin === true || (user.isSuperadmin as unknown) === 1;
+  return Boolean(user.isSuperadmin); // a raw driver hands a boolean back as 1
 }
 
 /** WHERE fragment: undefined for superadmin (no filter), else eq(column, org). */
-export function orgWhere(user: User | null, column: Column): SQL | undefined {
+export function orgWhere(user: Caller | null, column: Column): SQL | undefined {
   return isSuper(user) ? undefined : eq(column, user!.orgId ?? -1);
 }
 
 /** Org to stamp on newly created rows (superadmin may override explicitly). */
-export function stampOrg(user: User | null, explicit?: number | null): number | null {
+export function stampOrg(user: Caller | null, explicit?: number | null): number | null {
   if (!user) return explicit ?? null;
   if (isSuper(user)) return explicit ?? user.orgId ?? null;
   return user.orgId ?? null;
 }
 
 /** 403 when the row's org differs from the caller's (mutations). */
-export function assertRowOrg(user: User | null, rowOrgId: number | null, what = "Resource"): void {
+export function assertRowOrg(user: Caller | null, rowOrgId: number | null, what = "Resource"): void {
   if (isSuper(user)) return;
   if (rowOrgId !== (user!.orgId ?? -1)) {
     throw new TRPCError({ code: "FORBIDDEN", message: `${what} belongs to another organization` });
@@ -41,7 +45,7 @@ export function assertRowOrg(user: User | null, rowOrgId: number | null, what = 
 }
 
 /** 404 when the row doesn't exist or belongs to another org (by-id reads). */
-export function assertRowOrgRead<T extends { orgId: number | null } | null | undefined>(user: User | null, row: T, what = "Resource"): asserts row is NonNullable<T> {
+export function assertRowOrgRead<T extends { orgId: number | null } | null | undefined>(user: Caller | null, row: T, what = "Resource"): asserts row is NonNullable<T> {
   if (!row) throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
   if (!isSuper(user) && row.orgId !== (user!.orgId ?? -1)) {
     throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
@@ -65,7 +69,7 @@ export async function siteOrg(id: number): Promise<number | null | undefined> {
 }
 
 /** Read-guard by id: 404 when missing or foreign org. */
-export function assertOrgRead(user: User | null, org: number | null | undefined, what: string): void {
+export function assertOrgRead(user: Caller | null, org: number | null | undefined, what: string): void {
   if (org === undefined) throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
   if (!isSuper(user) && org !== (user!.orgId ?? -1)) {
     throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
@@ -73,14 +77,36 @@ export function assertOrgRead(user: User | null, org: number | null | undefined,
 }
 
 /** Mutation-guard by id: 404 when missing, 403 when foreign org. */
-export function assertOrgWrite(user: User | null, org: number | null | undefined, what: string): void {
+export function assertOrgWrite(user: Caller | null, org: number | null | undefined, what: string): void {
   if (org === undefined) throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
   if (!isSuper(user) && org !== (user!.orgId ?? -1)) {
     throw new TRPCError({ code: "FORBIDDEN", message: `${what} belongs to another organization` });
   }
 }
 
-export async function userOrg(id: number): Promise<number | null | undefined> {
-  const rows = await getDb().select({ orgId: users.orgId }).from(users).where(eq(users.id, id)).limit(1);
-  return rows[0] ? rows[0].orgId : undefined;
+/** The organisation of something new: that of the site it is for, else the one
+ *  a platform administrator names, else the caller's own. Hardware and sites of
+ *  nobody would be seen by nobody; a report or a tariff without an organisation
+ *  is the platform's, for everybody (`shared`). */
+export async function orgForNew(
+  user: Caller | null,
+  { siteId, orgId, shared = false }: { siteId?: number | null; orgId?: number; shared?: boolean } = {},
+): Promise<number | null> {
+  let org = stampOrg(user, orgId);
+  if (siteId != null) {
+    const ofSite = await siteOrg(siteId);
+    assertOrgWrite(user, ofSite, "Site");
+    org = ofSite ?? null;
+  }
+  if (user && org === null && !shared) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an organization first" });
+  return org;
+}
+
+/** What is put at a site belongs to the organisation of the site. A platform
+ *  administrator may write everybody's, and still must not mix them up. */
+export async function assertSiteOf(user: Caller | null, siteId: number | null | undefined, orgId: number | null | undefined): Promise<void> {
+  if (siteId == null) return;
+  const org = await siteOrg(siteId);
+  assertOrgWrite(user, org, "Site");
+  if (org !== (orgId ?? null)) throw new TRPCError({ code: "BAD_REQUEST", message: "Site belongs to another organization" });
 }

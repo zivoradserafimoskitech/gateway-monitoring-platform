@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v7/C11 probe: public REST API + API keys.
 
- 1. admin login → apiKeys.create (viewer) returns a raw etk_ key ONCE
+ 1. admin login → apiKeys.create (read only) returns a raw etk_ key ONCE
  2. /api/v1/devices without key → 401; with garbage key → 401
  3. with the key → 200; devices carry effectiveSiteId (v6 coalesce)
  4. /api/v1/devices/:id/latest → 200 with values; /sites and /alarms → 200
@@ -57,7 +57,7 @@ def v1(path, key=None):
 
 # 1. login + create key
 trpc_mut("auth.login", {"email": "admin@enertrek.local", "password": "admin1234"})
-created = trpc_mut("apiKeys.create", {"name": "probe-key", "role": "viewer"})
+created = trpc_mut("apiKeys.create", {"name": "probe-key"})
 raw = created["key"]
 probe("apiKeys.create returns raw etk_ key once", raw.startswith("etk_") and len(raw) > 40, {"prefix": created["prefix"]})
 

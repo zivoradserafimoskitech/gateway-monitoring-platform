@@ -17,7 +17,6 @@ export const apiKeysRouter = createRouter({
         id: apiKeys.id,
         name: apiKeys.name,
         prefix: apiKeys.prefix,
-        role: apiKeys.role,
         createdAt: apiKeys.createdAt,
         lastUsedAt: apiKeys.lastUsedAt,
         revokedAt: apiKeys.revokedAt,
@@ -34,12 +33,10 @@ export const apiKeysRouter = createRouter({
     .input(
       z.object({
         name: z.string().min(1).max(255),
-        role: z.enum(["admin", "operator", "viewer"]).default("viewer"),
         // audit P1-7: optional expiry (ISO8601) and scope restriction.
         // audit wave 4: NULL = read-only (legacy keys) — was full access.
-        // Role does NOT imply scope: writes need explicit scopes
-        // ("control" + "ems:write" for PUT ems-plan, "telemetry:read" for
-        // GET /devices/:id/telemetry).
+        // Writes need explicit scopes ("control" + "ems:write" for PUT
+        // ems-plan, "telemetry:read" for GET /devices/:id/telemetry).
         expiresAt: z.string().datetime().optional(),
         scopes: z.array(z.enum(["read", "control", "telemetry:read", "ems:write"])).optional(),
       }),
@@ -53,7 +50,6 @@ export const apiKeysRouter = createRouter({
           name: input.name,
           keyHash: hash,
           prefix,
-          role: input.role,
           createdBy: ctx.user?.id ?? null,
           orgId: stampOrg(ctx.user),
           expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
@@ -61,7 +57,7 @@ export const apiKeysRouter = createRouter({
         })
         .$returningId();
       // The ONLY time the raw key is ever returned or stored anywhere.
-      return { id: inserted[0].id, key: raw, prefix, name: input.name, role: input.role };
+      return { id: inserted[0].id, key: raw, prefix, name: input.name };
     }),
 
   revoke: admin.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {

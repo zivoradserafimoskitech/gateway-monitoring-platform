@@ -1,28 +1,19 @@
 // D7.2/D7.4: login flow E2E — login page, admin login, logout, viewer RBAC
 // (forbidden mutation returns tRPC -32003 FORBIDDEN), wrong-password error.
 // Requires seeded users: admin@enertrek.local/admin1234, viewer@enertrek.local/viewer123.
-import { test, expect, type Page } from "@playwright/test";
-
-// Note: the app's <Label> is not htmlFor-associated with its <Input>, so we
-// select by input type instead of getByLabel.
-async function signIn(page: Page, email: string, password: string) {
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "VoltTrade Cloud" })).toBeVisible();
-  await page.locator('input[type="email"]').fill(email);
-  await page.locator('input[type="password"]').fill(password);
-  await page.getByRole("button", { name: "Sign in" }).click();
-}
+import { test, expect } from "@playwright/test";
+import { ADMIN, signIn, VIEWER } from "./sign-in";
 
 test("login page is shown at / when unauthenticated", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "VoltTrade Cloud" })).toBeVisible();
-  await expect(page.locator('input[type="email"]')).toBeVisible();
-  await expect(page.locator('input[type="password"]')).toBeVisible();
+  await expect(page.getByLabel("Email")).toBeVisible();
+  await expect(page.getByLabel("Password", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
 });
 
 test("admin logs in, sees the dashboard, and signs out", async ({ page }) => {
-  await signIn(page, "admin@enertrek.local", "admin1234");
+  await signIn(page, ADMIN);
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 
@@ -32,7 +23,7 @@ test("admin logs in, sees the dashboard, and signs out", async ({ page }) => {
 });
 
 test("viewer reaches the dashboard but mutations are forbidden (RBAC)", async ({ page }) => {
-  await signIn(page, "viewer@enertrek.local", "viewer123");
+  await signIn(page, VIEWER);
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
 
   // Attempt a privileged mutation from the page context. The httpOnly session
@@ -54,7 +45,7 @@ test("viewer reaches the dashboard but mutations are forbidden (RBAC)", async ({
 });
 
 test("wrong password shows an error and stays on the login page", async ({ page }) => {
-  await signIn(page, "admin@enertrek.local", "definitely-wrong-password");
+  await signIn(page, { ...ADMIN, password: "definitely-wrong-password" });
   await expect(page.getByText("Invalid email or password").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
 });

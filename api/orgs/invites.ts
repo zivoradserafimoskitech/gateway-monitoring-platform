@@ -46,26 +46,3 @@ export function inviteState(row: InviteRow, now: Date = new Date()): InviteState
   if (row.expiresAt.getTime() <= now.getTime()) return "expired";
   return "usable";
 }
-
-/**
- * Can this user act under this org?
- *
- * A superadmin can act anywhere — that is what the flag means, and requiring
- * them to hold a membership row in every tenant would mean an org they had not
- * been added to is invisible to the one account meant to see everything.
- * Everyone else needs a membership.
- */
-export function mayActAs(
-  user: { isSuperadmin: boolean } | null,
-  memberships: Array<{ orgId: number; role: string }>,
-  orgId: number,
-): { allowed: boolean; role: string | null } {
-  if (!user) return { allowed: false, role: null };
-  const m = memberships.find((x) => x.orgId === orgId);
-  if (m) return { allowed: true, role: m.role };
-  // A superadmin switching into an org they hold no membership in keeps admin
-  // rights: they are administering the platform, not acting as a member of
-  // that tenant.
-  if (user.isSuperadmin) return { allowed: true, role: "admin" };
-  return { allowed: false, role: null };
-}

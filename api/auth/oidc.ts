@@ -17,6 +17,7 @@
 // already decided (twice — export links, webhook signatures) what it thinks of
 // credentials in URLs.
 import crypto from "node:crypto";
+import type { Role } from "@contracts/roles";
 
 export class OidcError extends Error {}
 
@@ -227,14 +228,14 @@ export interface ProvisionPolicy {
   /** Whether an unknown email may create an account. */
   autoProvision: boolean;
   /** Role given to an account created this way. */
-  defaultRole: "admin" | "operator" | "viewer";
+  defaultRole: Role;
   /** The org the provider belongs to; null for a global (superadmin) provider. */
   providerOrgId: number | null;
 }
 
 export type LoginDecision =
   | { kind: "link"; email: string; name: string | null }
-  | { kind: "provision"; email: string; name: string | null; role: "admin" | "operator" | "viewer" }
+  | { kind: "provision"; email: string; name: string | null; role: Role }
   | { kind: "reject"; reason: string };
 
 export function emailDomain(email: string): string | null {

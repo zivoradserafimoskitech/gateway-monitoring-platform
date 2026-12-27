@@ -26,6 +26,9 @@ export class MailNotConfiguredError extends Error {
   }
 }
 
+/** The mail server said no, or nothing at all. */
+export class MailFailedError extends Error {}
+
 // Without these a mail server that accepts the connection and then says nothing
 // holds the caller for nodemailer's defaults: two minutes to connect, ten for a
 // silent socket. The alarm path waits on this.
@@ -81,13 +84,17 @@ export async function sendMail(opts: {
   }
   const transport = smtp();
   if (!transport) throw new MailNotConfiguredError();
-  await transport.sendMail({
-    from: process.env.SMTP_FROM || "volttrade-cloud@localhost",
-    to: opts.to.join(", "),
-    subject: opts.subject,
-    text: opts.text,
-    attachments: attachments.map((a) => ({ filename: a.filename, content: a.content })),
-  });
+  try {
+    await transport.sendMail({
+      from: process.env.SMTP_FROM || "volttrade-cloud@localhost",
+      to: opts.to.join(", "),
+      subject: opts.subject,
+      text: opts.text,
+      attachments: attachments.map((a) => ({ filename: a.filename, content: a.content })),
+    });
+  } catch (err) {
+    throw new MailFailedError(err instanceof Error ? err.message : String(err), { cause: err });
+  }
   console.log(`[mailer] smtp sent to=${opts.to.join(",")} subject="${opts.subject}" attachments=${attachDesc}`);
   return { transport: "smtp", detail: `smtp → ${opts.to.join(", ")}` };
 }

@@ -40,7 +40,7 @@ type JobType = "firmware" | "config";
 
 export default function Ota() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
 
   const gateways = trpc.gateways.list.useQuery();
@@ -127,7 +127,7 @@ export default function Ota() {
           <h1 className="text-2xl font-bold tracking-tight">{t.ota.title}</h1>
           <p className="text-sm text-muted-foreground">{t.ota.subtitle}</p>
         </div>
-        {canWrite && (
+        {canConfigure && (
           <Button className="gap-2" disabled={gatewayId == null} onClick={() => setOpen(true)}>
             <Plus className="h-4 w-4" /> {t.ota.newJob}
           </Button>
@@ -207,7 +207,7 @@ export default function Ota() {
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">{t.ota.jobs}</CardTitle>
-          {canWrite && (
+          {canConfigure && (
             <Button size="sm" variant="outline" disabled={gatewayId == null} onClick={() => setOpen(true)}>
               <Plus className="h-3 w-3" /> {t.ota.newJob}
             </Button>
@@ -257,7 +257,7 @@ export default function Ota() {
                     </TableCell>
                     <TableCell className="text-xs">{fmtTime(j.createdAt)}</TableCell>
                     <TableCell className="text-right">
-                      {(j.status === "pending" || j.status === "sent") && canWrite && (
+                      {(j.status === "pending" || j.status === "sent") && canConfigure && (
                         <ConfirmButton
                           title={t.ota.cancelConfirm}
                           confirmLabel={t.ota.cancel}

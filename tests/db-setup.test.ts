@@ -181,6 +181,58 @@ describe.skipIf(!URL_)("setting up a real MySQL server", () => {
     await c.end();
   }, 60_000);
 
+  it("0046 gives every account its role, its password back to itself, and every organisation its own direct gateway", async () => {
+    const c = await database("accounts");
+    for (const s of splitMysql(readFileSync("tests/fixtures/schema-0013.sql", "utf8"))) await c.query(s);
+    const all = readMigrations(MIGRATIONS);
+    const run = async (files: typeof all) => {
+      for (const f of files) for (const s of splitMysql(f.body)) await c.query(s);
+    };
+    const at = all.findIndex((f) => f.file.startsWith("0046"));
+    await run(all.slice(0, at));
+    await c.query("INSERT INTO orgs (id, name) VALUES (11, 'A'), (12, 'B')");
+    const user = (id: number, role: string, org: number | null) =>
+      c.query("INSERT INTO users (id, email, name, password_hash, role, org_id) VALUES (?, ?, 'x', 'x', ?, ?)", [id, `${id}@x.test`, role, org]);
+    await user(21, "operator", 11);
+    await user(22, "admin", 11); // promoted on the Users screen, which left the membership as it was
+    await user(23, "viewer", 12); // from before there were memberships
+    await user(24, "viewer", null);
+    await c.query("INSERT INTO org_memberships (user_id, org_id, role) VALUES (21, 11, 'operator'), (22, 11, 'viewer'), (21, 12, 'viewer')");
+    await c.query(
+      "INSERT INTO audit_log (user_id, email, `procedure`, summary, org_id) VALUES (21, '21@x.test', 'auth.changePassword', ?, 11), (21, '21@x.test', 'auth.changePassword', ?, 11), (22, '22@x.test', 'control.execute', '{}', 11)",
+      ['{"current":"Old-One","next":"New-One"}', 'FAILED(FORBIDDEN): {"current":"Old-Two","next":"New-Two"}'],
+    );
+    await c.query("INSERT INTO gateways (id, uid, name, model, transport, topic_prefix, org_id) VALUES (31, 'direct-tcp', 'Direct', 'TCP', 'tcp', '-', 11), (32, 'g30', 'G30', 'G30', 'json', 'x', 11)");
+    for (const [id, gateway, org, address] of [[41, 31, 11, 1], [42, 31, 12, 2], [43, 31, null, 3], [44, 32, 11, 1]]) {
+      await c.query("INSERT INTO meters (id, gateway_id, name, model, modbus_address, org_id) VALUES (?, ?, 'm', 'X', ?, ?)", [id, gateway, address, org]);
+      await c.query("INSERT INTO alarms (meter_id, gateway_id, metric, value, message, severity) VALUES (?, ?, 'socPercent', 1, 'm', 'info')", [id, gateway]);
+      await c.query("INSERT INTO commands (gateway_id, meter_id, kind, payload_hex, topic) VALUES (?, ?, 'control', '-', '-')", [gateway, id]);
+    }
+
+    await run(all.slice(at));
+
+    const rows = async (sql: string) => (await c.query<RowDataPacket[]>(sql))[0].map((r) => Object.values(r));
+    expect(await rows("SELECT user_id, org_id, role FROM org_memberships ORDER BY user_id, org_id")).toEqual([
+      [21, 11, "engineer"],
+      [21, 12, "viewer"],
+      [22, 11, "admin"],
+      [23, 12, "viewer"],
+    ]);
+    expect(await rows("SELECT id, role FROM users ORDER BY id")).toEqual([[21, "operator"], [22, "admin"], [23, "viewer"], [24, "viewer"]]);
+    expect(await rows("SELECT summary FROM audit_log ORDER BY id")).toEqual([["password changed"], ["FAILED"], ["{}"]]);
+    expect(await rows("SELECT id FROM users WHERE must_change_password ORDER BY id")).toEqual([[21]]);
+    expect(await rows("SELECT m.id, g.uid, g.org_id FROM meters m JOIN gateways g ON g.id = m.gateway_id ORDER BY m.id")).toEqual([
+      [41, "direct-tcp-11", 11],
+      [42, "direct-tcp-12", 12],
+      [43, "direct-tcp", null], // nobody's yet: it stays where a platform administrator finds it
+      [44, "g30", 11],
+    ]);
+    for (const table of ["alarms", "commands"]) {
+      expect(await rows(`SELECT x.meter_id FROM ${table} x JOIN meters m ON m.id = x.meter_id WHERE x.gateway_id <> m.gateway_id`)).toEqual([]);
+    }
+    await c.end();
+  }, 60_000);
+
   it("upgrades an old installation to exactly what a new one gets", async () => {
     // Guards the other direction too: a column added to db/schema.ts without a
     // migration reaches new installations only, and every existing one breaks.

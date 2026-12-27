@@ -26,7 +26,7 @@ import { toast } from "sonner";
 
 export function FirmwareRolloutCard() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const releases = trpc.ota.releases.useQuery();
   // A running rollout is a live thing: waves are dispatched by a server sweep,
@@ -95,7 +95,7 @@ export function FirmwareRolloutCard() {
           <CardDescription>{t.rollout.releasesHint}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {canWrite && (
+          {canConfigure && (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
               <div className="space-y-1.5">
                 <Label htmlFor="fw-model">{t.rollout.model}</Label>
@@ -180,7 +180,7 @@ export function FirmwareRolloutCard() {
           <CardDescription>{t.rollout.hint}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {canWrite && (
+          {canConfigure && (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
               <div className="space-y-1.5 lg:col-span-2">
                 <Label>{t.rollout.version}</Label>
@@ -256,7 +256,7 @@ export function FirmwareRolloutCard() {
                 <TableHead>{t.rollout.version}</TableHead>
                 <TableHead>{t.common.status}</TableHead>
                 <TableHead>{t.rollout.progress}</TableHead>
-                {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+                {canConfigure && <TableHead className="text-right">{t.common.actions}</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -294,7 +294,7 @@ export function FirmwareRolloutCard() {
                       </span>
                     </div>
                   </TableCell>
-                  {canWrite && (
+                  {canConfigure && (
                     <TableCell className="text-right">
                       {/* No resume for a halted rollout, deliberately. */}
                       {r.status === "running" && (
@@ -324,7 +324,7 @@ export function FirmwareRolloutCard() {
               ))}
               {rolloutList.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={canWrite ? 5 : 4} className="text-sm text-muted-foreground">
+                  <TableCell colSpan={canConfigure ? 5 : 4} className="text-sm text-muted-foreground">
                     {t.rollout.noRollouts}
                   </TableCell>
                 </TableRow>

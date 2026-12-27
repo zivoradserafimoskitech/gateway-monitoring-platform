@@ -6,6 +6,7 @@
 // visible, and the one action that ends it.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -18,8 +19,8 @@ import { toast } from "sonner";
 export function UnclaimedDevicesCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const isSuper = me.data?.user?.isSuperadmin === true;
+  const { user } = useAccess();
+  const isSuper = user?.platformAdmin === true;
   const unclaimed = trpc.orgs.unclaimedDevices.useQuery(undefined, {
     enabled: isSuper,
     refetchInterval: 30_000,

@@ -1,42 +1,60 @@
 import { z } from "zod";
-import { eq, desc, and, sql } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
+import { eq, desc, and, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
-import { createRouter, authed, operator } from "../middleware";
+import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
+import { isDuplicateKey } from "../queries/errors";
 import { meters, gateways, sites, deviceProfiles } from "@db/schema";
 import { DEFAULT_METER_PHASES } from "@contracts/modbus";
 import { DEVICE_TYPES, PRIMARY_POWER_KEY } from "@contracts/devices";
 import type { DeviceType } from "@contracts/devices";
 import { getTelemetryStore } from "../telemetry";
+import { clearMeterCache } from "../mqtt/handlers";
+import { atDirectPlace, type Place } from "../poller/direct-gateway";
 import { testTcpConnection } from "../poller/test-connection";
 import { removeDevices } from "../orgs/removal";
-import { assertOrgRead, assertOrgWrite, gatewayOrg, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
-
-// Direct Modbus-TCP devices have no physical gateway; they hang off this
-// system row so foreign keys and fleet queries keep working unchanged.
-const DIRECT_GATEWAY_UID = "direct-tcp";
+import { assertOrgRead, assertOrgWrite, assertSiteOf, meterOrg, orgForNew, orgWhere } from "../lib/org-scope";
 
 // v6/R7: two site joins — meter's own binding and the gateway's.
 const gwSite = alias(sites, "gw_site");
 const metersSite = alias(sites, "meters_site");
 
-async function getOrCreateDirectGateway(): Promise<number> {
-  const db = getDb();
-  const existing = await db.select().from(gateways).where(eq(gateways.uid, DIRECT_GATEWAY_UID)).limit(1);
-  if (existing[0]) return existing[0].id;
-  const inserted = await db
-    .insert(gateways)
-    .values({
-      uid: DIRECT_GATEWAY_UID,
-      name: "Direct Modbus TCP (poller)",
-      model: "TCP",
-      transport: "tcp",
-      topicPrefix: "-",
-      status: "online",
-    })
-    .$returningId();
-  return inserted[0].id;
+const HOST = z
+  .string()
+  .trim()
+  .max(255)
+  // v6/R5: IPv4 or DNS hostname — anything else is guaranteed to fail at
+  // poll time, so reject it at registration.
+  .regex(
+    /^(([0-9]{1,3}\.){3}[0-9]{1,3}|([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}|[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/,
+    "Host must be an IPv4 address or a valid DNS hostname",
+  );
+
+/** v6/R4: the model must match a device profile — otherwise the poller and
+ *  MQTT decode silently fall back to the PEM3000 default map and persist wrong
+ *  values with no error anywhere. */
+async function assertProfile(model: string): Promise<void> {
+  const [profile] = await getDb().select({ id: deviceProfiles.id }).from(deviceProfiles).where(eq(deviceProfiles.model, model)).limit(1);
+  if (!profile) throw new TRPCError({ code: "BAD_REQUEST", message: `There is no device profile "${model}"` });
 }
+
+const phasesOf = (model: string) => (DEFAULT_METER_PHASES as Record<string, "single" | "three">)[model] ?? "three";
+
+/** One device cannot be in the platform twice, whoever registered it: two
+ *  pollers and two controllers would be talking to it. */
+async function assertAddressFree(at: { host: string; port: number; unitId: number }, except?: number): Promise<void> {
+  const [taken] = await getDb()
+    .select({ id: meters.id })
+    .from(meters)
+    .where(
+      and(eq(meters.host, at.host), eq(meters.port, at.port), eq(meters.unitId, at.unitId), except === undefined ? undefined : ne(meters.id, except)),
+    )
+    .limit(1);
+  if (taken) throw new TRPCError({ code: "CONFLICT", message: "A device with this address, port and unit already exists" });
+}
+
+const addressTaken = () => new TRPCError({ code: "CONFLICT", message: "This gateway already has a device with that Modbus address" });
 
 export const metersRouter = createRouter({
   list: authed.query(async ({ ctx }) => {
@@ -59,7 +77,7 @@ export const metersRouter = createRouter({
     }));
   }),
 
-  create: operator
+  create: engineer
     .input(
       z.object({
         gatewayId: z.number().optional(), // omitted for direct-TCP devices
@@ -70,17 +88,7 @@ export const metersRouter = createRouter({
         brand: z.string().max(64).optional(),
         modbusAddress: z.number().int().min(1).max(247).default(1), // bus address (RTU)
         channel: z.number().int().min(1).max(2).default(1),
-        // v6/R5: IPv4 or DNS hostname — anything else is guaranteed to fail at
-        // poll time, so reject it at registration.
-        host: z
-          .string()
-          .trim()
-          .max(255)
-          .regex(
-            /^(([0-9]{1,3}\.){3}[0-9]{1,3}|([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}|[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/,
-            "Host must be an IPv4 address or a valid DNS hostname",
-          )
-          .optional(),
+        host: HOST.optional(),
         port: z.number().int().min(1).max(65535).optional(),
         unitId: z.number().int().min(0).max(255).optional(),
         pollIntervalSec: z.number().int().min(5).max(3600).default(60),
@@ -88,89 +96,55 @@ export const metersRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const isTcp = !!input.host;
-      const gatewayId = input.gatewayId ?? (await getOrCreateDirectGateway());
-      // v8/D2: the parent gateway (and explicit site) must belong to the caller's org.
-      assertOrgWrite(ctx.user, await gatewayOrg(gatewayId), "Gateway");
-      if (input.siteId != null) assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
+      await assertProfile(input.model);
+      const add = async (orgId: number | null, place: Place) => {
+        const [{ id }] = await db
+          .insert(meters)
+          .values({
+            ...place,
+            orgId,
+            siteId: input.siteId ?? null,
+            name: input.name,
+            model: input.model,
+            deviceType: input.deviceType,
+            brand: input.brand ?? null,
+            phases: phasesOf(input.model),
+            channel: input.channel,
+            host: input.host ?? null,
+            port: input.host ? (input.port ?? 502) : null,
+            unitId: input.host ? (input.unitId ?? 1) : null,
+            pollIntervalSec: input.pollIntervalSec,
+          })
+          .$returningId();
+        return (await db.select().from(meters).where(eq(meters.id, id)).limit(1))[0];
+      };
 
-      // v6/R4: the model must match a device profile — otherwise the poller
-      // and MQTT decode silently fall back to the PEM3000 default map and
-      // persist wrong values with no error anywhere.
-      const profile = await db
-        .select({ model: deviceProfiles.model })
-        .from(deviceProfiles)
-        .where(eq(deviceProfiles.model, input.model))
-        .limit(1);
-      if (!profile[0]) {
-        throw new Error(
-          `Unknown model "${input.model}" — it must match an existing device profile (Settings → Device profiles)`,
-        );
-      }
-      // v6/R7: validate the site exists when explicitly bound.
-      if (input.siteId != null) {
-        const s = await db.select({ id: sites.id }).from(sites).where(eq(sites.id, input.siteId)).limit(1);
-        if (!s[0]) throw new Error("Site not found");
-      }
-
-      let modbusAddress = input.modbusAddress;
-      if (isTcp) {
-        // Real unit ID lives in unitId; modbusAddress is a synthetic unique slot
-        const dup = await db
-          .select()
-          .from(meters)
-          .where(
-            and(
-              eq(meters.host, input.host!),
-              eq(meters.port, input.port ?? 502),
-              eq(meters.unitId, input.unitId ?? 1),
-            ),
-          )
-          .limit(1);
-        if (dup[0]) throw new Error("A device with this host:port:unit already exists");
-        const slot = await db
-          .select({ addr: meters.modbusAddress })
-          .from(meters)
-          .where(eq(meters.gatewayId, gatewayId))
-          .orderBy(desc(meters.modbusAddress))
-          .limit(1);
-        modbusAddress = (slot[0]?.addr ?? 0) + 1;
-      } else {
-        const dup = await db
-          .select()
-          .from(meters)
-          .where(and(eq(meters.gatewayId, gatewayId), eq(meters.modbusAddress, modbusAddress)))
-          .limit(1);
-        if (dup[0]) throw new Error("A device with this Modbus address already exists on the gateway");
+      // v8/D2: a device belongs to the organisation of its site when it is
+      // reached over the network, and of its gateway otherwise.
+      if (input.host) {
+        const orgId = await orgForNew(ctx.user, { siteId: input.siteId });
+        await assertAddressFree({ host: input.host, port: input.port ?? 502, unitId: input.unitId ?? 1 });
+        return atDirectPlace(orgId, (place) => add(orgId, place));
       }
 
-      const inserted = await db
-        .insert(meters)
-        .values({
-          gatewayId,
-          siteId: input.siteId ?? null,
-          name: input.name,
-          model: input.model,
-          deviceType: input.deviceType,
-          brand: input.brand ?? null,
-          phases: (DEFAULT_METER_PHASES as Record<string, "single" | "three">)[input.model] ?? "three",
-          modbusAddress,
-          channel: input.channel,
-          host: input.host ?? null,
-          port: input.host ? (input.port ?? 502) : null,
-          unitId: input.host ? (input.unitId ?? 1) : null,
-          pollIntervalSec: input.pollIntervalSec,
-          orgId: stampOrg(ctx.user), // v8/D2
-        })
-        .$returningId();
-      const rows = await db.select().from(meters).where(eq(meters.id, inserted[0].id)).limit(1);
-      return rows[0];
+      const [gw] = input.gatewayId === undefined ? [] : await db.select().from(gateways).where(eq(gateways.id, input.gatewayId)).limit(1);
+      if (input.gatewayId !== undefined) assertOrgWrite(ctx.user, gw?.orgId, "Gateway");
+      if (!gw || gw.transport === "tcp") {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Choose a gateway, or give the network address of the device" });
+      }
+      await assertSiteOf(ctx.user, input.siteId, gw.orgId);
+      try {
+        return await add(gw.orgId, { gatewayId: gw.id, modbusAddress: input.modbusAddress });
+      } catch (err) {
+        if (isDuplicateKey(err)) throw addressTaken();
+        throw err;
+      }
     }),
 
   // v7/C4: probe a device before saving it. TCP → real register read on a
   // throwaway socket. Bus → gateway liveness check (MQTT uplinks are async, a
   // synchronous read isn't possible before the device exists).
-  testConnection: operator
+  testConnection: engineer
     .input(
       z.object({
         model: z.string().min(1).max(128),
@@ -180,15 +154,14 @@ export const metersRouter = createRouter({
         gatewayId: z.number().optional(),
       }),
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       if (input.host) {
         return testTcpConnection(input.model, input.host, input.port ?? 502, input.unitId ?? 1);
       }
       if (input.gatewayId) {
-        const db = getDb();
-        const gw = await db.select().from(gateways).where(eq(gateways.id, input.gatewayId)).limit(1);
-        if (!gw[0]) return { ok: false, ms: 0, error: "Gateway not found" };
-        const online = gw[0].status === "online";
+        const [gw] = await getDb().select().from(gateways).where(eq(gateways.id, input.gatewayId)).limit(1);
+        assertOrgWrite(ctx.user, gw?.orgId, "Gateway");
+        const online = gw.status === "online";
         return {
           ok: online,
           ms: 0,
@@ -200,7 +173,7 @@ export const metersRouter = createRouter({
       return { ok: false, ms: 0, error: "host or gatewayId required" };
     }),
 
-  update: operator
+  update: engineer
     .input(
       z.object({
         id: z.number(),
@@ -211,50 +184,42 @@ export const metersRouter = createRouter({
         siteId: z.number().nullable().optional(), // v6/R7
         modbusAddress: z.number().int().min(1).max(247).optional(),
         channel: z.number().int().min(1).max(2).optional(),
-        host: z
-          .string()
-          .trim()
-          .max(255)
-          .regex(
-            /^(([0-9]{1,3}\.){3}[0-9]{1,3}|([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}|[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/,
-            "Host must be an IPv4 address or a valid DNS hostname",
-          )
-          .nullable()
-          .optional(),
-        port: z.number().int().min(1).max(65535).nullable().optional(),
-        unitId: z.number().int().min(0).max(255).nullable().optional(),
+        host: HOST.optional(),
+        port: z.number().int().min(1).max(65535).optional(),
+        unitId: z.number().int().min(0).max(255).optional(),
         pollIntervalSec: z.number().int().min(5).max(3600).optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      assertOrgWrite(ctx.user, await meterOrg(input.id), "Device");
       const db = getDb();
-      const { id, ...patch } = input;
-      if (patch.model) {
-        // v6/R4: same profile-exists rule as create.
-        const profile = await db
-          .select({ model: deviceProfiles.model })
-          .from(deviceProfiles)
-          .where(eq(deviceProfiles.model, patch.model))
-          .limit(1);
-        if (!profile[0]) {
-          throw new Error(
-            `Unknown model "${patch.model}" — it must match an existing device profile (Settings → Device profiles)`,
-          );
-        }
-        (patch as Record<string, unknown>).phases =
-          (DEFAULT_METER_PHASES as Record<string, "single" | "three">)[patch.model] ?? "three";
+      const { id, host, port, unitId, ...patch } = input;
+      const [meter] = await db.select().from(meters).where(eq(meters.id, id)).limit(1);
+      assertOrgWrite(ctx.user, meter?.orgId, "Device");
+      await assertSiteOf(ctx.user, patch.siteId, meter.orgId);
+      if (patch.model) await assertProfile(patch.model);
+      // How it is reached stays as it is: over the network, or through its
+      // gateway. Only the address there may change.
+      let at = {};
+      if (meter.host !== null) {
+        delete patch.modbusAddress;
+        const next = { host: host ?? meter.host, port: port ?? meter.port ?? 502, unitId: unitId ?? meter.unitId ?? 1 };
+        await assertAddressFree(next, id);
+        at = next;
       }
-      if (patch.siteId != null) {
-        const s = await db.select({ id: sites.id }).from(sites).where(eq(sites.id, patch.siteId)).limit(1);
-        if (!s[0]) throw new Error("Site not found");
+      try {
+        await db
+          .update(meters)
+          .set({ ...patch, ...at, ...(patch.model ? { phases: phasesOf(patch.model) } : {}) })
+          .where(eq(meters.id, id));
+      } catch (err) {
+        if (isDuplicateKey(err)) throw addressTaken();
+        throw err;
       }
-      await db.update(meters).set(patch).where(eq(meters.id, id));
-      const rows = await db.select().from(meters).where(eq(meters.id, id)).limit(1);
-      return rows[0];
+      clearMeterCache();
+      return (await db.select().from(meters).where(eq(meters.id, id)).limit(1))[0];
     }),
 
-  remove: operator.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
+  remove: engineer.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
     const [meter] = await getDb().select().from(meters).where(eq(meters.id, input.id)).limit(1);
     assertOrgWrite(ctx.user, meter?.orgId, "Device");
     ctx.audit.note = `${meter.name} (${meter.model})`;

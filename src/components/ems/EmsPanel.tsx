@@ -20,7 +20,7 @@ type Mode = "charge" | "discharge" | "idle";
 
 export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType: string }) {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
 
   const schedules = trpc.ems.schedules.list.useQuery({ meterId });
@@ -130,7 +130,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
         <div>
           <div className="mb-2 flex items-center justify-between">
             <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.ems.schedules}</h3>
-            {canWrite && (
+            {canConfigure && (
               <Button size="sm" variant="outline" onClick={() => setShowScheduleForm((v) => !v)}>
                 <Plus className="h-3 w-3" /> {t.ems.addSchedule}
               </Button>
@@ -148,7 +148,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
                 {s.targetKw != null && <span className="text-xs text-muted-foreground">{s.targetKw} kW</span>}
                 {s.targetSoc != null && <span className="text-xs text-muted-foreground">SOC {s.targetSoc}%</span>}
                 <span className="flex-1" />
-                {canWrite && (
+                {canConfigure && (
                   <>
                     <Button
                       size="sm"
@@ -171,7 +171,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
               </div>
             ))}
           </div>
-          {showScheduleForm && canWrite && (
+          {showScheduleForm && canConfigure && (
             <div className="mt-2 space-y-2 rounded-md border border-border bg-muted/40 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <input className={`${inputCls} w-40`} placeholder={t.ems.name} value={sName} onChange={(e) => setSName(e.target.value)} />
@@ -203,7 +203,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
         <div>
           <div className="mb-2 flex items-center justify-between">
             <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.ems.peakShaving}</h3>
-            {canWrite && (
+            {canConfigure && (
               <Button size="sm" variant="outline" onClick={() => setShowPeakForm((v) => !v)}>
                 <Plus className="h-3 w-3" /> {t.ems.addConfig}
               </Button>
@@ -220,7 +220,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
                   {!c.sourceIncludesBess && ` · ${t.ems.loadOnly}`}
                 </span>
                 <span className="flex-1" />
-                {canWrite && (
+                {canConfigure && (
                   <>
                     <Button
                       size="sm"
@@ -243,7 +243,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
               </div>
             ))}
           </div>
-          {showPeakForm && canWrite && (
+          {showPeakForm && canConfigure && (
             <div className="mt-2 space-y-2 rounded-md border border-border bg-muted/40 p-3">
               <div className="flex flex-wrap items-center gap-2">
                 <select className={`${inputCls} w-56`} value={pSource} onChange={(e) => setPSource(e.target.value)}>
@@ -300,7 +300,7 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
             </div>
           </div>
         )}
-        {!canWrite && <p className="text-xs text-muted-foreground">{t.ems.readonlyRole}</p>}
+        {!canConfigure && <p className="text-xs text-muted-foreground">{t.ems.readonlyRole}</p>}
       </CardContent>
     </Card>
   );

@@ -21,6 +21,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { ArrowLeft } from "lucide-react";
+import NotFound from "./NotFound";
 
 type RangeKey = "1h" | "24h" | "7d";
 const RANGE_HOURS: Record<RangeKey, number> = { "1h": 1, "24h": 24, "7d": 168 };
@@ -70,6 +71,7 @@ export default function MeterDetail() {
     { placeholderData: (prev) => prev },
   );
 
+  if (!meter && meters.data) return <NotFound hint={t.common.goneHint} back={{ to: "/meters", label: t.nav.meters }} />;
   if (!meter) return <p className="text-sm text-muted-foreground">{t.common.loading}</p>;
   const v = latest.data;
   const vals = (v?.values ?? {}) as Record<string, number>;
@@ -150,7 +152,7 @@ export default function MeterDetail() {
           <Link to="/meters" className="mb-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
             <ArrowLeft className="h-3 w-3" /> {t.meters.title}
           </Link>
-          <h1 className="flex items-center gap-3 text-2xl font-bold tracking-tight">
+          <h1 className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xl font-bold tracking-tight">
             {meter.name} <StatusBadge status={meter.status} /> <DeviceTypeBadge type={deviceType} />
           </h1>
           <p className="text-sm text-muted-foreground">
@@ -164,13 +166,13 @@ export default function MeterDetail() {
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
         {tiles.map((tile) => (
-          <Card key={tile.label}>
-            <CardHeader className="pb-1 pt-4">
+          <Card key={tile.label} className="gap-1.5 py-4">
+            <CardHeader className="px-4">
               <CardTitle className="text-xs font-medium text-muted-foreground">{tile.label}</CardTitle>
             </CardHeader>
-            <CardContent className="pb-4">
+            <CardContent className="px-4">
               <div className="text-xl font-semibold">
                 {tile.value} <span className="text-xs font-normal text-muted-foreground">{tile.unit}</span>
               </div>
@@ -212,10 +214,10 @@ export default function MeterDetail() {
             <CardTitle>{t.devices.allValues}</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="grid grid-cols-2 gap-x-8 gap-y-1 text-sm sm:grid-cols-3 lg:grid-cols-4">
+            <div className="grid gap-x-8 gap-y-1 text-sm sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
               {allRows.map(([k, val]) => (
-                <div key={k} className="flex justify-between border-b border-border py-1">
-                  <span className="font-mono text-xs text-muted-foreground">{k}</span>
+                <div key={k} className="flex justify-between gap-2 border-b border-border py-1">
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={k}>{k}</span>
                   <span className="font-medium">
                     {fmt(val)} <span className="text-xs font-normal text-muted-foreground">{allUnits[k] ?? ""}</span>
                   </span>
@@ -229,11 +231,11 @@ export default function MeterDetail() {
       {/* #20: the series follows the device's PRIMARY_POWER_KEY (BESS →
           batteryPowerKw), surfaced by the API as `powerKw`. */}
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <CardTitle>
             {t.meters.history} — {primaryKeyLabel}
           </CardTitle>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {(["1h", "24h", "7d"] as RangeKey[]).map((r) => (
               <Button key={r} size="sm" variant={range === r ? "default" : "outline"} onClick={() => setRange(r)}>
                 {r === "1h" ? t.dashboard.lastHour : r === "24h" ? t.dashboard.last24h : t.dashboard.last7d}

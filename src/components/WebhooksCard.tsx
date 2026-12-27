@@ -11,6 +11,7 @@
 // but there is no reason to keep handing it back on every page load.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { WEBHOOK_EVENTS, type WebhookEvent } from "@contracts/webhook-events";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -25,8 +26,7 @@ import { toast } from "sonner";
 
 export function WebhooksCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
   const subs = trpc.webhooks.list.useQuery(undefined, { enabled: isAdmin });
 

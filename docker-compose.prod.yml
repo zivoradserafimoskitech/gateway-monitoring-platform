@@ -52,6 +52,9 @@ x-app: &app
     # The address people use. Links in e-mails and SSO redirects are built from it.
     PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL, e.g. https://cloud.example.com}
     MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:?run sh deploy/init.sh}
+    MFA_REQUIRED: ${MFA_REQUIRED:-}
+    # nginx below; one more for every load balancer or CDN put in front of it.
+    TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
     METRICS_TOKEN: ${METRICS_TOKEN:-}
     SENTRY_DSN: ${SENTRY_DSN:-}
     EMAIL_TRANSPORT: ${EMAIL_TRANSPORT:-}

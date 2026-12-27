@@ -75,7 +75,7 @@ const text = (n: number | undefined): string => (n === undefined ? "" : String(n
 
 function SettingsRow({ battery, previewOpen, onPreview }: { battery: BatteryRow; previewOpen: boolean; onPreview: () => void }) {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const { economics, power } = battery;
   const [kw, setKw] = useState(text(economics?.maxPowerKw ?? (power ? Math.max(power.maxKw, -power.minKw) : undefined)));
@@ -109,7 +109,7 @@ function SettingsRow({ battery, previewOpen, onPreview }: { battery: BatteryRow;
 
   const cell = (value: string, set: (v: string) => void, label: string, width = "w-16") => (
     <TableCell>
-      <Input className={`h-8 ${width}`} inputMode="decimal" aria-label={label} value={value} disabled={!canWrite} onChange={(e) => set(e.target.value)} />
+      <Input className={`h-8 ${width}`} inputMode="decimal" aria-label={label} value={value} disabled={!canConfigure} onChange={(e) => set(e.target.value)} />
     </TableCell>
   );
 
@@ -129,13 +129,13 @@ function SettingsRow({ battery, previewOpen, onPreview }: { battery: BatteryRow;
       {cell(maxSoc, setMaxSoc, t.tariff.maxSoc)}
       {cell(cost, setCost, t.tariff.cycleCost, "w-24")}
       <TableCell>
-        <Switch checked={on} disabled={!canWrite} onCheckedChange={setOn} aria-label={t.tariff.optimizerEnabled} />
+        <Switch checked={on} disabled={!canConfigure} onCheckedChange={setOn} aria-label={t.tariff.optimizerEnabled} />
       </TableCell>
       <TableCell className="space-x-1 whitespace-nowrap text-right">
         <Button size="sm" variant="outline" disabled={!economics} aria-expanded={previewOpen} onClick={onPreview}>
           {t.tariff.preview}
         </Button>
-        {canWrite && (
+        {canConfigure && (
           <Button
             size="sm"
             disabled={!valid || save.isPending}

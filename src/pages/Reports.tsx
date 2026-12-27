@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { COVERAGE_OK } from "@contracts/types";
 import { useI18n } from "@/i18n";
@@ -23,7 +23,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Download, Play } from "lucide-react";
-import { csvCell } from "@/lib/csv";
+import { downloadCsv } from "@/lib/csv";
 import { ReportSchedulesCard } from "@/components/ReportSchedulesCard";
 
 function toInputDate(d: Date): string {
@@ -54,31 +54,12 @@ export default function Reports() {
     { enabled: run > 0 && ready },
   );
 
-  const csv = useMemo(() => {
-    const r = report.data;
-    if (!r) return "";
-    const lines = ["Meter,Day,Import kWh,Export kWh,Max demand kW,Avg PF"];
-    for (const m of r.meters) {
-      for (const d of m.days) {
-        lines.push(
-          [m.meter.name, d.day, d.importKwh ?? "", d.exportKwh ?? "", d.maxDemandKw ?? "", d.avgPowerFactor ?? ""]
-            .map(csvCell)
-            .join(","),
-        );
-      }
-      lines.push([m.meter.name, "TOTAL", m.totalImportKwh, m.totalExportKwh, m.maxDemandKw, ""].map(csvCell).join(","));
-    }
-    return lines.join("\n");
-  }, [report.data]);
-
   const download = () => {
-    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `energy-report-${from}_${to}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const rows = (report.data?.meters ?? []).flatMap((m) => [
+      ...m.days.map((d) => [m.meter.name, d.day, d.importKwh, d.exportKwh, d.maxDemandKw, d.avgPowerFactor]),
+      [m.meter.name, "TOTAL", m.totalImportKwh, m.totalExportKwh, m.maxDemandKw, ""],
+    ]);
+    downloadCsv(`energy-report-${from}_${to}.csv`, ["Meter", "Day", "Import kWh", "Export kWh", "Max demand kW", "Avg PF"], rows);
   };
 
   return (
@@ -143,7 +124,7 @@ export default function Reports() {
           <Button className="gap-2" disabled={!ready || report.isFetching} onClick={() => setRun((n) => n + 1)}>
             <Play className="h-4 w-4" /> {t.reports.generate}
           </Button>
-          <Button variant="outline" className="gap-2" disabled={!csv} onClick={download}>
+          <Button variant="outline" className="gap-2" disabled={!report.data} onClick={download}>
             <Download className="h-4 w-4" /> {t.common.exportCsv}
           </Button>
         </CardContent>

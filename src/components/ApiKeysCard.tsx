@@ -3,12 +3,12 @@
 // it. Revocation is immediate (api_keys cache evicted server-side).
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
@@ -24,15 +24,13 @@ const scopeLabelKey = (s: Scope) =>
 
 export function ApiKeysCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
   // dataUpdatedAt is used below as "now" when marking a key expired: reading
   // the clock during render is impure, and the list is only as fresh as its
   // last fetch regardless.
   const keys = trpc.apiKeys.list.useQuery(undefined, { enabled: isAdmin });
   const [name, setName] = useState("");
-  const [role, setRole] = useState<"viewer" | "operator" | "admin">("viewer");
   // audit P1-7/wave-4: optional expiry + scope restriction (no scopes ticked = read-only).
   const [expiry, setExpiry] = useState("");
   const [scopes, setScopes] = useState<Scope[]>([]);
@@ -83,16 +81,6 @@ export function ApiKeysCard() {
       <CardContent className="space-y-4">
         <div className="flex flex-wrap gap-2">
           <Input className="max-w-56" placeholder={t.apiKeys.namePlaceholder} value={name} onChange={(e) => setName(e.target.value)} />
-          <Select value={role} onValueChange={(v) => setRole(v as typeof role)}>
-            <SelectTrigger className="h-9 w-36">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="viewer">viewer</SelectItem>
-              <SelectItem value="operator">operator</SelectItem>
-              <SelectItem value="admin">admin</SelectItem>
-            </SelectContent>
-          </Select>
           <Input
             className="max-w-44"
             type="date"
@@ -113,7 +101,6 @@ export function ApiKeysCard() {
             onClick={() =>
               create.mutate({
                 name: name.trim(),
-                role,
                 expiresAt: expiry ? new Date(`${expiry}T23:59:59Z`).toISOString() : undefined,
                 scopes: scopes.length ? scopes : undefined,
               })
@@ -144,7 +131,6 @@ export function ApiKeysCard() {
             <TableRow>
               <TableHead>{t.orgs.name}</TableHead>
               <TableHead>{t.apiKeys.prefix}</TableHead>
-              <TableHead>{t.apiKeys.role}</TableHead>
               <TableHead>{t.apiKeys.lastUsed}</TableHead>
               <TableHead>{t.apiKeys.expires}</TableHead>
               <TableHead>{t.apiKeys.scopes}</TableHead>
@@ -157,7 +143,6 @@ export function ApiKeysCard() {
               <TableRow key={k.id} className={k.revokedAt ? "opacity-50" : ""}>
                 <TableCell>{k.name}</TableCell>
                 <TableCell className="font-mono text-xs">{k.prefix}…</TableCell>
-                <TableCell>{k.role}</TableCell>
                 <TableCell className="text-xs text-muted-foreground">
                   {fmtTime(k.lastUsedAt)}
                 </TableCell>

@@ -11,23 +11,41 @@ interface I18nCtx {
   t: Dictionary;
 }
 
+const KEY = "enertrek-lang";
+
+/** What was chosen here before, else the first of these that the browser speaks. */
+function preferred(): Lang {
+  try {
+    const saved = localStorage.getItem(KEY);
+    if (saved === "en" || saved === "mk") return saved;
+  } catch {
+    // Storage out of reach, as in a sandboxed frame: nothing is kept there.
+  }
+  const spoken = navigator.languages.map((l) => l.slice(0, 2).toLowerCase());
+  return spoken.find((l): l is Lang => l === "en" || l === "mk") ?? "en";
+}
+
 const Ctx = createContext<I18nCtx>({ lang: "en", setLang: () => {}, t: en });
 
 export function LanguageProvider({ children }: { children: ReactNode }) {
-  const [lang, setLangState] = useState<Lang>(() => {
-    const saved = localStorage.getItem("enertrek-lang");
-    return saved === "mk" ? "mk" : "en";
-  });
+  const [lang, setLangState] = useState<Lang>(preferred);
   // For screen readers and hyphenation, and for fmt() and fmtTime().
   useLayoutEffect(() => {
     document.documentElement.lang = lang;
   }, [lang]);
   const setLang = (l: Lang) => {
-    localStorage.setItem("enertrek-lang", l);
     setLangState(l);
+    try {
+      localStorage.setItem(KEY, l);
+    } catch {
+      // See above: it holds until the page is closed.
+    }
   };
   return <Ctx.Provider value={{ lang, setLang, t: dictionaries[lang] }}>{children}</Ctx.Provider>;
 }
+
+/** For what is not a component. */
+export const dictionaryOfPage = (): Dictionary => dictionaries[document.documentElement.lang as Lang] ?? en;
 
 export function useI18n() {
   return useContext(Ctx);

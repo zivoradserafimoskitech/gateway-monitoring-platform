@@ -28,7 +28,7 @@ import { toast } from "sonner";
 
 export default function Commissioning() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const sites = trpc.sites.list.useQuery();
   const [siteId, setSiteId] = useState<string>("");
@@ -176,7 +176,7 @@ export default function Commissioning() {
                     {t.commissioning.signedAt} {fmtTime(data.signoff.signedAt)}
                   </span>
                   {data.signoff.note && <span className="text-muted-foreground">— {data.signoff.note}</span>}
-                  {canWrite && (
+                  {canConfigure && (
                     <Button
                       size="sm"
                       variant="outline"
@@ -188,7 +188,7 @@ export default function Commissioning() {
                   )}
                 </div>
               ) : (
-                canWrite && (
+                canConfigure && (
                   <div className="flex flex-wrap items-end gap-3">
                     <div className="space-y-1.5">
                       <Label htmlFor="sign-name">{t.commissioning.signedBy}</Label>

@@ -4,7 +4,9 @@
 import { and, eq, gte, lt } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { oidcLogins, oidcProviders, orgMemberships, users } from "@db/schema";
-import { createSession, hashPassword } from "../lib/auth";
+import type { OidcProvider, User } from "@db/schema";
+import type { TrpcContext } from "../context";
+import { NO_PASSWORD } from "../lib/auth";
 import { decryptSecret } from "../lib/totp";
 import { assertEgressAllowed } from "../lib/egress";
 import {
@@ -20,7 +22,8 @@ import {
   verifyIdToken,
   type Jwk,
 } from "./oidc";
-import crypto from "node:crypto";
+import { legacyRole, setMembership } from "./accounts";
+import { recordSignIn, signIn } from "./sign-in";
 
 const FETCH_TIMEOUT_MS = 8000;
 /** How long a started login may take to come back. */
@@ -67,11 +70,12 @@ export function safeRedirect(raw: string | null | undefined): string {
   return raw;
 }
 
+/** Where to send the browser, and the state it has to bring back. */
 export async function startLogin(
   providerId: number,
   redirectUri: string,
   redirectTo: string | null,
-): Promise<string> {
+): Promise<{ url: string; state: string }> {
   const db = getDb();
   const rows = await db
     .select()
@@ -96,7 +100,7 @@ export async function startLogin(
   // that creates them.
   await db.delete(oidcLogins).where(lt(oidcLogins.expiresAt, new Date()));
 
-  return buildAuthUrl(
+  const url = buildAuthUrl(
     {
       issuer: provider.issuer,
       clientId: provider.clientId,
@@ -108,40 +112,75 @@ export async function startLogin(
     nonce,
     pkce,
   );
+  return { url, state };
 }
 
+type From = Pick<TrpcContext, "req" | "ip">;
+
 export interface CallbackResult {
-  sessionToken: string;
-  expiresAt: Date;
+  /** Set-Cookie headers, in the order they have to be sent. */
+  cookies: string[];
   redirectTo: string;
-  email: string;
 }
 
 export async function completeLogin(
+  from: From,
   state: string,
   code: string,
   redirectUri: string,
 ): Promise<CallbackResult> {
   const db = getDb();
-  const loginRows = await db
+  const [login] = await db
     .select()
     .from(oidcLogins)
     .where(and(eq(oidcLogins.state, state), gte(oidcLogins.expiresAt, new Date())))
     .limit(1);
-  const login = loginRows[0];
   if (!login) throw new OidcError("this sign-in attempt has expired or was already used");
   // Single use, deleted before the exchange: a replayed callback must not get
   // a second chance at the same state.
   await db.delete(oidcLogins).where(eq(oidcLogins.state, state));
 
-  const providerRows = await db
+  const [provider] = await db
     .select()
     .from(oidcProviders)
     .where(and(eq(oidcProviders.id, login.providerId), eq(oidcProviders.enabled, true)))
     .limit(1);
-  const provider = providerRows[0];
   if (!provider) throw new OidcError("this provider is no longer enabled");
 
+  const seen = { email: "" };
+  try {
+    const user = await personVouchedFor(provider, login, code, redirectUri, seen);
+    const { cookies } = await signIn(from, user, {
+      procedure: "auth.sso",
+      note: provider.name,
+      viaSso: true,
+      // An organisation's provider says whatever its administrator makes it
+      // say. Inside that organisation they decide who is who anyway; anywhere
+      // else the person belongs to, its word opens nothing.
+      limitedToOrgId: provider.orgId,
+    });
+    return { cookies, redirectTo: safeRedirect(login.redirectTo) };
+  } catch (e) {
+    await recordSignIn(
+      from,
+      { email: seen.email || "—", orgId: provider.orgId },
+      "auth.sso",
+      `FAILED: ${provider.name}: ${e instanceof Error ? e.message : String(e)}`,
+    );
+    throw e;
+  }
+}
+
+/** The account the provider's answer is about; a new one where the provider
+ *  may make them. */
+async function personVouchedFor(
+  provider: OidcProvider,
+  login: typeof oidcLogins.$inferSelect,
+  code: string,
+  redirectUri: string,
+  seen: { email: string },
+): Promise<User> {
+  const db = getDb();
   await assertEgressAllowed(provider.tokenEndpoint);
   const body = new URLSearchParams({
     grant_type: "authorization_code",
@@ -183,21 +222,8 @@ export async function completeLogin(
   // One row, looked up by email the way password login does it (stored and
   // compared lower-case) — not a scan of every user in the installation.
   const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
-  const found = email
-    ? await db
-        .select({
-          id: users.id,
-          email: users.email,
-          disabled: users.disabled,
-          isSuperadmin: users.isSuperadmin,
-          orgId: users.orgId,
-        })
-        .from(users)
-        .where(eq(users.email, email))
-        .limit(1)
-    : [];
-  const existing = found[0];
-  const providerOrgId = provider.orgId ?? null;
+  seen.email = email;
+  const [existing] = email ? await db.select().from(users).where(eq(users.email, email)).limit(1) : [];
 
   const decision = decideLogin(
     claims,
@@ -205,62 +231,43 @@ export async function completeLogin(
       allowedDomains: parseDomains(provider.allowedDomains),
       autoProvision: provider.autoProvision,
       defaultRole: provider.defaultRole,
-      providerOrgId,
+      providerOrgId: provider.orgId,
     },
     new Set(existing ? [existing.email.toLowerCase()] : []),
   );
   if (decision.kind === "reject") throw new OidcError(decision.reason);
 
-  let userId: number;
   if (decision.kind === "link") {
     if (!existing) throw new OidcError("account disappeared mid-login");
-    // The tenant boundary. A provider is whatever its org's admin configured,
-    // so it can mint any verified email it likes — its word is only good for
-    // accounts in its own org, and never for a superadmin. See mayLinkAccount.
+    // The tenant boundary: mayLinkAccount.
     const memberships = await db
       .select({ orgId: orgMemberships.orgId })
       .from(orgMemberships)
       .where(eq(orgMemberships.userId, existing.id));
-    const gate = mayLinkAccount(providerOrgId, {
+    const gate = mayLinkAccount(provider.orgId, {
       // Truthy, not === true: the same rule as isSuper, since a raw driver
       // hands a MySQL boolean back as 1. Erring here would let an org's IdP in.
       isSuperadmin: Boolean(existing.isSuperadmin),
       disabled: existing.disabled !== 0,
-      orgIds: [existing.orgId, ...memberships.map((m) => m.orgId)].filter((o): o is number => o !== null),
+      orgIds: memberships.map((m) => m.orgId),
     });
     if (!gate.ok) throw new OidcError(gate.reason);
-    userId = existing.id;
-  } else {
-    // decideLogin refuses provisioning through a global provider, so the org
-    // is known here; the check is what lets the type say so.
-    if (providerOrgId === null) throw new OidcError("a global provider cannot create accounts");
-    const inserted = await db
-      .insert(users)
-      .values({
-        email: decision.email,
-        name: decision.name ?? decision.email,
-        // A random, discarded password. The column is NOT NULL and the account
-        // is meant to sign in through the IdP; leaving a known or empty value
-        // here would create a password-login hole beside the SSO one.
-        passwordHash: hashPassword(crypto.randomBytes(32).toString("base64url")),
-        role: decision.role,
-        orgId: providerOrgId,
-      })
-      .$returningId();
-    userId = inserted[0].id;
-    // §9.11: an account exists in an org through a membership row. Without it
-    // the account works but the org switcher shows it belonging to nothing.
-    await db
-      .insert(orgMemberships)
-      .values({ userId, orgId: providerOrgId, role: decision.role })
-      .onDuplicateKeyUpdate({ set: { role: decision.role } });
+    return existing;
   }
-
-  const session = await createSession(userId);
-  return {
-    sessionToken: session.token,
-    expiresAt: session.expiresAt,
-    redirectTo: safeRedirect(login.redirectTo),
-    email: decision.email,
-  };
+  // decideLogin refuses provisioning through a global provider, so the org
+  // is known here; the check is what lets the type say so.
+  if (provider.orgId === null) throw new OidcError("a global provider cannot create accounts");
+  const [{ id }] = await db
+    .insert(users)
+    .values({
+      email: decision.email,
+      name: decision.name ?? decision.email,
+      passwordHash: NO_PASSWORD,
+      role: legacyRole(decision.role),
+      orgId: provider.orgId,
+    })
+    .$returningId();
+  await setMembership(id, provider.orgId, decision.role);
+  const [created] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+  return created;
 }

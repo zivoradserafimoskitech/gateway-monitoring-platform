@@ -11,7 +11,7 @@ import "dotenv/config";
 import { eq, desc } from "drizzle-orm";
 import ModbusRTU from "modbus-serial";
 import { getDb } from "../api/queries/connection";
-import { auditLog, commands, deviceProfiles, gateways, meters, users } from "../db/schema";
+import { auditLog, commands, deviceProfiles, gateways, meters, orgs, users } from "../db/schema";
 
 const BASE = "http://localhost:3000";
 const jars: Record<string, string> = {};
@@ -50,7 +50,9 @@ async function main() {
   const viewerEmail = "c12-viewer@enertrek.local";
   const existing = await db.select().from(users).where(eq(users.email, viewerEmail));
   if (existing.length === 0) {
-    await trpc("auth.createUser", { email: viewerEmail, name: "C12 Viewer", password: "viewer1234", role: "viewer" }, "admin");
+    const { id: orgId } = (await db.select({ id: orgs.id }).from(orgs).orderBy(orgs.id).limit(1))[0];
+    await trpc("people.create", { email: viewerEmail, name: "C12 Viewer", password: "viewer1234", role: "viewer", orgId }, "admin");
+    await db.update(users).set({ mustChangePassword: false }).where(eq(users.email, viewerEmail));
   }
   await trpc("auth.login", { email: viewerEmail, password: "viewer1234" }, "viewer");
 

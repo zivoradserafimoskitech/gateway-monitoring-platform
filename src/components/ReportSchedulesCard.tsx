@@ -1,22 +1,23 @@
 // v9.1/B4: scheduled reports card on the Reports page — daily/weekly/monthly
 // xlsx/pdf energy reports delivered by email, with runNow (current period to
-// date) as the built-in test path. Mutations are operator+.
+// date) as the built-in test path. An engineer sets them up, an operator may run one.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { ConfirmButton } from "@/components/ConfirmButton";
 import { fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { CalendarClock, Loader2, Play, Plus, Trash2 } from "lucide-react";
+import { CalendarClock, Loader2, Play, Plus } from "lucide-react";
 import { toast } from "sonner";
 
 export function ReportSchedulesCard() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure, canOperate } = useAccess();
   const utils = trpc.useUtils();
   const schedules = trpc.reports.schedules.list.useQuery();
   const sites = trpc.sites.list.useQuery();
@@ -79,7 +80,7 @@ export function ReportSchedulesCard() {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
-        {canWrite && (
+        {canConfigure && (
           <div className="flex flex-wrap items-center gap-2">
             <Input className="max-w-44" placeholder={t.reportSched.namePlaceholder} value={name} onChange={(e) => setName(e.target.value)} />
             <Select value={siteId} onValueChange={setSiteId}>
@@ -134,7 +135,7 @@ export function ReportSchedulesCard() {
               <TableHead>{t.reportSched.recipients}</TableHead>
               <TableHead>{t.reportSched.lastRun}</TableHead>
               <TableHead>{t.apiKeys.status}</TableHead>
-              {canWrite && <TableHead />}
+              {canOperate && <TableHead />}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -148,20 +149,24 @@ export function ReportSchedulesCard() {
                 <TableCell className="text-xs">{Array.isArray(s.recipients) ? (s.recipients as string[]).join(", ") : "—"}</TableCell>
                 <TableCell className="text-xs text-muted-foreground">{fmtTime(s.lastRunAt)}</TableCell>
                 <TableCell>
-                  {canWrite ? (
+                  {canConfigure ? (
                     <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => update.mutate({ id: s.id, patch: { enabled: !s.enabled } })}>
                       {s.enabled ? t.notif.enabled : t.notif.disabled}
                     </Button>
                   ) : s.enabled ? t.notif.enabled : t.notif.disabled}
                 </TableCell>
-                {canWrite && (
+                {canOperate && (
                   <TableCell className="text-right">
                     <Button size="sm" variant="ghost" title={t.reportSched.runNow} disabled={runNow.isPending} onClick={() => runNow.mutate({ id: s.id })}>
                       <Play className="h-3 w-3 text-emerald-600" />
                     </Button>
-                    <Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate({ id: s.id })}>
-                      <Trash2 className="h-3 w-3 text-red-500" />
-                    </Button>
+                    {canConfigure ? (
+                      <ConfirmButton
+                        title={`${t.common.delete}: ${s.name}`}
+                        disabled={remove.isPending}
+                        onConfirm={() => remove.mutate({ id: s.id })}
+                      />
+                    ) : null}
                   </TableCell>
                 )}
               </TableRow>

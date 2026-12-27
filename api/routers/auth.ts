@@ -1,26 +1,23 @@
-// v7/C1: login/logout/me + user management (admin only).
-// audit #23: opt-in TOTP MFA — 2-step login challenge + setup/disable procedures.
+// Signing in, and one's own account. Other people's accounts: ./people.
 import { z } from "zod";
 import crypto from "node:crypto";
-import { and, eq, desc, ne, isNull, inArray, lt } from "drizzle-orm";
+import { and, eq, gt, isNull, lt, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import QRCode from "qrcode";
-import { createRouter, publicQuery, authed, admin } from "../middleware";
+import { account, createRouter, publicQuery } from "../middleware";
 import { getDb } from "../queries/connection";
-import { sessions, users, auditLog, mfaBackupCodes, oidcProviders, orgMemberships,
-  loginAttempts as loginAttemptsTable,
-} from "@db/schema";
+import { mfaBackupCodes, oidcProviders, orgs, passwordResets, users } from "@db/schema";
+import type { User } from "@db/schema";
+import { cookieOf, type TrpcContext } from "../context";
 import {
-  SESSION_TTL_MS,
   clearCookieHeader,
-  cookieHeader,
-  createSession,
-  evictUserCache,
+  clearLegacyCookieHeader,
   evictUserCacheForUser,
   hashPassword,
   isSecureReq,
-  pruneExpiredSessions,
+  NO_PASSWORD,
   revokeSession,
+  revokeSessionsOf,
   tokenHash,
   verifyPassword,
 } from "../lib/auth";
@@ -36,223 +33,28 @@ import {
   totpKeyUri,
   verifyTotp,
 } from "../lib/totp";
-import { assertOrgWrite, isSuper, orgWhere, stampOrg, userOrg } from "../lib/org-scope";
-import { parseEgressUrl, BlockedEgressError } from "../lib/egress";
+import { mailMode, sendMail } from "../lib/mailer";
 import { parseDomains } from "../auth/oidc";
-import { invalidateJwksCache } from "../auth/oidc-flow";
+import { attempt, attemptKeys, clearLoginFailures, DEVICE_COOKIE, inTurn, isKnownDevice } from "../auth/login-limits";
+import { recordSignIn, signIn } from "../auth/sign-in";
 
-// ─── Audit P1-4: login rate limiting + lockout ──────────────────────────────
-// In-memory limiter with TWO independent counters per attempt — one keyed by
-// identity, one by client IP (audit wave4: the old `${email}|${ip}` key let
-// credential spraying (one host, many accounts) and distributed guessing (one
-// account, many hosts) slip through because every pair was distinct). A
-// failure is recorded against BOTH keys; a login is rejected when EITHER key
-// is locked. Documented limitation: state is per process, so with multiple
-// replicas behind the LB each replica counts independently — move to Redis
-// (or a shared store) when running multi-instance.
-const LOGIN_WINDOW_MS = 5 * 60_000; // failures are counted over 5 minutes
-const LOGIN_MAX_FAILURES = 5; // >5 failures within the window → lockout
-const LOGIN_LOCKOUT_MS = 15 * 60_000; // lockout duration
-const LOGIN_DELAY_STEP_MS = 500; // progressive delay: 500ms × failures so far
-// Bound the map so a spray across fabricated identities cannot grow it
-// without limit: past the cap, sweep expired entries, then evict oldest.
-const LOGIN_ATTEMPTS_MAX = 20_000;
+export const passwordInput = z.string().min(8).max(128);
+const mfaCode = z.string().min(6).max(16);
 
-type LoginAttempts = { failures: number[]; lockedUntil: number };
-const loginAttempts = new Map<string, LoginAttempts>();
+const RESET_TTL_MS = 60 * 60_000;
+/** Mails to one account within the lifetime of a link. */
+const RESET_MAX = 3;
 
-function loginClientIp(req: Request): string {
-  // nginx sets X-Forwarded-For; first hop is the real client.
-  const fwd = req.headers.get("x-forwarded-for");
-  return fwd?.split(",")[0]?.trim() || "unknown";
-}
-
-/** The two counter keys an attempt is tracked under. */
-function keysFor(email: string, ip: string): string[] {
-  return [`id:${email.toLowerCase()}`, `ip:${ip}`];
-}
-
-function recentFailures(rec: LoginAttempts | undefined, now: number): number {
-  if (!rec) return 0;
-  rec.failures = rec.failures.filter((t) => now - t < LOGIN_WINDOW_MS);
-  return rec.failures.length;
-}
-
-// ─── Shared counters ─────────────────────────────────────────────────────────
-// The map above stays as a per-replica fast path; the table is what makes the
-// budget global. Without it each replica counted independently, so five
-// attempts per replica rather than five in total — the limit scaled with the
-// fleet, which is the opposite of what a limit is for.
-//
-// Database writes are best effort. If the database is unreachable the limiter
-// degrades to the previous per-replica behaviour rather than locking everyone
-// out, and the map alone still stops a single-replica attack.
-
-/** Worst lockout and failure count recorded by ANY replica for these keys. */
-async function dbLoginState(keys: string[], now: number): Promise<{ lockedUntil: number; failures: number }> {
-  try {
-    const rows = await getDb()
-      .select()
-      .from(loginAttemptsTable)
-      .where(inArray(loginAttemptsTable.attemptKey, keys));
-    let lockedUntil = 0;
-    let failures = 0;
-    for (const row of rows) {
-      if (row.lockedUntil) lockedUntil = Math.max(lockedUntil, row.lockedUntil.getTime());
-      const times = Array.isArray(row.failures) ? (row.failures as number[]) : [];
-      failures = Math.max(failures, times.filter((t) => now - t < LOGIN_WINDOW_MS).length);
-    }
-    return { lockedUntil, failures };
-  } catch {
-    return { lockedUntil: 0, failures: 0 };
-  }
-}
-
-async function dbRecordFailure(keys: string[], now: number): Promise<void> {
-  try {
-    const db = getDb();
-    for (const key of keys) {
-      const rows = await db
-        .select()
-        .from(loginAttemptsTable)
-        .where(eq(loginAttemptsTable.attemptKey, key))
-        .limit(1);
-      const prior = rows[0];
-      const times = (Array.isArray(prior?.failures) ? (prior!.failures as number[]) : []).filter(
-        (t) => now - t < LOGIN_WINDOW_MS,
-      );
-      times.push(now);
-      const stillLocked = prior?.lockedUntil && prior.lockedUntil.getTime() > now;
-      const lockedUntil =
-        times.length > LOGIN_MAX_FAILURES && !stillLocked
-          ? new Date(now + LOGIN_LOCKOUT_MS)
-          : (prior?.lockedUntil ?? null);
-      if (prior) {
-        await db
-          .update(loginAttemptsTable)
-          .set({ failures: times, lockedUntil })
-          .where(eq(loginAttemptsTable.attemptKey, key));
-      } else {
-        await db.insert(loginAttemptsTable).values({ attemptKey: key, failures: times, lockedUntil });
-      }
-    }
-    // Rows whose window has long passed are dead weight; drop them cheaply.
-    await db
-      .delete(loginAttemptsTable)
-      .where(lt(loginAttemptsTable.updatedAt, new Date(now - LOGIN_WINDOW_MS - LOGIN_LOCKOUT_MS)));
-  } catch {
-    // Best effort: the in-memory counter still applies on this replica.
-  }
-}
-
-async function dbClearFailures(keys: string[]): Promise<void> {
-  try {
-    await getDb().delete(loginAttemptsTable).where(inArray(loginAttemptsTable.attemptKey, keys));
-  } catch {
-    // Best effort.
-  }
-}
-
-/** Throws 429 when EITHER key is locked out; otherwise applies progressive delay. */
-async function loginThrottle(email: string, req: Request): Promise<void> {
-  const keys = keysFor(email, loginClientIp(req));
-  const now = Date.now();
-  let maxFailures = 0;
-  for (const key of keys) {
-    const rec = loginAttempts.get(key);
-    if (rec?.lockedUntil && rec.lockedUntil > now) {
-      // Generic message — never reveal whether the email exists.
-      throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many login attempts. Try again later." });
-    }
-    maxFailures = Math.max(maxFailures, recentFailures(rec, now));
-  }
-  // A lockout earned against another replica counts here too.
-  const shared = await dbLoginState(keys, now);
-  if (shared.lockedUntil > now) {
-    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many login attempts. Try again later." });
-  }
-  maxFailures = Math.max(maxFailures, shared.failures);
-  if (maxFailures > 0) {
-    await new Promise((resolve) => setTimeout(resolve, LOGIN_DELAY_STEP_MS * maxFailures));
-  }
-}
-
-function recordLoginFailure(email: string, req: Request): void {
-  const keys = keysFor(email, loginClientIp(req));
-  const now = Date.now();
-  // Share the failure with the other replicas. Fire-and-forget: the caller is
-  // an authentication path and must not wait on a write, and the map below
-  // already covers a repeat attempt against THIS replica within the window.
-  void dbRecordFailure(keys, now);
-  for (const key of keys) {
-    const rec = loginAttempts.get(key) ?? { failures: [], lockedUntil: 0 };
-    recentFailures(rec, now);
-    rec.failures.push(now);
-    if (rec.failures.length > LOGIN_MAX_FAILURES && rec.lockedUntil <= now) {
-      rec.lockedUntil = now + LOGIN_LOCKOUT_MS;
-      // Audit trail: a lockout is security-relevant — keep it in the server log
-      // (key carries email or IP but no password material).
-      console.warn(`[auth] login lockout 15min for ${key} after ${rec.failures.length} failed attempts`);
-    }
-    loginAttempts.set(key, rec);
-  }
-  // Bound memory: past the cap, evict oldest-first (Map iteration order is
-  // insertion order). Unlocked entries go first — an ACTIVE lock is only
-  // evicted when every entry is locked, so a flood of fabricated identities
-  // cannot wash out a real lockout while alternatives exist. (Failures older
-  // than LOGIN_WINDOW_MS are dead weight; oldest-first eviction removes them
-  // naturally, and recentFailures() also prunes on access.)
-  if (loginAttempts.size > LOGIN_ATTEMPTS_MAX) {
-    let overflow = loginAttempts.size - LOGIN_ATTEMPTS_MAX;
-    for (const [k, v] of loginAttempts) {
-      if (overflow <= 0) break;
-      if (v.lockedUntil <= now) {
-        loginAttempts.delete(k);
-        overflow--;
-      }
-    }
-    for (const k of loginAttempts.keys()) {
-      if (overflow <= 0) break;
-      loginAttempts.delete(k);
-      overflow--;
-    }
-  }
-}
-
-function clearLoginFailures(email: string, req: Request): void {
-  const keys = keysFor(email, loginClientIp(req));
-  for (const key of keys) loginAttempts.delete(key);
-  void dbClearFailures(keys);
-}
-
-// Test-only handle (api/routers/auth-lockout.test.ts) — the limiter state is
-// module-level, so unit tests drive it through these functions directly.
-export const __loginLimiterForTests = {
-  keysFor,
-  loginThrottle,
-  recordLoginFailure,
-  clearLoginFailures,
-  attempts: loginAttempts,
-  MAX: LOGIN_ATTEMPTS_MAX,
-};
-
-// ─── audit #23: MFA helpers ──────────────────────────────────────────────────
-// loginMfa is a PUBLIC procedure (no session yet), so the middleware audit
-// hook does not cover it — MFA login successes/failures are security-relevant
-// and are logged explicitly here (same shape as the middleware entries).
-function auditMfaLogin(userId: number | null, email: string | null, summary: string): void {
-  void getDb()
-    .insert(auditLog)
-    .values({ userId, email, procedure: "auth.loginMfa", summary })
-    .catch((e) => console.warn("[audit] insert failed:", e instanceof Error ? e.message : e));
-}
+/** A link may be mailed only when the server knows its own address: taken from
+ *  the request, it would be whatever the sender of the request wrote there. */
+const canMailLinks = () => mailMode() !== "none" && Boolean(process.env.PUBLIC_URL?.trim());
 
 /** Guards every MFA procedure: without an encryption key MFA is unusable. */
 function assertMfaConfigured(): void {
   if (!mfaConfigured()) {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
-      message: "MFA not configured on server (set MFA_ENCRYPTION_KEY or SESSION_SECRET)",
+      message: "This server is not set up for two-factor sign-in (MFA_ENCRYPTION_KEY is missing)",
     });
   }
 }
@@ -271,21 +73,105 @@ function hashEq(a: string, b: string): boolean {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
+/** The account as it is now: the session's copy may be half a minute old,
+ *  which is long enough to use a one-time code twice. */
+async function fresh(id: number): Promise<User> {
+  const [row] = await getDb().select().from(users).where(eq(users.id, id)).limit(1);
+  if (!row) throw new TRPCError({ code: "UNAUTHORIZED", message: "Sign in first" });
+  return row;
+}
+
+const keysOf = (ctx: TrpcContext, email: string) =>
+  attemptKeys(email, ctx.ip, isKnownDevice(cookieOf(ctx.req, DEVICE_COOKIE), email));
+
+/** The password once more, for what an open session alone must not be enough
+ *  for. A wrong one counts like a wrong one at the sign-in. */
+async function assertPassword(ctx: TrpcContext, user: User, password: string): Promise<void> {
+  if (user.passwordHash === NO_PASSWORD) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "This account has no password: it signs in through its organization" });
+  }
+  const right = await attempt(keysOf(ctx, user.email), async () => (await verifyPassword(password, user.passwordHash)) || null);
+  if (!right) throw new TRPCError({ code: "BAD_REQUEST", message: "The current password is wrong" });
+}
+
+/** Is it the code the app on the phone shows? Used up with that: the same six
+ *  digits must not open a second door within their half minute. */
+async function useCode(user: User, code: string): Promise<true | null> {
+  if (!user.totpSecretEnc) return null;
+  const step = await verifyTotp(user.totpSecretEnc, code, user.totpLastStep).catch(mfaGuardError);
+  if (step === null) return null;
+  const [used] = await getDb()
+    .update(users)
+    .set({ totpLastStep: step })
+    .where(and(eq(users.id, user.id), or(isNull(users.totpLastStep), lt(users.totpLastStep, step))));
+  return used.affectedRows === 1 || null;
+}
+
+/** How many are left, when it is one of theirs that has not been used. */
+async function useBackupCode(userId: number, code: string): Promise<number | null> {
+  if (!looksLikeBackupCode(code)) return null;
+  const db = getDb();
+  const hash = hashBackupCode(code);
+  const unused = await db
+    .select({ id: mfaBackupCodes.id, codeHash: mfaBackupCodes.codeHash })
+    .from(mfaBackupCodes)
+    .where(and(eq(mfaBackupCodes.userId, userId), isNull(mfaBackupCodes.usedAt)));
+  const match = unused.find((c) => hashEq(c.codeHash, hash));
+  if (!match) return null;
+  const [used] = await db
+    .update(mfaBackupCodes)
+    .set({ usedAt: new Date() })
+    .where(and(eq(mfaBackupCodes.id, match.id), isNull(mfaBackupCodes.usedAt)));
+  return used.affectedRows === 1 ? unused.length - 1 : null;
+}
+
+/** A code of the authenticator app, for what a session alone is not enough for. */
+async function assertCode(ctx: TrpcContext, user: User, code: string): Promise<void> {
+  if (user.totpEnabled !== 1 || !user.totpSecretEnc) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Two-factor sign-in is not on" });
+  }
+  if (!(await attempt(keysOf(ctx, user.email), () => useCode(user, code)))) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid code — check your authenticator app" });
+  }
+}
+
+async function newBackupCodes(userId: number): Promise<string[]> {
+  const db = getDb();
+  await db.delete(mfaBackupCodes).where(eq(mfaBackupCodes.userId, userId));
+  const { raw, hashes } = generateBackupCodes();
+  await db.insert(mfaBackupCodes).values(hashes.map((codeHash) => ({ userId, codeHash })));
+  return raw;
+}
+
+async function letIn(ctx: TrpcContext, user: User, embedded: boolean, procedure: string, note?: string) {
+  const { token, cookies } = await signIn(ctx, user, { procedure, note });
+  for (const c of cookies) ctx.resHeaders.append("set-cookie", c);
+  await clearLoginFailures(keysOf(ctx, user.email));
+  // In the body only for a page inside somebody else's page, which gets no
+  // cookies: whatever a script can read, a stranger's script can read too.
+  return { mfaRequired: false as const, token: embedded ? token : null };
+}
+
+const embeddedInput = z.boolean().default(false);
+
 export const authRouter = createRouter({
   login: publicQuery
-    .input(z.object({ email: z.string().email().max(255), password: z.string().min(1).max(128) }))
+    .input(z.object({ email: z.string().email().max(255), password: z.string().min(1).max(128), embedded: embeddedInput }))
     .mutation(async ({ input, ctx }) => {
-      // P1-4: lockout check + progressive delay BEFORE any DB work / verify.
-      await loginThrottle(input.email, ctx.req);
-      const db = getDb();
-      const rows = await db.select().from(users).where(eq(users.email, input.email.toLowerCase())).limit(1);
-      const user = rows[0];
-      // Constant-ish behavior: verify against a dummy hash when user is absent
-      if (!user || user.disabled !== 0 || !verifyPassword(input.password, user.passwordHash)) {
-        recordLoginFailure(input.email, ctx.req);
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
+      const email = input.email.toLowerCase();
+      const user = await attempt(keysOf(ctx, email), async () => {
+        const [row] = await getDb().select().from(users).where(eq(users.email, email)).limit(1);
+        // Also for an address without an account: the time must not tell.
+        const right = await verifyPassword(input.password, row?.passwordHash);
+        if (row && right) return row;
+        await recordSignIn(ctx, row ?? { email }, "auth.login", row ? "FAILED: wrong password" : "FAILED: no such account");
+        return null;
+      });
+      if (!user) throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
+      if (user.disabled !== 0) {
+        await recordSignIn(ctx, user, "auth.login", "FAILED: the account is disabled");
+        throw new TRPCError({ code: "FORBIDDEN", message: "This account is disabled. Ask your administrator" });
       }
-      clearLoginFailures(input.email, ctx.req); // reset on success
       // audit #23: TOTP enabled → step 2. NO session is created here; the
       // client must complete auth.loginMfa with the pendingToken (5 min TTL,
       // single-use, max 5 attempts — see api/lib/totp.ts).
@@ -293,467 +179,273 @@ export const authRouter = createRouter({
         const pendingToken = await mfaPending.create(user.id);
         return { mfaRequired: true as const, pendingToken };
       }
-      const { token, expiresAt } = await createSession(user.id);
-      ctx.resHeaders.set("set-cookie", cookieHeader(token, expiresAt, isSecureReq(ctx.req)));
-      void pruneExpiredSessions().catch(() => {});
-      // token is also returned in the body: the SPA stores it and sends it as
-      // x-session-token when cookies are unavailable (embedded preview).
-      return { mfaRequired: false as const, id: user.id, email: user.email, name: user.name, role: user.role, token };
+      return letIn(ctx, user, input.embedded, "auth.login");
     }),
 
   // audit #23: step 2 of the login challenge — 6-digit TOTP or a backup code
-  // (xxxx-xxxx). Progressive delay mirrors the password step (500ms × prior
-  // failures); the pending token is single-use and dies after 5 failures.
+  // (xxxx-xxxx). The pending token is single-use and dies after 5 failures;
+  // the failures also count against the account, or whoever has the password
+  // could ask for a new token every five guesses until a code fits.
   loginMfa: publicQuery
-    .input(z.object({ pendingToken: z.string().min(32).max(128), code: z.string().min(6).max(16) }))
+    .input(z.object({ pendingToken: z.string().min(32).max(128), code: mfaCode, embedded: embeddedInput }))
     .mutation(async ({ input, ctx }) => {
       const pending = await mfaPending.peek(input.pendingToken);
-      if (!pending) {
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "MFA challenge expired — sign in again" });
-      }
-      if (pending.attempts > 0) {
-        await new Promise((resolve) => setTimeout(resolve, LOGIN_DELAY_STEP_MS * pending.attempts));
-      }
-      const db = getDb();
-      const rows = await db.select().from(users).where(eq(users.id, pending.userId)).limit(1);
-      const user = rows[0];
-      let ok = false;
-      // audit wave4: the accepted TOTP time-step, persisted before the session
-      // is issued so the same code can never be replayed inside its window.
-      let acceptedStep: number | null = null;
-      if (user && user.disabled === 0 && user.totpEnabled === 1 && user.totpSecretEnc) {
-        try {
-          acceptedStep = await verifyTotp(user.totpSecretEnc, input.code, user.totpLastStep);
-        } catch (e) {
-          mfaGuardError(e);
-        }
-        ok = acceptedStep !== null;
-        if (!ok && looksLikeBackupCode(input.code)) {
-          const hash = hashBackupCode(input.code);
-          const codes = await db
-            .select({ id: mfaBackupCodes.id, codeHash: mfaBackupCodes.codeHash })
-            .from(mfaBackupCodes)
-            .where(and(eq(mfaBackupCodes.userId, user.id), isNull(mfaBackupCodes.usedAt)));
-          const match = codes.find((c) => hashEq(c.codeHash, hash));
-          if (match) {
-            await db.update(mfaBackupCodes).set({ usedAt: new Date() }).where(eq(mfaBackupCodes.id, match.id));
-            ok = true;
-          }
-        }
-      }
-      if (!ok) {
+      // PRECONDITION_FAILED: back to the password. A wrong code is UNAUTHORIZED.
+      const expired = () => new TRPCError({ code: "PRECONDITION_FAILED", message: "The time for the code is over — sign in again" });
+      if (!pending) throw expired();
+      const [user] = await getDb().select().from(users).where(eq(users.id, pending.userId)).limit(1);
+      if (!user || user.disabled !== 0) throw expired();
+      const how = await attempt(keysOf(ctx, user.email), async () => {
+        if (user.totpEnabled !== 1) return null;
+        if (await useCode(user, input.code)) return "authenticator app";
+        const left = await useBackupCode(user.id, input.code);
+        return left === null ? null : `backup code, ${left} left`;
+      });
+      if (how === null) {
         const f = await mfaPending.fail(input.pendingToken);
-        auditMfaLogin(user?.id ?? pending.userId, user?.email ?? null, `FAILED: invalid MFA code (attempt ${Math.max(f.attempts, 1)})`);
-        throw new TRPCError({
-          code: "UNAUTHORIZED",
-          message: f.destroyed ? "Too many failed attempts — sign in again" : "Invalid code",
-        });
+        await recordSignIn(ctx, user, "auth.loginMfa", `FAILED: invalid MFA code (attempt ${Math.max(f.attempts, 1)})`);
+        throw f.destroyed
+          ? new TRPCError({ code: "PRECONDITION_FAILED", message: "Too many failed attempts — sign in again" })
+          : new TRPCError({ code: "UNAUTHORIZED", message: "Invalid code" });
       }
-      if (acceptedStep !== null) {
-        await db.update(users).set({ totpLastStep: acceptedStep }).where(eq(users.id, user!.id));
-      }
-      const done = await mfaPending.consume(input.pendingToken);
-      if (!done) {
-        // Someone else consumed the token between the code check and here, or
-        // it expired. Single use means the DELETE authorises the login, so a
-        // miss must fail rather than proceed.
-        throw new TRPCError({ code: "UNAUTHORIZED", message: "MFA challenge expired — sign in again" });
-      }
-      const { token, expiresAt } = await createSession(done.userId);
-      ctx.resHeaders.set("set-cookie", cookieHeader(token, expiresAt, isSecureReq(ctx.req)));
-      void pruneExpiredSessions().catch(() => {});
-      evictUserCacheForUser(done.userId);
-      auditMfaLogin(user!.id, user!.email, "OK: MFA login");
-      return { id: user!.id, email: user!.email, name: user!.name, role: user!.role, token };
+      // Someone else consumed the token between the code check and here, or it
+      // expired. Single use means the DELETE authorises the login, so a miss
+      // must fail rather than proceed.
+      if (!(await mfaPending.consume(input.pendingToken))) throw expired();
+      return letIn(ctx, user, input.embedded, "auth.loginMfa", how);
     }),
 
   logout: publicQuery.mutation(async ({ ctx }) => {
-    if (ctx.sessionToken) {
-      await revokeSession(ctx.sessionToken);
-      evictUserCache(ctx.sessionToken);
-    }
-    ctx.resHeaders.set("set-cookie", clearCookieHeader(isSecureReq(ctx.req)));
+    if (ctx.sessionToken) await revokeSession(ctx.sessionToken);
+    if (ctx.user) await recordSignIn(ctx, ctx.user, "auth.logout", "OK");
+    const secure = isSecureReq(ctx.req);
+    if (secure) ctx.resHeaders.append("set-cookie", clearLegacyCookieHeader());
+    ctx.resHeaders.append("set-cookie", clearCookieHeader(secure));
     return { ok: true };
-    // SESSION_TTL_MS referenced for documentation of cookie lifetime
   }),
 
   me: publicQuery.query(({ ctx }) => {
     // authRequired lets the SPA distinguish "anonymous, login required" from
     // "open demo mode" (AUTH_REQUIRED=false) where no login screen applies.
     const authRequired = process.env.AUTH_REQUIRED !== "false";
-    if (!ctx.user) return { authRequired, user: null };
+    const u = ctx.user;
+    if (!u) return { authRequired, user: null };
     return {
       authRequired,
-      user: { id: ctx.user.id, email: ctx.user.email, name: ctx.user.name, role: ctx.user.role, orgId: ctx.user.orgId, isSuperadmin: ctx.user.isSuperadmin },
+      user: {
+        id: u.id,
+        email: u.email,
+        name: u.name,
+        role: u.role,
+        orgId: u.orgId,
+        /** Looks at the whole platform just now. */
+        isSuperadmin: u.isSuperadmin,
+        /** May look at the whole platform. */
+        platformAdmin: u.platformAdmin,
+        /** Signed in by one organisation, for that organisation. */
+        limited: u.limited,
+        pending: u.pending,
+        hasPassword: u.passwordHash !== NO_PASSWORD,
+      },
     };
   }),
 
-  changePassword: authed
-    .input(z.object({ current: z.string().min(1), next: z.string().min(8).max(128) }))
+  // What the sign-in screen offers. Providers of one organisation are shown to
+  // people whose address is one of theirs: a list of all of them would be a
+  // list of who our customers are.
+  signInOptions: publicQuery
+    // The domain only: what a query is asked ends up in access logs.
+    .input(z.object({ domain: z.string().max(255).optional() }))
+    .query(async ({ input }) => {
+      const domain = input.domain?.toLowerCase();
+      const rows = await getDb()
+        .select({ id: oidcProviders.id, name: oidcProviders.name, orgId: oidcProviders.orgId, allowedDomains: oidcProviders.allowedDomains })
+        .from(oidcProviders)
+        .where(eq(oidcProviders.enabled, true))
+        .orderBy(oidcProviders.name);
+      return {
+        passwordReset: canMailLinks(),
+        providers: rows
+          .filter((p) => {
+            const domains = parseDomains(p.allowedDomains);
+            // Without a list there is nobody in particular to show it to; the
+            // form asks for one now.
+            return p.orgId === null || domains.length === 0 || (domain !== undefined && domains.includes(domain));
+          })
+          .map(({ id, name }) => ({ id, name })),
+      };
+    }),
+
+  changePassword: account
+    .input(z.object({ currentPassword: z.string().min(1).max(128), newPassword: passwordInput }))
     .mutation(async ({ input, ctx }) => {
-      const db = getDb();
-      if (!verifyPassword(input.current, ctx.user!.passwordHash)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Current password is wrong" });
+      const user = await fresh(ctx.user.id);
+      await assertPassword(ctx, user, input.currentPassword);
+      if (input.newPassword === input.currentPassword) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Choose a password you have not used here before" });
       }
-      await db.update(users).set({ passwordHash: hashPassword(input.next) }).where(eq(users.id, ctx.user!.id));
+      await getDb()
+        .update(users)
+        .set({ passwordHash: await hashPassword(input.newPassword), mustChangePassword: false })
+        .where(eq(users.id, user.id));
       // audit P1-10: a password change invalidates every OTHER session of
       // this user (stolen sessions must die immediately); the current session
       // is kept so the user isn't logged out of the tab that changed it.
-      await db
-        .delete(sessions)
-        .where(
-          and(
-            eq(sessions.userId, ctx.user!.id),
-            ctx.sessionToken ? ne(sessions.tokenHash, tokenHash(ctx.sessionToken)) : undefined,
-          ),
-        );
-      evictUserCacheForUser(ctx.user!.id);
+      await revokeSessionsOf(user.id, ctx.sessionToken);
       return { ok: true };
     }),
 
-  // ─── audit #23: MFA management (per-user opt-in) ─────────────────────────
-  // Mutations here are authed, so the middleware audit hook already logs
-  // enable/disable/regenerate (procedure name + input digest, secrets masked).
-  mfaStatus: authed.query(async ({ ctx }) => {
+  // ─── A forgotten password ──────────────────────────────────────────────────
+  // The answer is the same for every address, and comes before anything is
+  // looked up: neither its text nor its time tells who has an account.
+  requestPasswordReset: publicQuery
+    .input(z.object({ email: z.string().email().max(255) }))
+    .mutation(({ input, ctx }) => {
+      if (canMailLinks()) {
+        const email = input.email.toLowerCase();
+        // In turn: asked for a hundred times at once, it is still three mails.
+        void inTurn(`reset:${email}`, () => mailResetLink(ctx, email)).catch((e) =>
+          console.warn("[auth] password reset mail failed:", e instanceof Error ? e.message : e),
+        );
+      }
+      return { ok: true };
+    }),
+
+  resetPassword: publicQuery
+    .input(z.object({ token: z.string().min(32).max(128), password: passwordInput }))
+    .mutation(async ({ input, ctx }) => {
+      const db = getDb();
+      const [row] = await db
+        .select({ user: users })
+        .from(passwordResets)
+        .innerJoin(users, eq(passwordResets.userId, users.id))
+        .where(
+          and(
+            eq(passwordResets.tokenHash, tokenHash(input.token)),
+            isNull(passwordResets.usedAt),
+            gt(passwordResets.expiresAt, new Date()),
+          ),
+        )
+        .limit(1);
+      if (!row || row.user.disabled !== 0) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This link has expired or was already used. Ask for a new one" });
+      }
+      const passwordHash = await hashPassword(input.password);
+      // One link, one use: whoever marks it first sets the password.
+      const [used] = await db
+        .update(passwordResets)
+        .set({ usedAt: new Date() })
+        .where(and(eq(passwordResets.tokenHash, tokenHash(input.token)), isNull(passwordResets.usedAt)));
+      if (used.affectedRows === 0) throw new TRPCError({ code: "CONFLICT", message: "This link was already used" });
+      await db.update(users).set({ passwordHash, mustChangePassword: false }).where(eq(users.id, row.user.id));
+      await db.delete(passwordResets).where(eq(passwordResets.userId, row.user.id));
+      await revokeSessionsOf(row.user.id);
+      await clearLoginFailures([...attemptKeys(row.user.email, null), ...attemptKeys(row.user.email, null, true)]);
+      await recordSignIn(ctx, row.user, "auth.resetPassword", "OK: new password through a mailed link");
+      return { email: row.user.email };
+    }),
+
+  // ─── audit #23: the second factor ──────────────────────────────────────────
+  mfaStatus: account.query(async ({ ctx }) => {
     const db = getDb();
     const codes = await db
       .select({ id: mfaBackupCodes.id })
       .from(mfaBackupCodes)
-      .where(and(eq(mfaBackupCodes.userId, ctx.user!.id), isNull(mfaBackupCodes.usedAt)));
+      .where(and(eq(mfaBackupCodes.userId, ctx.user.id), isNull(mfaBackupCodes.usedAt)));
+    const [org] = ctx.user.orgId === null ? [] : await db.select({ requireMfa: orgs.requireMfa }).from(orgs).where(eq(orgs.id, ctx.user.orgId)).limit(1);
     return {
-      enabled: ctx.user!.totpEnabled === 1,
+      enabled: ctx.user.totpEnabled === 1,
       backupCodesLeft: codes.length,
       serverConfigured: mfaConfigured(),
+      required: process.env.MFA_REQUIRED === "true" || org?.requireMfa === true,
     };
   }),
 
   // Step 1 of setup: store the ENCRYPTED secret (totp_enabled stays 0 until
-  // the user proves possession with a valid code) and hand back QR + manual key.
-  mfaSetupBegin: authed.mutation(async ({ ctx }) => {
+  // the user proves possession with a valid code) and hand back QR + manual
+  // key. With the password: in somebody else's hands an open session would
+  // otherwise be enough to lock its owner out. And not over a working second
+  // factor, which would be gone the moment this starts.
+  mfaSetupBegin: account.input(z.object({ password: z.string().min(1).max(128) })).mutation(async ({ ctx, input }) => {
     assertMfaConfigured();
-    const db = getDb();
-    const secret = generateTotpSecret();
-    let secretEnc: string;
-    try {
-      secretEnc = encryptSecret(secret);
-    } catch (e) {
-      mfaGuardError(e);
+    const user = await fresh(ctx.user.id);
+    if (user.totpEnabled === 1) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Two-factor sign-in is already on. Turn it off first to move it to another phone" });
     }
-    await db.update(users).set({ totpSecretEnc: secretEnc! }).where(eq(users.id, ctx.user!.id));
-    evictUserCacheForUser(ctx.user!.id);
-    const otpauthUrl = totpKeyUri(ctx.user!.email, secret);
+    await assertPassword(ctx, user, input.password);
+    const secret = generateTotpSecret();
+    await getDb().update(users).set({ totpSecretEnc: encryptSecret(secret) }).where(eq(users.id, user.id));
+    evictUserCacheForUser(user.id);
+    const otpauthUrl = totpKeyUri(user.email, secret);
     const qrDataUrl = await QRCode.toDataURL(otpauthUrl, { margin: 1, width: 220 });
     return { secret, otpauthUrl, qrDataUrl };
   }),
 
   // Step 2: verify a code against the pending secret → enable + issue 8
   // single-use backup codes (replacing any old ones). Raw codes shown ONCE.
-  mfaSetupConfirm: authed
-    .input(z.object({ code: z.string().min(6).max(16) }))
-    .mutation(async ({ input, ctx }) => {
-      assertMfaConfigured();
-      const db = getDb();
-      const rows = await db.select().from(users).where(eq(users.id, ctx.user!.id)).limit(1);
-      const user = rows[0];
-      if (!user || !user.totpSecretEnc) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Start MFA setup first" });
-      }
-      // audit wave4: returns the accepted step (replay protection) — persist
-      // it together with enabling so this code cannot be reused at login.
-      let step: number | null = null;
-      try {
-        step = await verifyTotp(user.totpSecretEnc, input.code, user.totpLastStep);
-      } catch (e) {
-        mfaGuardError(e);
-      }
-      if (step === null) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid code — check your authenticator app" });
-      }
-      await db.update(users).set({ totpEnabled: 1, totpLastStep: step }).where(eq(users.id, user.id));
-      await db.delete(mfaBackupCodes).where(eq(mfaBackupCodes.userId, user.id));
-      const { raw, hashes } = generateBackupCodes();
-      await db.insert(mfaBackupCodes).values(hashes.map((codeHash) => ({ userId: user.id, codeHash })));
-      evictUserCacheForUser(user.id);
-      return { backupCodes: raw };
-    }),
+  mfaSetupConfirm: account.input(z.object({ code: mfaCode })).mutation(async ({ input, ctx }) => {
+    assertMfaConfigured();
+    const user = await fresh(ctx.user.id);
+    if (user.totpEnabled === 1) throw new TRPCError({ code: "BAD_REQUEST", message: "Two-factor sign-in is already on" });
+    if (!user.totpSecretEnc) throw new TRPCError({ code: "BAD_REQUEST", message: "Start turning it on first" });
+    await assertCode(ctx, { ...user, totpEnabled: 1 }, input.code);
+    await getDb().update(users).set({ totpEnabled: 1 }).where(eq(users.id, user.id));
+    const backupCodes = await newBackupCodes(user.id);
+    evictUserCacheForUser(user.id);
+    return { backupCodes };
+  }),
 
   // Disable requires BOTH the password and a current TOTP code — a hijacked
   // session alone can't strip the account's second factor.
-  mfaDisable: authed
-    .input(z.object({ password: z.string().min(1).max(128), code: z.string().min(6).max(16) }))
+  mfaDisable: account
+    .input(z.object({ password: z.string().min(1).max(128), code: mfaCode }))
     .mutation(async ({ input, ctx }) => {
       assertMfaConfigured();
-      if (!verifyPassword(input.password, ctx.user!.passwordHash)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Current password is wrong" });
-      }
+      const user = await fresh(ctx.user.id);
+      await assertPassword(ctx, user, input.password);
+      await assertCode(ctx, user, input.code);
       const db = getDb();
-      const rows = await db.select().from(users).where(eq(users.id, ctx.user!.id)).limit(1);
-      const user = rows[0];
-      if (!user || user.totpEnabled !== 1 || !user.totpSecretEnc) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "MFA is not enabled" });
-      }
-      // audit wave4: persist the accepted step before disabling succeeds.
-      let step: number | null = null;
-      try {
-        step = await verifyTotp(user.totpSecretEnc, input.code, user.totpLastStep);
-      } catch (e) {
-        mfaGuardError(e);
-      }
-      if (step === null) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid code — check your authenticator app" });
-      }
-      await db.update(users).set({ totpEnabled: 0, totpSecretEnc: null, totpLastStep: step }).where(eq(users.id, user.id));
+      await db.update(users).set({ totpEnabled: 0, totpSecretEnc: null }).where(eq(users.id, user.id));
       await db.delete(mfaBackupCodes).where(eq(mfaBackupCodes.userId, user.id));
       evictUserCacheForUser(user.id);
       return { ok: true };
     }),
 
   // Fresh set of 8 backup codes (old ones die immediately). Requires a TOTP code.
-  mfaRegenerateBackup: authed
-    .input(z.object({ code: z.string().min(6).max(16) }))
-    .mutation(async ({ input, ctx }) => {
-      assertMfaConfigured();
-      const db = getDb();
-      const rows = await db.select().from(users).where(eq(users.id, ctx.user!.id)).limit(1);
-      const user = rows[0];
-      if (!user || user.totpEnabled !== 1 || !user.totpSecretEnc) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "MFA is not enabled" });
-      }
-      // audit wave4: persist the accepted step before regenerating succeeds.
-      let step: number | null = null;
-      try {
-        step = await verifyTotp(user.totpSecretEnc, input.code, user.totpLastStep);
-      } catch (e) {
-        mfaGuardError(e);
-      }
-      if (step === null) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid code — check your authenticator app" });
-      }
-      await db.update(users).set({ totpLastStep: step }).where(eq(users.id, user.id));
-      await db.delete(mfaBackupCodes).where(eq(mfaBackupCodes.userId, user.id));
-      const { raw, hashes } = generateBackupCodes();
-      await db.insert(mfaBackupCodes).values(hashes.map((codeHash) => ({ userId: user.id, codeHash })));
-      return { backupCodes: raw };
-    }),
-
-  // ─── Admin: user management ─────────────────────────────────────────────
-  users: admin.query(async ({ ctx }) => {
-    // v8/D2: non-superadmin admin sees only users of their own org.
-    const rows = await getDb()
-      .select({ id: users.id, email: users.email, name: users.name, role: users.role, disabled: users.disabled, orgId: users.orgId, isSuperadmin: users.isSuperadmin, totpEnabled: users.totpEnabled, createdAt: users.createdAt })
-      .from(users)
-      .where(orgWhere(ctx.user, users.orgId))
-      .orderBy(desc(users.createdAt), desc(users.id));
-    return rows;
-  }),
-
-  createUser: admin
-    .input(
-      z.object({
-        email: z.string().email().max(255),
-        name: z.string().min(1).max(255),
-        password: z.string().min(8).max(128),
-        role: z.enum(["admin", "operator", "viewer"]).default("viewer"),
-        orgId: z.number().optional(), // v8/D2: superadmin may choose; others get their own org stamped
-      }),
-    )
-    .mutation(async ({ input, ctx }) => {
-      const db = getDb();
-      const orgId = stampOrg(ctx.user, input.orgId);
-      const inserted = await db
-        .insert(users)
-        .values({
-          email: input.email.toLowerCase(),
-          name: input.name,
-          passwordHash: hashPassword(input.password),
-          role: input.role,
-          orgId,
-        })
-        .$returningId();
-      // §9.11: a user created here is a member of the org they were created
-      // in. Without the row they would work — users.org_id still drives every
-      // scoped query — but the org switcher would show them belonging to
-      // nothing, which is a worse lie than having no switcher at all.
-      if (orgId !== null) {
-        await db
-          .insert(orgMemberships)
-          .values({ userId: inserted[0].id, orgId, role: input.role })
-          .onDuplicateKeyUpdate({ set: { role: input.role } });
-      }
-      return { id: inserted[0].id };
-    }),
-
-  updateUser: admin
-    .input(
-      z.object({
-        id: z.number(),
-        role: z.enum(["admin", "operator", "viewer"]).optional(),
-        disabled: z.boolean().optional(),
-        password: z.string().min(8).max(128).optional(),
-      }),
-    )
-    .mutation(async ({ input, ctx }) => {
-      assertOrgWrite(ctx.user, await userOrg(input.id), "User"); // v8/D2
-      const db = getDb();
-      const patch: Record<string, unknown> = {};
-      if (input.role) patch.role = input.role;
-      if (input.disabled !== undefined) patch.disabled = input.disabled ? 1 : 0;
-      if (input.password) patch.passwordHash = hashPassword(input.password);
-      if (Object.keys(patch).length === 0) return { ok: true };
-      await db.update(users).set(patch).where(eq(users.id, input.id));
-      evictUserCache(); // role/disable must take effect within the cache TTL
-      return { ok: true };
-    }),
-
-  auditLog: admin
-    .input(z.object({ limit: z.number().int().min(1).max(500).default(100) }))
-    .query(async ({ ctx, input }) => {
-      // An org admin sees only their own org's trail; a superadmin sees all.
-      return getDb()
-        .select()
-        .from(auditLog)
-        .where(orgWhere(ctx.user, auditLog.orgId))
-        .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
-        .limit(input.limit);
-    }),
-
-  // ─── §9.12: single sign-on providers ───────────────────────────────────────
-  // The list is PUBLIC and deliberately thin: the login screen has to draw the
-  // buttons before anyone is signed in, so it gets ids and names and nothing
-  // else. Issuers, client ids and endpoints stay behind the admin procedures.
-  ssoProviders: publicQuery.query(async () => {
-    return getDb()
-      .select({ id: oidcProviders.id, name: oidcProviders.name })
-      .from(oidcProviders)
-      .where(eq(oidcProviders.enabled, true))
-      .orderBy(oidcProviders.name);
-  }),
-
-  ssoProviderList: admin.query(async ({ ctx }) => {
-    // The client secret is never returned — not even to an admin, not even
-    // encrypted. No screen needs it back.
-    return getDb()
-      .select({
-        id: oidcProviders.id,
-        name: oidcProviders.name,
-        issuer: oidcProviders.issuer,
-        clientId: oidcProviders.clientId,
-        authorizationEndpoint: oidcProviders.authorizationEndpoint,
-        tokenEndpoint: oidcProviders.tokenEndpoint,
-        jwksUri: oidcProviders.jwksUri,
-        scopes: oidcProviders.scopes,
-        allowedDomains: oidcProviders.allowedDomains,
-        autoProvision: oidcProviders.autoProvision,
-        defaultRole: oidcProviders.defaultRole,
-        enabled: oidcProviders.enabled,
-        orgId: oidcProviders.orgId,
-        createdAt: oidcProviders.createdAt,
-      })
-      .from(oidcProviders)
-      .where(orgWhere(ctx.user, oidcProviders.orgId))
-      .orderBy(desc(oidcProviders.createdAt), desc(oidcProviders.id));
-  }),
-
-  ssoProviderSave: admin
-    .input(
-      z.object({
-        id: z.number().optional(),
-        name: z.string().min(1).max(255),
-        issuer: z.string().url().max(500),
-        clientId: z.string().min(1).max(255),
-        // Omitted on an update = keep the stored one. The secret cannot be
-        // read back, so a form that round-tripped a blank would silently erase
-        // the thing the integration depends on.
-        clientSecret: z.string().min(1).max(500).optional(),
-        authorizationEndpoint: z.string().url().max(500),
-        tokenEndpoint: z.string().url().max(500),
-        jwksUri: z.string().url().max(500),
-        scopes: z.string().min(1).max(255).default("openid email profile"),
-        allowedDomains: z.array(z.string().max(255)).max(100).default([]),
-        autoProvision: z.boolean().default(false),
-        defaultRole: z.enum(["admin", "operator", "viewer"]).default("viewer"),
-        // Created disabled: a half-configured provider on the login screen is
-        // a button that fails in front of a customer.
-        enabled: z.boolean().default(false),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      // This server fetches these endpoints, so they go through the same SSRF
-      // checks as every other outbound target.
-      for (const url of [input.authorizationEndpoint, input.tokenEndpoint, input.jwksUri]) {
-        try {
-          parseEgressUrl(url);
-        } catch (e) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: e instanceof BlockedEgressError ? e.message : `Not a usable URL: ${url}`,
-          });
-        }
-      }
-      if (input.autoProvision && parseDomains(input.allowedDomains).length === 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message:
-            "Automatic provisioning needs an allowed-domain list — an empty list would admit any address the provider returns",
-        });
-      }
-      const db = getDb();
-      const values = {
-        name: input.name,
-        issuer: input.issuer,
-        clientId: input.clientId,
-        authorizationEndpoint: input.authorizationEndpoint,
-        tokenEndpoint: input.tokenEndpoint,
-        jwksUri: input.jwksUri,
-        scopes: input.scopes,
-        allowedDomains: parseDomains(input.allowedDomains),
-        autoProvision: input.autoProvision,
-        defaultRole: input.defaultRole,
-        enabled: input.enabled,
-      };
-      const secretEnc = input.clientSecret ? encryptSecret(input.clientSecret) : undefined;
-      if (input.id) {
-        const rows = await db
-          .select({ orgId: oidcProviders.orgId })
-          .from(oidcProviders)
-          .where(eq(oidcProviders.id, input.id))
-          .limit(1);
-        if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Provider not found" });
-        assertOrgWrite(ctx.user, rows[0].orgId, "Provider");
-        await db
-          .update(oidcProviders)
-          .set({ ...values, ...(secretEnc ? { clientSecretEnc: secretEnc } : {}) })
-          .where(eq(oidcProviders.id, input.id));
-        invalidateJwksCache();
-        return { id: input.id };
-      }
-      const orgId = stampOrg(ctx.user, null);
-      // A provider with no org can sign in ANY account (mayLinkAccount), so
-      // only a superadmin may create one — the same rule as global channels.
-      if (orgId === null && !isSuper(ctx.user)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Only a superadmin may create a global sign-on provider" });
-      }
-      const inserted = await db
-        .insert(oidcProviders)
-        .values({ ...values, clientSecretEnc: secretEnc ?? null, orgId })
-        .$returningId();
-      return { id: inserted[0].id };
-    }),
-
-  ssoProviderRemove: admin.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
-    const db = getDb();
-    const rows = await db
-      .select({ orgId: oidcProviders.orgId })
-      .from(oidcProviders)
-      .where(eq(oidcProviders.id, input.id))
-      .limit(1);
-    if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Provider not found" });
-    assertOrgWrite(ctx.user, rows[0].orgId, "Provider");
-    await db.delete(oidcProviders).where(eq(oidcProviders.id, input.id));
-    invalidateJwksCache();
-    return { ok: true };
+  mfaRegenerateBackup: account.input(z.object({ code: mfaCode })).mutation(async ({ input, ctx }) => {
+    assertMfaConfigured();
+    const user = await fresh(ctx.user.id);
+    await assertCode(ctx, user, input.code);
+    return { backupCodes: await newBackupCodes(user.id) };
   }),
 });
 
-// keep TTL referenced (docs) — avoids lint noise for the constant export
-void SESSION_TTL_MS;
+async function mailResetLink(from: TrpcContext, email: string): Promise<void> {
+  const db = getDb();
+  const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+  if (!user || user.disabled !== 0) return;
+  if (user.passwordHash === NO_PASSWORD) {
+    await sendMail({
+      to: [email],
+      subject: "Signing in to VoltTrade Cloud",
+      text: "Somebody asked for a new password for this address. Your account has none: you sign in through your organization.",
+    });
+    return;
+  }
+  const now = Date.now();
+  await db.delete(passwordResets).where(lt(passwordResets.expiresAt, new Date(now)));
+  const outstanding = await db.select({ id: passwordResets.id }).from(passwordResets).where(eq(passwordResets.userId, user.id));
+  if (outstanding.length >= RESET_MAX) return;
+  const token = crypto.randomBytes(32).toString("hex");
+  await db.insert(passwordResets).values({ userId: user.id, tokenHash: tokenHash(token), expiresAt: new Date(now + RESET_TTL_MS) });
+  // Behind a #: browsers do not send that part, so it stays out of every log.
+  const link = `${new URL(process.env.PUBLIC_URL!.trim()).origin}/reset#${token}`;
+  await sendMail({
+    to: [email],
+    subject: "A new password for VoltTrade Cloud",
+    text:
+      `Somebody asked for a new password for this address. To choose one, open:\n\n${link}\n\n` +
+      `The link works once, for an hour. If it was not you, there is nothing to do: your password stays as it is.`,
+  });
+  await recordSignIn(from, user, "auth.requestPasswordReset", "OK: link mailed");
+}

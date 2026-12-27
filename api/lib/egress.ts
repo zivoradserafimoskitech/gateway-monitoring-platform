@@ -58,16 +58,16 @@ export function parseEgressUrl(raw: string): URL {
   try {
     url = new URL(raw);
   } catch {
-    throw new BlockedEgressError("target must be an absolute URL");
+    throw new BlockedEgressError("Give the full address, starting with https://");
   }
   if (url.protocol !== "https:" && !(url.protocol === "http:" && allowPrivate())) {
-    throw new BlockedEgressError("webhook target must use https");
+    throw new BlockedEgressError("The address must start with https://");
   }
   if (url.username || url.password) {
-    throw new BlockedEgressError("webhook target must not embed credentials");
+    throw new BlockedEgressError("The address must not hold a user name or a password");
   }
   if (!allowPrivate() && net.isIP(url.hostname) && isPrivateAddress(url.hostname)) {
-    throw new BlockedEgressError("webhook target resolves to a private address");
+    throw new BlockedEgressError("The address leads into a private network");
   }
   return url;
 }
@@ -85,12 +85,12 @@ export async function assertEgressAllowed(raw: string): Promise<URL> {
   try {
     addrs = await dns.lookup(url.hostname, { all: true });
   } catch {
-    throw new BlockedEgressError(`cannot resolve ${url.hostname}`);
+    throw new BlockedEgressError(`There is no host ${url.hostname}`);
   }
-  if (addrs.length === 0) throw new BlockedEgressError(`cannot resolve ${url.hostname}`);
+  if (addrs.length === 0) throw new BlockedEgressError(`There is no host ${url.hostname}`);
   for (const a of addrs) {
     if (isPrivateAddress(a.address)) {
-      throw new BlockedEgressError("webhook target resolves to a private address");
+      throw new BlockedEgressError("The address leads into a private network");
     }
   }
   return url;

@@ -64,6 +64,7 @@ function caller(role: "admin" | "operator" | "viewer" | null) {
     req: new Request("http://localhost/api/trpc"),
     resHeaders: new Headers(),
     sessionToken: null,
+    ip: null,
     user:
       role === null
         ? null

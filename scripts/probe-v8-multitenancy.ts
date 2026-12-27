@@ -1,6 +1,6 @@
 // v8/D2 probe: multi-tenancy.
 //  a) migration backfill: Default Org exists, admin is superadmin, no null org_id.
-//  b) superadmin creates Org B + operator user B → B sees 0 sites/meters/gateways;
+//  b) superadmin creates Org B + engineer B → B sees 0 sites/meters/gateways;
 //     B mutation on a Default-Org device → 403.
 //  c) one site + one device reassigned to Org B → B sees exactly those.
 //  d) B read of a Default-Org device by id → 404; B mutation on a Default-Org
@@ -13,7 +13,7 @@ import "dotenv/config";
 import { spawnSync } from "node:child_process";
 import { eq, sql } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
-import { meters, orgs, sites, users } from "../db/schema";
+import { meters, orgMemberships, orgs, sites, users } from "../db/schema";
 
 const BASE = "http://localhost:3000";
 const jars: Record<string, string> = {};
@@ -80,8 +80,9 @@ async function main() {
     // ── (b) Org B + user B sees nothing ────────────────────────────────────
     const ob = (await trpc("orgs.create", { name: "Org B" }, "admin")) as { id: number };
     orgBId = ob.id;
-    const ub = (await trpc("auth.createUser", { email: B_EMAIL, name: "Org B Op", password: "orgb1234", role: "operator", orgId: orgBId }, "admin")) as { id: number };
+    const ub = (await trpc("people.create", { email: B_EMAIL, name: "Org B engineer", password: "orgb1234", role: "engineer", orgId: orgBId }, "admin")) as { id: number };
     userBId = ub.id;
+    await db.update(users).set({ mustChangePassword: false }).where(eq(users.id, userBId));
     await trpc("auth.login", { email: B_EMAIL, password: "orgb1234" }, "b");
     const bSites = (await trpc("sites.list", null, "b", "GET")) as unknown[];
     const bMeters = (await trpc("meters.list", null, "b", "GET")) as unknown[];
@@ -149,6 +150,7 @@ async function main() {
     // ── (f) cleanup ────────────────────────────────────────────────────────
     await db.update(sites).set({ orgId: defaultOrgId }).where(eq(sites.id, reassigned.siteId)).catch(() => undefined);
     await db.update(meters).set({ orgId: defaultOrgId }).where(eq(meters.id, reassigned.meterId)).catch(() => undefined);
+    if (userBId) await db.delete(orgMemberships).where(eq(orgMemberships.userId, userBId)).catch(() => undefined);
     if (userBId) await db.delete(users).where(eq(users.id, userBId)).catch(() => undefined);
     if (orgBId) await db.delete(orgs).where(eq(orgs.id, orgBId)).catch(() => undefined);
     const leftS = (await db.select().from(sites).where(eq(sites.id, reassigned.siteId)))[0];

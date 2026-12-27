@@ -29,7 +29,7 @@ import { toast } from "sonner";
 export function OnCallRotaCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
 
   const shifts = trpc.notifications.onCall.useQuery();
   const channels = trpc.notifications.channels.useQuery();
@@ -82,7 +82,7 @@ export function OnCallRotaCard() {
         <CardDescription>{t.notif.rotaHint}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {canWrite && (
+        {canConfigure && (
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-1.5">
@@ -150,7 +150,7 @@ export function OnCallRotaCard() {
               <TableHead>{t.notif.rotaWhen}</TableHead>
               <TableHead>{t.notif.rotaTz}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+              {canConfigure && <TableHead className="text-right">{t.common.actions}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -177,7 +177,7 @@ export function OnCallRotaCard() {
                     </span>
                   )}
                 </TableCell>
-                {canWrite && (
+                {canConfigure && (
                   <TableCell className="space-x-1 text-right">
                     <Button
                       size="sm"
@@ -198,7 +198,7 @@ export function OnCallRotaCard() {
             ))}
             {rows.length === 0 && (
               <TableRow>
-                <TableCell colSpan={canWrite ? 6 : 5} className="text-sm text-muted-foreground">
+                <TableCell colSpan={canConfigure ? 6 : 5} className="text-sm text-muted-foreground">
                   {t.notif.rotaEmpty}
                 </TableCell>
               </TableRow>

@@ -17,7 +17,7 @@ import { toast } from "sonner";
 
 export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
 
   const diag = trpc.gateways.diagnostics.useQuery({ id: gatewayId }, { refetchInterval: 10000 });
@@ -62,7 +62,7 @@ export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
         <CardTitle>{t.gateways.deviceManagement}</CardTitle>
-        {canWrite && (
+        {canConfigure && (
           <Button size="sm" variant="outline" onClick={() => setShowForm((v) => !v)}>
             <Plus className="h-3 w-3" /> {t.gateways.newOtaJob}
           </Button>
@@ -111,7 +111,7 @@ export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
         </p>
 
         {/* job form */}
-        {showForm && canWrite && (
+        {showForm && canConfigure && (
           <div className="grid items-end gap-3 rounded-md border border-border bg-muted/40 p-3 md:grid-cols-[160px_1fr_auto]">
             <div className="space-y-1">
               <Label>{t.gateways.jobType}</Label>
@@ -176,7 +176,7 @@ export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
                   <TableCell className="text-xs">{j.sentAt ? fmtTime(j.sentAt) : "—"}</TableCell>
                   <TableCell className="text-xs">{j.ackAt ? fmtTime(j.ackAt) : "—"}</TableCell>
                   <TableCell className="text-right">
-                    {j.status === "pending" && canWrite && (
+                    {j.status === "pending" && canConfigure && (
                       <Button size="sm" variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: j.id })}>
                         {t.gateways.cancelJob}
                       </Button>
@@ -187,7 +187,7 @@ export function DeviceManagementCard({ gatewayId }: { gatewayId: number }) {
             </TableBody>
           </Table>
         )}
-        {!canWrite && <p className="text-xs text-muted-foreground">{t.gateways.readonlyRole}</p>}
+        {!canConfigure && <p className="text-xs text-muted-foreground">{t.gateways.readonlyRole}</p>}
       </CardContent>
     </Card>
   );

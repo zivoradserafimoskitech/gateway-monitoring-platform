@@ -22,13 +22,14 @@ required scope: <scope>" }`.
 
 **Keys with `scopes = NULL` (legacy) are READ-ONLY** — they pass only the
 `read` check; `control` / `telemetry:read` / `ems:write` routes return 403.
-(This was flipped from "full access" in audit wave 4.) **Role does not imply
-scope**: an `admin`-role key without `ems:write` cannot push an EMS plan.
+Only the scopes decide: a key has no role.
 
-> **Deploy note:** the ERP production API key MUST be created with
-> `role = operator` **and** `scopes = ["read", "control", "ems:write",
-> "telemetry:read"]` — anything less gets 403 on plan pushes and/or
-> telemetry pulls.
+> **Deploy note:** a key for an ERP or an optimizer needs all four:
+> `scopes = ["read", "control", "ems:write", "telemetry:read"]` — anything
+> less gets 403 on plan pushes and/or telemetry pulls.
+
+Everything a key changes is on the audit log of its organization as
+`API: <name of the key>`, the refused requests too.
 
 ```bash
 curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
@@ -220,7 +221,7 @@ pushed here has priority over the built-in tariff optimizer.
 |---|---|
 | 400 | unparsable/missing `validFrom`/`validTo`, `validTo <= validFrom`, span > 48 h, bad `source`, setpoints not 1..192 / unsorted / `ts` outside the window / non-finite or \|kw\| > 100 000, bad `minSoc`/`maxSoc`, non-numeric device id, non-JSON body |
 | 401 | missing/garbage/revoked/**expired** Bearer key |
-| 403 | key scopes don't include `control` **and** `ems:write` (role alone is not enough — even an `admin`-role key needs the scopes) |
+| 403 | key scopes don't include `control` **and** `ems:write` |
 | 404 | device unknown **or not in the key's org** |
 
 ## Prices for the built-in optimizer
@@ -320,12 +321,11 @@ because a client generated from it discovers the 404 in production.
 
 | Procedure | Type | Notes |
 |---|---|---|
-| `apiKeys.create` | mutation | `{ name, role, expiresAt?, scopes? }` → returns `{ key }` **once**; `expiresAt` is an ISO8601 datetime, `scopes` a subset of `["read", "control", "telemetry:read", "ems:write"]` (omit for a legacy key — **read-only** since audit wave 4) |
-| `apiKeys.list` | query | id, name, prefix, role, createdAt, lastUsedAt, revokedAt, expiresAt, scopes |
+| `apiKeys.create` | mutation | `{ name, expiresAt?, scopes? }` → returns `{ key }` **once**; `expiresAt` is an ISO8601 datetime, `scopes` a subset of `["read", "control", "telemetry:read", "ems:write"]` (omit for a legacy key — **read-only** since audit wave 4) |
+| `apiKeys.list` | query | id, name, prefix, createdAt, lastUsedAt, revokedAt, expiresAt, scopes |
 | `apiKeys.revoke` | mutation | `{ id }` — instant revoke |
 
-Key roles mirror the RBAC roles (`admin`/`operator`/`viewer`). `lastUsedAt`
-is updated at most once per minute per key.
+`lastUsedAt` is updated at most once per minute per key.
 
 ## Outbound webhooks (§9.15)
 

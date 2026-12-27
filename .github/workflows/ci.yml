@@ -279,6 +279,8 @@ jobs:
       # Disposable database, disposable credentials — see scripts/seed-e2e-users.ts,
       # which refuses to seed these well-known passwords anywhere non-local.
       DATABASE_URL: mysql://root:e2e@127.0.0.1:3306/volttrade_e2e
+      # db:setup creates the administrator; without this, with a random password.
+      ADMIN_PASSWORD: admin1234
 
     steps:
       - uses: actions/checkout@v4

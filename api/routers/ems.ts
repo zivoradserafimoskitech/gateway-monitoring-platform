@@ -1,11 +1,12 @@
-// v8/D1: EMS tRPC — operator-guarded settings for schedules, peak shaving,
+// v8/D1: EMS tRPC — engineer-guarded settings for schedules, peak shaving,
 // connection limits, tariffs and battery economics; anybody signed in can see
 // what the controller is doing and has sent (commands with userId null).
 // Mutation audit rows come free via the RBAC middleware.
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, max } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { createRouter, authed, operator } from "../middleware";
+import { isTimeZone } from "@contracts/tz";
+import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
 import {
   batteryCapacityEstimates,
@@ -25,11 +26,10 @@ import {
   tariffPrices,
   tariffs,
 } from "@db/schema";
-import { assertOrgRead, assertOrgWrite, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
+import { assertOrgRead, assertOrgWrite, meterOrg, orgForNew, orgWhere, siteOrg, type Caller } from "../lib/org-scope";
 import { abilities, abilityColumns } from "../ems/abilities";
 import { optimizeBattery } from "../ems/optimizer";
 import { importPrices, MAX_PRICES } from "../ems/prices";
-import type { User } from "@db/schema";
 
 /**
  * The organisation a setting belongs to: the one that owns every device and
@@ -37,11 +37,11 @@ import type { User } from "@db/schema";
  * another, so the caller must be allowed all of them — on a change as much as
  * on creation.
  */
-async function ownerOf(user: User | null, refs: { meterIds?: number[]; siteId?: number | null }): Promise<number | null> {
+async function ownerOf(user: Caller | null, refs: { meterIds?: number[]; siteId?: number | null }): Promise<number | null> {
   const owners = new Set<number | null>();
   for (const id of new Set(refs.meterIds ?? [])) {
     const org = await meterOrg(id);
-    assertOrgWrite(user, org, `Device ${id}`);
+    assertOrgWrite(user, org, "Device");
     owners.add(org ?? null);
   }
   if (refs.siteId != null) {
@@ -56,14 +56,15 @@ async function ownerOf(user: User | null, refs: { meterIds?: number[]; siteId?: 
 }
 
 /** v8/D2: schedule/config rows carry org_id — mutation guard (404/403). */
-async function assertRowOrg(user: User | null, table: "schedules" | "peak", id: number): Promise<void> {
+async function assertRowOrg(user: Caller | null, table: "schedules" | "peak", id: number): Promise<void> {
   const db = getDb();
+  const what = table === "schedules" ? "Schedule" : "Peak-shaving rule";
   const rows =
     table === "schedules"
       ? await db.select({ orgId: emsSchedules.orgId }).from(emsSchedules).where(eq(emsSchedules.id, id)).limit(1)
       : await db.select({ orgId: emsPeakShaving.orgId }).from(emsPeakShaving).where(eq(emsPeakShaving.id, id)).limit(1);
-  if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: `${table === "schedules" ? "Schedule" : "Config"} ${id} not found` });
-  assertOrgWrite(user, rows[0].orgId, "Row");
+  if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
+  assertOrgWrite(user, rows[0].orgId, what);
 }
 
 const minutes = z.number().int().min(0).max(1440);
@@ -131,25 +132,25 @@ export const emsRouter = createRouter({
         .orderBy(emsSchedules.id);
     }),
 
-    create: operator.input(scheduleInput).mutation(async ({ input, ctx }) => {
+    create: engineer.input(scheduleInput).mutation(async ({ input, ctx }) => {
       const orgId = await ownerOf(ctx.user, { meterIds: [input.meterId] });
       const res = await getDb().insert(emsSchedules).values({ ...input, createdBy: ctx.user?.id ?? null, orgId }).$returningId();
       return { id: res[0].id };
     }),
 
-    update: operator
+    update: engineer
       .input(z.object({ id: z.number(), patch: scheduleInput.partial().omit({ meterId: true }) }))
       .mutation(async ({ input, ctx }) => {
         await assertRowOrg(ctx.user, "schedules", input.id);
         const db = getDb();
         const res = await db.update(emsSchedules).set(input.patch).where(eq(emsSchedules.id, input.id));
         if ((res[0] as { affectedRows?: number }).affectedRows === 0) {
-          throw new TRPCError({ code: "NOT_FOUND", message: `Schedule ${input.id} not found` });
+          throw new TRPCError({ code: "NOT_FOUND", message: "Schedule not found" });
         }
         return { ok: true };
       }),
 
-    remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+    remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
       await assertRowOrg(ctx.user, "schedules", input.id);
       const db = getDb();
       await db.delete(emsSchedules).where(eq(emsSchedules.id, input.id));
@@ -172,19 +173,19 @@ export const emsRouter = createRouter({
           .orderBy(emsPeakShaving.id);
       }),
 
-    create: operator.input(peakInput).mutation(async ({ input, ctx }) => {
+    create: engineer.input(peakInput).mutation(async ({ input, ctx }) => {
       const orgId = await ownerOf(ctx.user, { meterIds: [input.sourceMeterId, input.bessMeterId], siteId: input.siteId });
       const res = await getDb().insert(emsPeakShaving).values({ ...input, orgId }).$returningId();
       return { id: res[0].id };
     }),
 
-    update: operator
+    update: engineer
       .input(z.object({ id: z.number(), patch: peakInput.partial() }))
       .mutation(async ({ input, ctx }) => {
         await assertRowOrg(ctx.user, "peak", input.id);
         const db = getDb();
         const [row] = await db.select().from(emsPeakShaving).where(eq(emsPeakShaving.id, input.id)).limit(1);
-        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: `Peak-shaving config ${input.id} not found` });
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Peak-shaving rule not found" });
         const { sourceMeterId, bessMeterId, siteId } = { ...row, ...input.patch };
         const moved = input.patch.sourceMeterId !== undefined || input.patch.bessMeterId !== undefined || input.patch.siteId !== undefined;
         const orgId = moved ? await ownerOf(ctx.user, { meterIds: [sourceMeterId, bessMeterId], siteId }) : row.orgId;
@@ -192,7 +193,7 @@ export const emsRouter = createRouter({
         return { ok: true };
       }),
 
-    remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+    remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
       await assertRowOrg(ctx.user, "peak", input.id);
       const db = getDb();
       await db.delete(emsPeakShaving).where(eq(emsPeakShaving.id, input.id));
@@ -215,7 +216,7 @@ export const emsRouter = createRouter({
       return rows.map((r) => ({ ...r.limit, siteName: r.siteName, pccMeterName: r.pccName }));
     }),
 
-    upsert: operator.input(gridLimitInput).mutation(async ({ input, ctx }) => {
+    upsert: engineer.input(gridLimitInput).mutation(async ({ input, ctx }) => {
       const orgId = await ownerOf(ctx.user, { meterIds: [input.pccMeterId], siteId: input.siteId });
       if (input.maxImportKw == null && input.maxExportKw == null) {
         throw new TRPCError({
@@ -237,7 +238,7 @@ export const emsRouter = createRouter({
       return { id: res[0].id };
     }),
 
-    remove: operator.input(z.object({ siteId: z.number() })).mutation(async ({ input, ctx }) => {
+    remove: engineer.input(z.object({ siteId: z.number() })).mutation(async ({ input, ctx }) => {
       assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
       const db = getDb();
       // The assets go with the limit: leaving them behind would make a future
@@ -260,7 +261,7 @@ export const emsRouter = createRouter({
       return rows.map((r) => ({ ...r.asset, meterName: r.meterName, model: r.model, ...abilities(r) }));
     }),
 
-    addAsset: operator.input(assetInput).mutation(async ({ input, ctx }) => {
+    addAsset: engineer.input(assetInput).mutation(async ({ input, ctx }) => {
       await ownerOf(ctx.user, { meterIds: [input.meterId], siteId: input.siteId });
       const db = getDb();
       const dup = await db
@@ -273,7 +274,7 @@ export const emsRouter = createRouter({
       return { id: res[0].id };
     }),
 
-    updateAsset: operator
+    updateAsset: engineer
       .input(z.object({ id: z.number(), patch: assetInput.partial().omit({ siteId: true, meterId: true }) }))
       .mutation(async ({ input, ctx }) => {
         const db = getDb();
@@ -282,20 +283,20 @@ export const emsRouter = createRouter({
           .from(curtailmentAssets)
           .where(eq(curtailmentAssets.id, input.id))
           .limit(1);
-        if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Curtailment asset not found" });
+        if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "This device is not in the curtailment order" });
         assertOrgWrite(ctx.user, await siteOrg(rows[0].siteId), "Site");
         await db.update(curtailmentAssets).set(input.patch).where(eq(curtailmentAssets.id, input.id));
         return { ok: true };
       }),
 
-    removeAsset: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+    removeAsset: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
       const db = getDb();
       const rows = await db
         .select({ siteId: curtailmentAssets.siteId })
         .from(curtailmentAssets)
         .where(eq(curtailmentAssets.id, input.id))
         .limit(1);
-      if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Curtailment asset not found" });
+      if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "This device is not in the curtailment order" });
       assertOrgWrite(ctx.user, await siteOrg(rows[0].siteId), "Site");
       await db.delete(curtailmentAssets).where(eq(curtailmentAssets.id, input.id));
       return { ok: true };
@@ -391,7 +392,7 @@ export const emsRouter = createRouter({
     // The nameplate is a fact about the hardware, not something telemetry can
     // reveal, and every derived figure is a ratio against it — so it is the one
     // input a human must supply.
-    setNameplate: operator
+    setNameplate: engineer
       .input(z.object({ meterId: z.number(), nameplateKwh: z.number().finite().positive().max(100_000).nullable() }))
       .mutation(async ({ ctx, input }) => {
         const org = await meterOrg(input.meterId);
@@ -467,25 +468,21 @@ export const emsRouter = createRouter({
       }));
     }),
 
-    create: operator
+    create: engineer
       .input(
         z.object({
           name: z.string().min(1).max(255),
           siteId: z.number().nullable().optional(),
           currency: z.string().min(1).max(8).default("EUR"),
-          timezone: z.string().min(1).max(64).default("UTC"),
+          timezone: z.string().max(64).refine(isTimeZone, "Unknown time zone").default("UTC"),
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        const siteGiven = input.siteId != null;
-        const siteOrgId = input.siteId != null ? await siteOrg(input.siteId) : null;
-        // undefined = no such site, which assertOrgWrite turns into a 404.
-        if (siteGiven) assertOrgWrite(ctx.user, siteOrgId, "Site");
-        try {
-          new Intl.DateTimeFormat("en-US", { timeZone: input.timezone });
-        } catch {
-          throw new TRPCError({ code: "BAD_REQUEST", message: `Unknown timezone: ${input.timezone}` });
-        }
+        // A site's tariff belongs to the site's org. Stamped from the caller
+        // instead, a superadmin creating one for a customer's site filed it
+        // under their own org, and the optimiser — which only reads the
+        // battery's org and global tariffs — never applied it.
+        const orgId = await orgForNew(ctx.user, { siteId: input.siteId, shared: true });
         const inserted = await getDb()
           .insert(tariffs)
           .values({
@@ -493,17 +490,13 @@ export const emsRouter = createRouter({
             siteId: input.siteId ?? null,
             currency: input.currency,
             timezone: input.timezone,
-            // A site's tariff belongs to the site's org. Stamped from the
-            // caller instead, a superadmin creating one for a customer's site
-            // filed it under their own org, and the optimiser — which only
-            // reads the battery's org and global tariffs — never applied it.
-            orgId: siteGiven ? (siteOrgId ?? null) : stampOrg(ctx.user, null),
+            orgId,
           })
           .$returningId();
         return { id: inserted[0].id };
       }),
 
-    remove: operator.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+    remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
       const db = getDb();
       const rows = await db.select({ orgId: tariffs.orgId }).from(tariffs).where(eq(tariffs.id, input.id)).limit(1);
       if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Tariff not found" });
@@ -514,7 +507,7 @@ export const emsRouter = createRouter({
       return { ok: true };
     }),
 
-    addPeriod: operator
+    addPeriod: engineer
       .input(
         z.object({
           tariffId: z.number(),
@@ -549,7 +542,7 @@ export const emsRouter = createRouter({
         return { id: inserted[0].id };
       }),
 
-    removePeriod: operator.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+    removePeriod: engineer.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
       const db = getDb();
       const rows = await db
         .select({ orgId: tariffs.orgId })
@@ -563,7 +556,7 @@ export const emsRouter = createRouter({
       return { ok: true };
     }),
 
-    importPrices: operator
+    importPrices: engineer
       .input(
         z.object({
           tariffId: z.number(),
@@ -584,7 +577,7 @@ export const emsRouter = createRouter({
 
   // Per-battery economics, and the planner that uses them.
   economics: createRouter({
-    set: operator
+    set: engineer
       .input(
         z.object({
           meterId: z.number(),
@@ -598,7 +591,7 @@ export const emsRouter = createRouter({
       )
       .mutation(async ({ ctx, input }) => {
         if (input.maxSocPct <= input.minSocPct) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "maxSoc must be above minSoc" });
+          throw new TRPCError({ code: "BAD_REQUEST", message: "The highest charge must be above the lowest" });
         }
         const org = await meterOrg(input.meterId);
         assertOrgWrite(ctx.user, org, "Device");

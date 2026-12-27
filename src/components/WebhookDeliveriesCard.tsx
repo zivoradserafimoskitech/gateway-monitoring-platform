@@ -5,6 +5,7 @@
 // only answer available was a line in a server log.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,8 +16,7 @@ import { toast } from "sonner";
 
 export function WebhookDeliveriesCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const isAdmin = me.data?.user?.role === "admin";
+  const { isAdmin } = useAccess();
   const utils = trpc.useUtils();
   const [limit] = useState(50);
   const deliveries = trpc.webhooks.deliveries.useQuery({ limit }, { enabled: isAdmin, refetchInterval: 15_000 });

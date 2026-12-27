@@ -140,7 +140,7 @@ async function sectionsOf(job: DataExport): Promise<Section[]> {
   add("sites", sites, eq(sites.orgId, orgId));
   add("gateways", gateways, eq(gateways.orgId, orgId));
   add("devices", meters, eq(meters.orgId, orgId));
-  add("deviceProfiles", deviceProfiles, inArray(deviceProfiles.model, models));
+  add("deviceProfiles", deviceProfiles, or(eq(deviceProfiles.orgId, orgId), inArray(deviceProfiles.model, models)));
   add("deviceRegistrations", deviceRegistrations, eq(deviceRegistrations.orgId, orgId));
   add("users", users, or(eq(users.orgId, orgId), inArray(users.id, memberIds)), ["id", "email", "name", "role", "disabled", "createdAt"]);
   add("memberships", orgMemberships, eq(orgMemberships.orgId, orgId));

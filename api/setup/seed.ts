@@ -143,7 +143,9 @@ export async function seedAdmin(db: Db, seed: AdminSeed): Promise<AdminSeedResul
       .values({
         email,
         name: seed.name,
-        passwordHash: hashPassword(seed.password ?? generatedPassword!),
+        passwordHash: await hashPassword(seed.password ?? generatedPassword!),
+        // It is printed, so it stays in a terminal and in the container's log.
+        mustChangePassword: generatedPassword !== undefined,
         role: "admin",
         isSuperadmin: true,
         orgId,
@@ -163,7 +165,7 @@ export async function hasPlatformAdmin(db: Db): Promise<boolean> {
   const rows = await db
     .select({ id: users.id })
     .from(users)
-    .where(and(eq(users.isSuperadmin, true), eq(users.disabled, 0), eq(users.role, "admin")))
+    .where(and(eq(users.isSuperadmin, true), eq(users.disabled, 0)))
     .limit(1);
   return rows.length > 0;
 }

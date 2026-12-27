@@ -115,6 +115,9 @@ that change behaviour most:
 | `API_TOKEN` | Bearer guard on `/api/trpc/*`. |
 | `CONTROL_TELEMETRY_MAX_AGE_MS` | Safety. Maximum age of a telemetry sample that may inform a control decision (default 120000). |
 | `MFA_ENCRYPTION_KEY` | 32 bytes of hex. Encrypts TOTP secrets at rest. |
+| `MFA_REQUIRED=true` | Everybody signs in with a second factor. An organization can also decide so for itself. |
+| `PUBLIC_URL` | The address browsers use. Without it no invitation or forgotten-password mail is sent. |
+| `TRUSTED_PROXY_HOPS` | Reverse proxies in front of the app (default 1). Too high, and a caller can choose the address the audit log and the sign-in limits see. |
 | `SENTRY_DSN` | Background-task failure alerts. Unset means nobody is alerted. |
 | `WEBHOOK_ALLOW_PRIVATE` | Permits webhook channels to reach private addresses. Off by default. |
 
@@ -152,12 +155,15 @@ high or critical advisory.
   `VITE_API_TOKEN` (frontend — **DEPRECATED**, will be removed in v11; use
   session login instead), `MQTT_USERNAME`/`MQTT_PASSWORD` (broker auth),
   `MQTT_BIND_HOST`, `MQTT_AUTO_PROVISION=0` (disable zero-touch onboarding).
-- **MFA (audit #23):** per-user opt-in TOTP (RFC 6238, otplib) with 8
-  single-use backup codes. TOTP secrets are AES-256-GCM encrypted at rest —
-  set `MFA_ENCRYPTION_KEY` (64 hex chars / 32 bytes, e.g.
-  `openssl rand -hex 32`). Fallback: a key is derived from `SESSION_SECRET`;
-  if neither is set, MFA procedures return "MFA not configured on server" and
-  logins fall back to password-only.
+- **Second factor:** TOTP (RFC 6238) with 8 single-use backup codes, chosen by
+  each person, or asked of everybody by the organization or by `MFA_REQUIRED`.
+  TOTP secrets are AES-256-GCM encrypted at rest — set `MFA_ENCRYPTION_KEY`
+  (64 hex chars / 32 bytes, e.g. `openssl rand -hex 32`). Fallback: a key is
+  derived from `SESSION_SECRET`; with neither, nobody can turn it on.
+- **Roles:** `viewer` looks, `operator` handles alarms and gives commands,
+  `engineer` also sets up sites, devices, limits and schedules, `admin` also
+  decides about people, keys and the record. They are per organization
+  (`contracts/roles.ts`).
 - **Day/timezone policy (v5 #8):** all server-side "day" bucketing is UTC
   (epoch-based); the browser renders in its local tz. One conversion point.
 - **Error reporting (audit wave 4):** set `SENTRY_DSN` to push background-task

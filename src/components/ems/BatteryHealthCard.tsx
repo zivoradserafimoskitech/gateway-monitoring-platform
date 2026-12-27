@@ -25,7 +25,7 @@ import { toast } from "sonner";
 
 export function BatteryHealthCard() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const batteries = trpc.ems.batteries.useQuery();
   const [draft, setDraft] = useState<Record<number, string>>({});
@@ -83,11 +83,11 @@ export function BatteryHealthCard() {
                         <Input
                           className="h-8 w-24"
                           value={raw}
-                          disabled={!canWrite}
+                          disabled={!canConfigure}
                           placeholder={t.soh.noNameplate}
                           onChange={(e) => setDraft((d) => ({ ...d, [meterId]: e.target.value }))}
                         />
-                        {canWrite && (
+                        {canConfigure && (
                           <Button
                             size="sm"
                             variant="outline"

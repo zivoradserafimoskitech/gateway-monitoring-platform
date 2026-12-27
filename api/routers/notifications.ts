@@ -8,7 +8,8 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { desc, eq, isNull, or, type Column, type SQL } from "drizzle-orm";
-import { createRouter, authed, operator } from "../middleware";
+import { isTimeZone } from "@contracts/tz";
+import { authed, createRouter, engineer, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import {
   alarmNotifications,
@@ -21,20 +22,19 @@ import {
 } from "@db/schema";
 import { invalidateMaintenanceCache, parseTelegramTarget } from "../alarms/notify";
 import { parseEgressUrl, BlockedEgressError } from "../lib/egress";
-import { isSuper, stampOrg, assertRowOrg, meterOrg, siteOrg, assertOrgWrite } from "../lib/org-scope";
-import type { User } from "@db/schema";
+import { isSuper, stampOrg, assertRowOrg, meterOrg, siteOrg, assertOrgWrite, type Caller } from "../lib/org-scope";
 
 // Validate a channel target for its transport. Throws a tRPC BAD_REQUEST with
 // an actionable message rather than a bare zod error.
 function validateTarget(type: "webhook" | "telegram" | "email", target: string): void {
   if (target.length > 1000) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Target is too long (max 1000 characters)" });
+    throw new TRPCError({ code: "BAD_REQUEST", message: "The address is too long (1000 characters at most)" });
   }
   if (type === "webhook") {
     try {
       parseEgressUrl(target);
     } catch (e) {
-      const msg = e instanceof BlockedEgressError ? e.message : "Target must be a valid URL";
+      const msg = e instanceof BlockedEgressError ? e.message : "Give the full address, starting with https://";
       throw new TRPCError({ code: "BAD_REQUEST", message: msg });
     }
     return;
@@ -46,29 +46,29 @@ function validateTarget(type: "webhook" | "telegram" | "email", target: string):
       throw new TRPCError({
         code: "BAD_REQUEST",
         message:
-          "Telegram target must be <botToken>:<chatId>, e.g. 123456789:AA...xyz:-1001234567890",
+          "For Telegram, give <bot token>:<chat id>, like 123456789:AA…xyz:-1001234567890",
       });
     }
     return;
   }
   if (!z.string().email().safeParse(target).success) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: "Email target must be a valid address" });
+    throw new TRPCError({ code: "BAD_REQUEST", message: "This is not an email address" });
   }
 }
 
 // Rows visible to the caller: own org plus global (NULL) rows.
-function visibleOrg(user: User | null, column: Column): SQL | undefined {
+function visibleOrg(user: Caller | null, column: Column): SQL | undefined {
   if (isSuper(user)) return undefined;
   return or(eq(column, user!.orgId ?? -1), isNull(column));
 }
 
 // Only a superadmin may create or modify a global (NULL-org) row.
-function assertMayWrite(user: User | null, rowOrgId: number | null, what: string): void {
+function assertMayWrite(user: Caller | null, rowOrgId: number | null, what: string): void {
   if (isSuper(user)) return;
   if (rowOrgId === null) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: `${what} is global and can only be changed by a superadmin`,
+      message: `${what} applies to every organization: only a platform administrator can change it`,
     });
   }
   assertRowOrg(user, rowOrgId, what);
@@ -83,7 +83,7 @@ export const notificationsRouter = createRouter({
       .orderBy(desc(notificationChannels.createdAt), desc(notificationChannels.id));
   }),
 
-  createChannel: operator
+  createChannel: engineer
     .input(
       z.object({
         name: z.string().min(1).max(255),
@@ -98,7 +98,7 @@ export const notificationsRouter = createRouter({
       validateTarget(input.type, input.target);
       const orgId = stampOrg(ctx.user, input.orgId);
       if (orgId === null && !isSuper(ctx.user)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Only a superadmin may create a global channel" });
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only a platform administrator can create a channel for every organization" });
       }
       const inserted = await getDb()
         .insert(notificationChannels)
@@ -113,7 +113,7 @@ export const notificationsRouter = createRouter({
       return { id: inserted[0].id };
     }),
 
-  toggleChannel: operator
+  toggleChannel: engineer
     .input(z.object({ id: z.number(), enabled: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
@@ -131,7 +131,7 @@ export const notificationsRouter = createRouter({
       return { ok: true };
     }),
 
-  removeChannel: operator.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+  removeChannel: engineer.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
     const db = getDb();
     const rows = await db
       .select({ orgId: notificationChannels.orgId })
@@ -178,7 +178,7 @@ export const notificationsRouter = createRouter({
     )
     .mutation(async ({ ctx, input }) => {
       if (input.endsAt <= input.startsAt) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "endsAt must be after startsAt" });
+        throw new TRPCError({ code: "BAD_REQUEST", message: "The end must be after the beginning" });
       }
       // A window scoped to a site must be a site the caller can administer.
       if (input.siteId != null) {
@@ -228,7 +228,7 @@ export const notificationsRouter = createRouter({
     )
     .mutation(async ({ ctx, input }) => {
       if (input.endsAt <= input.startsAt) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "endsAt must be after startsAt" });
+        throw new TRPCError({ code: "BAD_REQUEST", message: "The end must be after the beginning" });
       }
       // Silencing something requires the right to administer it — otherwise a
       // tenant could mute another tenant's devices by guessing ids.
@@ -286,7 +286,7 @@ export const notificationsRouter = createRouter({
     return rows.map((r) => ({ ...r.shift, channelName: r.channelName }));
   }),
 
-  createShift: operator
+  createShift: engineer
     .input(
       z.object({
         channelId: z.number().int().positive(),
@@ -295,7 +295,7 @@ export const notificationsRouter = createRouter({
         startMin: z.number().int().min(0).max(1439).default(0),
         // Equal start and end means all day; end < start wraps past midnight.
         endMin: z.number().int().min(0).max(1439).default(0),
-        timezone: z.string().min(1).max(64).default("UTC"),
+        timezone: z.string().max(64).refine(isTimeZone, "Unknown time zone").default("UTC"),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -304,11 +304,6 @@ export const notificationsRouter = createRouter({
           code: "BAD_REQUEST",
           message: "A shift on no day of the week would never be on duty",
         });
-      }
-      try {
-        new Intl.DateTimeFormat("en-US", { timeZone: input.timezone });
-      } catch {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `Unknown timezone: ${input.timezone}` });
       }
       const db = getDb();
       const ch = await db
@@ -332,7 +327,7 @@ export const notificationsRouter = createRouter({
       return { id: inserted[0].id };
     }),
 
-  toggleShift: operator
+  toggleShift: engineer
     .input(z.object({ id: z.number(), enabled: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
       const db = getDb();
@@ -347,7 +342,7 @@ export const notificationsRouter = createRouter({
       return { ok: true };
     }),
 
-  removeShift: operator.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+  removeShift: engineer.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
     const db = getDb();
     const rows = await db
       .select({ orgId: onCallShifts.orgId })

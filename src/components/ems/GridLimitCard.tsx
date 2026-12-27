@@ -21,7 +21,7 @@ import { toast } from "sonner";
 export function GridLimitCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
 
   const sites = trpc.sites.list.useQuery();
   const meters = trpc.meters.list.useQuery();
@@ -146,7 +146,7 @@ export function GridLimitCard() {
               <div className="flex items-end">
                 <Button
                   className="w-full"
-                  disabled={!canWrite || !pccMeterId || (!maxImportKw && !maxExportKw) || upsert.isPending}
+                  disabled={!canConfigure || !pccMeterId || (!maxImportKw && !maxExportKw) || upsert.isPending}
                   onClick={() =>
                     upsert.mutate({
                       siteId: selectedSite,
@@ -171,7 +171,7 @@ export function GridLimitCard() {
             <div className="space-y-2">
               <h3 className="text-sm font-medium">{t.grid.order}</h3>
               <p className="text-xs text-muted-foreground">{t.grid.orderHint}</p>
-              {canWrite && (
+              {canConfigure && (
                 <div className="grid gap-2 sm:grid-cols-4">
                   <Select value={assetMeterId} onValueChange={setAssetMeterId}>
                     <SelectTrigger>
@@ -220,7 +220,7 @@ export function GridLimitCard() {
                     <TableHead>{t.common.name}</TableHead>
                     <TableHead>{t.common.model}</TableHead>
                     <TableHead className="text-right">{t.grid.ratedKw}</TableHead>
-                    {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+                    {canConfigure && <TableHead className="text-right">{t.common.actions}</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -237,7 +237,7 @@ export function GridLimitCard() {
                       </TableCell>
                       <TableCell className="text-sm text-muted-foreground">{a.model}</TableCell>
                       <TableCell className="text-right">{a.ratedKw}</TableCell>
-                      {canWrite && (
+                      {canConfigure && (
                         <TableCell className="text-right">
                           <ConfirmButton
                             title={`${t.grid.removeAsset}: ${a.meterName ?? a.meterId}`}
@@ -250,7 +250,7 @@ export function GridLimitCard() {
                   ))}
                   {(assets.data ?? []).length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={canWrite ? 5 : 4} className="text-sm text-muted-foreground">
+                      <TableCell colSpan={canConfigure ? 5 : 4} className="text-sm text-muted-foreground">
                         {t.grid.noAssets}
                       </TableCell>
                     </TableRow>

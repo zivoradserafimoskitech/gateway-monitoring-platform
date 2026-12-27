@@ -28,7 +28,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
   let battery: SimDevice;
 
   /** One tenant with a site, a gateway and a battery on it. */
-  type Side = { org: number; site: number; gateway: Gateway; bess: Meter; grid: Meter; operator: User };
+  type Side = { org: number; site: number; gateway: Gateway; bess: Meter; grid: Meter; engineer: User };
   const side = async (): Promise<Side> => {
     const org = await addOrg(db);
     const site = await addSite(db, "Europe/Skopje", org);
@@ -39,7 +39,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
       gateway,
       bess: await addMeter(db, gateway, "SIM-BESS", { host: "127.0.0.1", port: server.port, unitId: 1 }),
       grid: await addMeter(db, gateway, "SIM-METER"),
-      operator: await addUser(db, org, "operator"),
+      engineer: await addUser(db, org, "engineer"),
     };
   };
   const refsOf = (s: Side, meter = s.bess): Refs => ({ meter: meter.id, gateway: s.gateway.id, site: s.site, org: s.org });
@@ -91,7 +91,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
       { ...silence, scope: "meter", refId: s.grid.id },
     ]);
 
-    await (await as(s.operator)).meters.remove({ id: s.bess.id });
+    await (await as(s.engineer)).meters.remove({ id: s.bess.id });
     expect(await referencesTo(db, { meter: s.bess.id })).toEqual({ "commands.meter_id": 1 });
     expect(await referencesTo(db, { meter: s.grid.id })).toEqual(other);
     expect((await db.select().from(alarmSuppressions)).map((r) => [r.scope, r.refId])).toEqual([["meter", s.grid.id]]);
@@ -107,7 +107,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
     await db.insert(deviceRegistrations).values({ uid: s.gateway.uid, orgId: s.org, gatewayId: s.gateway.id, claimedAt: new Date() });
     // Rows that belong to the gateway alone, like the alarm that it is silent.
     await fillEveryTable(db, { ...refsOf(s), meter: 999_999 }, [...OWN, "device_registrations"]);
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     expect(await op.gateways.remove({ id: s.gateway.id })).toEqual({ ok: true, removedMeters: 2 });
     expect(await referencesTo(db, { gateway: s.gateway.id })).toEqual({ "commands.gateway_id": 1 });
     expect(await referencesTo(db, { meter: s.bess.id })).toEqual({});
@@ -118,7 +118,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("what other devices depend on is refused, with the reason", async () => {
     const s = await side();
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     await db.insert(emsPeakShaving).values(peak(s));
     await db.insert(gridLimits).values({ siteId: s.site, pccMeterId: s.grid.id, maxExportKw: 10, orgId: s.org });
     await expect(op.meters.remove({ id: s.grid.id })).rejects.toThrow(
@@ -135,8 +135,8 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("a running battery is stopped first, and one that does not confirm is not deleted by accident", async () => {
     const s = await side();
-    const op = await as(s.operator);
-    await execute.executeAndLog(s.bess, "chargeDischargePowerKw", 40, s.operator.id);
+    const op = await as(s.engineer);
+    await execute.executeAndLog(s.bess, "chargeDischargePowerKw", 40, s.engineer.id);
     expect(battery.registers.get(50)).toBe(40);
     await server.close();
     await expect(op.meters.remove({ id: s.bess.id })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
@@ -153,7 +153,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
     // Gone from the wall as well: then a person says so.
     const t = await side();
-    const run = await as(t.operator);
+    const run = await as(t.engineer);
     await execute.executeAndLog(t.bess, "chargeDischargePowerKw", -20, null);
     await db.update(meters).set({ port: 1 }).where(eq(meters.id, t.bess.id));
     await expect(run.gateways.remove({ id: t.gateway.id })).rejects.toThrow("can no longer be stopped");
@@ -163,7 +163,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("a battery nobody commanded is left alone, and an emergency stop is not lifted by deleting", async () => {
     const s = await side();
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     battery.registers.set(50, 33); // somebody else's setpoint
     await op.control.setLock({ meterId: s.bess.id, locked: true, reason: "smoke" });
     expect(battery.registers.get(50)).toBe(0);
@@ -176,7 +176,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("an emergency stop pressed during a deletion stays", async () => {
     const s = await side();
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     await execute.executeAndLog(s.bess, "chargeDischargePowerKw", 15, null);
     battery.silent = true;
     battery.onWrite = () => undefined;
@@ -189,7 +189,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("only by its own organisation", async () => {
     const [s, t] = [await side(), await side()];
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     await expect(op.meters.remove({ id: t.bess.id })).rejects.toThrow("another organization");
     await expect(op.gateways.remove({ id: t.gateway.id })).rejects.toThrow("another organization");
     await expect(op.sites.remove({ id: t.site })).rejects.toThrow("another organization");
@@ -202,7 +202,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
 
   it("a site leaves its hardware behind, but nothing that would now mean every site", async () => {
     const s = await side();
-    const op = await as(s.operator);
+    const op = await as(s.engineer);
     await fillEveryTable(db, { ...refsOf(s), meter: s.grid.id }, OWN);
     const [plan] = await db.insert(emsSchedules).values({
       meterId: s.bess.id, name: "evening", dayOfWeekMask: 127, startMin: 1080, endMin: 1320, mode: "discharge", orgId: s.org,
@@ -264,7 +264,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
     const key = await addApiKey(db, s.org, ["read"]);
     await db.insert(notificationChannels).values({ name: "tg", type: "telegram", target: "SECRET-1:chat", orgId: s.org });
     await db.insert(webhookSubscriptions).values({ name: "erp", url: "https://erp.invalid/SECRET-2", secret: "SECRET-3", events: [], orgId: s.org });
-    await db.update(users).set({ passwordHash: "SECRET-4", totpSecretEnc: "SECRET-5" }).where(eq(users.id, s.operator.id));
+    await db.update(users).set({ passwordHash: "SECRET-4", totpSecretEnc: "SECRET-5" }).where(eq(users.id, s.engineer.id));
     const admin = await as(await addUser(db, s.org, "admin"));
     const range = { rangeFrom: new Date(Date.now() - 3_600_000), rangeTo: new Date(Date.now() + 60_000) };
     const { id } = await admin.orgs.requestExport({ includeTelemetry: true, ...range });
@@ -288,6 +288,8 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
     // Nothing of anybody else, and nothing that opens a door.
     const rows = lines.filter((l) => !Object.keys(l).some((k) => k.startsWith("_")));
     expect(rows.filter((r) => r.orgId === t.org || r.meterId === t.bess.id)).toEqual([]);
+    // A profile of its own, also when no device uses it (yet).
+    expect(rows.filter((r) => "registerMap" in r && r.orgId === s.org)).toHaveLength(1);
     expect(text).not.toContain("SECRET-");
     expect(text).not.toContain(key);
     const [{ keyHash }] = await db.select().from((await import("@db/schema")).apiKeys);

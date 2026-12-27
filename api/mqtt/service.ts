@@ -8,12 +8,13 @@
 // Routing: every uplink message is matched to a gateway by the UID segment of its
 // topic (auto-provisions unknown gateways), then decoded as G30 JSON or C30 raw
 // Modbus RTU depending on the gateway's transport.
+import { TRPCError } from "@trpc/server";
 import mqtt, { type MqttClient } from "mqtt";
 import { eq } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { gateways, meters, alarmRules, commands, deviceRegistrations } from "@db/schema";
 import type { Gateway } from "@db/schema";
-import { defaultTopicPrefix, defaultTransport, downlinkTopic } from "@contracts/topics";
+import { defaultTopicPrefix, defaultTransport, downlinkTopic, isReservedUid } from "@contracts/topics";
 import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache } from "./handlers";
 import { buildReadRequest } from "../modbus";
 import { ended, enqueue, pump } from "./c30-bus";
@@ -70,6 +71,7 @@ export function evictGatewayCache(uid?: string): void {
 const deniedUids = new Set<string>();
 
 async function ensureGateway(uid: string, topic: string): Promise<Gateway | null> {
+  if (isReservedUid(uid)) return null;
   const existing = await findGatewayByUid(uid);
   if (existing) return existing;
 
@@ -406,13 +408,13 @@ export async function publishOtaCmd(gateway: Gateway, frame: Record<string, unkn
 /** Read a device now and wait for the result. */
 export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ parts: number; answered: number }> {
   if (gateway.transport !== "transparent") {
-    throw new Error("On-demand reads are only available for C30 transparent gateways; G30 pushes JSON at its configured reporting interval.");
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Only devices behind a C30 can be read on demand: a G30 sends at the interval set in it" });
   }
   const db = getDb();
   const [meter] = await db.select().from(meters).where(eq(meters.id, meterId)).limit(1);
-  if (!meter || meter.gatewayId !== gateway.id) throw new Error("Meter not found on this gateway");
+  if (!meter || meter.gatewayId !== gateway.id) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
   const requests = await readRequests(meter, "read");
-  if (requests.length === 0) throw new Error(`Register map for model ${meter.model} has no readable block`);
+  if (requests.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: `The profile "${meter.model}" has nothing to read` });
 
   // One row per request, so that the gateway's command list shows how each ended.
   const topic = downlinkTopic(gateway.uid);
@@ -437,6 +439,9 @@ export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ 
   await pump(gateway.id);
   const rows = await ended(ids);
   const answered = rows.filter((r) => r.status === "done").length;
-  if (answered === 0) throw new Error(rows.find((r) => r.error)?.error ?? "no answer from the device");
+  if (answered === 0) {
+    const why = rows.find((r) => r.error)?.error;
+    throw new TRPCError({ code: "UNPROCESSABLE_CONTENT", message: why ? `The device could not be read: ${why}` : "The device did not answer" });
+  }
   return { parts: ids.length, answered };
 }

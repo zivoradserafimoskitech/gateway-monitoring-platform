@@ -35,7 +35,7 @@ function toDate(v: string): Date | null {
 export function AlarmSuppressionCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const { canWrite } = useAccess();
+  const { canOperate } = useAccess();
 
   const rows = trpc.notifications.suppressions.useQuery();
   const rules = trpc.alarms.listRules.useQuery();
@@ -101,7 +101,7 @@ export function AlarmSuppressionCard() {
         <CardDescription>{t.notif.suppHint}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {canWrite && (
+        {canOperate && (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="space-y-1.5">
               <Label>{t.notif.suppScope}</Label>
@@ -192,7 +192,7 @@ export function AlarmSuppressionCard() {
               <TableHead>{t.notif.maintEnd}</TableHead>
               <TableHead>{t.notif.suppReason}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+              {canOperate && <TableHead className="text-right">{t.common.actions}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -219,7 +219,7 @@ export function AlarmSuppressionCard() {
                       {state}
                     </span>
                   </TableCell>
-                  {canWrite && (
+                  {canOperate && (
                     <TableCell className="text-right">
                       <ConfirmButton
                         title={t.notif.suppRemoveTitle}
@@ -233,7 +233,7 @@ export function AlarmSuppressionCard() {
             })}
             {(rows.data ?? []).length === 0 && (
               <TableRow>
-                <TableCell colSpan={canWrite ? 7 : 6} className="text-sm text-muted-foreground">
+                <TableCell colSpan={canOperate ? 7 : 6} className="text-sm text-muted-foreground">
                   {t.notif.suppEmpty}
                 </TableCell>
               </TableRow>

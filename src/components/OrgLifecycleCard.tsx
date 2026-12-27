@@ -12,6 +12,7 @@
 // why the row keeps showing the date and the cancel button until then.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -23,8 +24,7 @@ import { toast } from "sonner";
 
 export function OrgLifecycleCard() {
   const { t } = useI18n();
-  const me = trpc.auth.me.useQuery();
-  const isSuper = me.data?.user?.isSuperadmin === true;
+  const { wholePlatform: isSuper } = useAccess();
   const utils = trpc.useUtils();
   const orgs = trpc.orgs.list.useQuery(undefined, { enabled: isSuper });
 

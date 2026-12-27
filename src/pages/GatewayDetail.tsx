@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router";
-import { trpc } from "@/providers/trpc";
+import { serverFailed, trpc } from "@/providers/trpc";
 import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
 import { isStillRunning } from "@/lib/errors";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -34,11 +35,13 @@ import {
 import { Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { DeviceManagementCard } from "@/components/DeviceManagementCard";
+import NotFound from "./NotFound";
 
 export default function GatewayDetail() {
   const { id } = useParams<{ id: string }>();
   const gatewayId = Number(id);
   const { t } = useI18n();
+  const { canConfigure, canOperate } = useAccess();
   const utils = trpc.useUtils();
   const detail = trpc.gateways.get.useQuery({ id: gatewayId }, { refetchInterval: 5000 });
   const [open, setOpen] = useState(false);
@@ -90,22 +93,27 @@ export default function GatewayDetail() {
   });
   const c30Stats = c30Query.data ?? null;
 
+  if (!gw && detail.error && !serverFailed(detail.error)) {
+    return <NotFound hint={t.common.goneHint} back={{ to: "/gateways", label: t.nav.gateways }} />;
+  }
   if (!gw) return <p className="text-sm text-muted-foreground">{t.common.loading}</p>;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="flex items-center gap-3 text-2xl font-bold tracking-tight">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xl font-bold tracking-tight">
             {gw.name} <StatusBadge status={gw.status} />
           </h1>
           <p className="text-sm text-muted-foreground">
             {gw.model} · {t.gateways.uid}: <span className="font-mono">{gw.uid}</span>
           </p>
         </div>
-        <Button onClick={() => setOpen(true)} className="gap-2">
-          <Plus className="h-4 w-4" /> {t.meters.addMeter}
-        </Button>
+        {canConfigure ? (
+          <Button onClick={() => setOpen(true)} className="gap-2">
+            <Plus className="h-4 w-4" /> {t.meters.addMeter}
+          </Button>
+        ) : null}
       </div>
 
       <div className="grid gap-4 md:grid-cols-3">
@@ -193,7 +201,7 @@ export default function GatewayDetail() {
                   <TableCell className="text-xs">{m.lastSeenAt ? fmtTime(m.lastSeenAt) : t.common.never}</TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
-                      {gw.transport === "transparent" && (
+                      {gw.transport === "transparent" && canOperate && (
                         <Button
                           variant="ghost"
                           size="icon"
@@ -204,13 +212,15 @@ export default function GatewayDetail() {
                           <RefreshCw className="h-4 w-4 text-muted-foreground" />
                         </Button>
                       )}
-                      <ConfirmButton
-                        title={`${t.common.delete}: ${m.name}`}
-                        description={t.meters.deleteHint}
-                        disabled={removeMeter.isPending}
-                        pending={removeMeter.isPending && removeMeter.variables?.id === m.id}
-                        onConfirm={() => removeMeter.mutate({ id: m.id })}
-                      />
+                      {canConfigure ? (
+                        <ConfirmButton
+                          title={`${t.common.delete}: ${m.name}`}
+                          description={t.meters.deleteHint}
+                          disabled={removeMeter.isPending}
+                          pending={removeMeter.isPending && removeMeter.variables?.id === m.id}
+                          onConfirm={() => removeMeter.mutate({ id: m.id })}
+                        />
+                      ) : null}
                     </div>
                   </TableCell>
                 </TableRow>

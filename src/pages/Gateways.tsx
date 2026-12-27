@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,6 +39,7 @@ import { toast } from "sonner";
 
 export default function Gateways() {
   const { t } = useI18n();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const gateways = trpc.gateways.list.useQuery(undefined, { refetchInterval: 5000 });
   // §8: click-to-sort. "Which gateway has been quiet longest" was previously a
@@ -94,9 +96,11 @@ export default function Gateways() {
           <h1 className="text-2xl font-bold tracking-tight">{t.gateways.title}</h1>
           <p className="text-sm text-muted-foreground">{t.gateways.subtitle}</p>
         </div>
-        <Button onClick={() => setOpen(true)} className="gap-2">
-          <Plus className="h-4 w-4" /> {t.gateways.addGateway}
-        </Button>
+        {canConfigure ? (
+          <Button onClick={() => setOpen(true)} className="gap-2">
+            <Plus className="h-4 w-4" /> {t.gateways.addGateway}
+          </Button>
+        ) : null}
       </div>
 
       <Card>
@@ -112,7 +116,7 @@ export default function Gateways() {
                 <SortHeader column="site" sort={sort} onToggle={toggle}>{t.common.site}</SortHeader>
                 <SortHeader column="meters" sort={sort} onToggle={toggle}>{t.gateways.meters}</SortHeader>
                 <SortHeader column="lastSeen" sort={sort} onToggle={toggle}>{t.common.lastSeen}</SortHeader>
-                <TableHead className="text-right">{t.common.actions}</TableHead>
+                {canConfigure ? <TableHead className="text-right">{t.common.actions}</TableHead> : null}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -134,30 +138,32 @@ export default function Gateways() {
                   <TableCell>{g.siteName ?? "—"}</TableCell>
                   <TableCell>{g.meterCount}</TableCell>
                   <TableCell className="text-xs">{g.lastSeenAt ? fmtTime(g.lastSeenAt) : t.common.never}</TableCell>
-                  <TableCell className="space-x-1 text-right whitespace-nowrap">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t.common.edit}
-                      onClick={() =>
-                        setEdit({
-                          id: g.id,
-                          name: g.name,
-                          siteId: g.siteId ? String(g.siteId) : "none",
-                          topicPrefix: g.topicPrefix ?? "",
-                        })
-                      }
-                    >
-                      <Pencil className="h-4 w-4 text-muted-foreground" />
-                    </Button>
-                    <ConfirmButton
-                      title={`${t.common.delete}: ${g.name}`}
-                      disabled={remove.isPending}
-                      pending={remove.isPending && remove.variables?.id === g.id}
-                      description={t.gateways.deleteHint}
-                      onConfirm={() => remove.mutate({ id: g.id })}
-                    />
-                  </TableCell>
+                  {canConfigure ? (
+                    <TableCell className="space-x-1 text-right whitespace-nowrap">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label={`${t.common.edit}: ${g.name}`}
+                        onClick={() =>
+                          setEdit({
+                            id: g.id,
+                            name: g.name,
+                            siteId: g.siteId ? String(g.siteId) : "none",
+                            topicPrefix: g.topicPrefix ?? "",
+                          })
+                        }
+                      >
+                        <Pencil className="h-4 w-4 text-muted-foreground" />
+                      </Button>
+                      <ConfirmButton
+                        title={`${t.common.delete}: ${g.name}`}
+                        disabled={remove.isPending}
+                        pending={remove.isPending && remove.variables?.id === g.id}
+                        description={t.gateways.deleteHint}
+                        onConfirm={() => remove.mutate({ id: g.id })}
+                      />
+                    </TableCell>
+                  ) : null}
                 </TableRow>
               ))}
               {rows.length === 0 && (
@@ -340,6 +346,7 @@ const TIMEZONES = [
 
 function SiteManager() {
   const { t } = useI18n();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const sites = trpc.sites.list.useQuery();
   const [name, setName] = useState("");
@@ -377,7 +384,7 @@ function SiteManager() {
   });
   return (
     <div className="space-y-3">
-      <div className="flex gap-2">
+      <div className={canConfigure ? "flex flex-wrap gap-2" : "hidden"}>
         <Input
           value={name}
           onChange={(e) => setName(e.target.value)}
@@ -417,26 +424,30 @@ function SiteManager() {
             >
               <Network className="h-3 w-3" /> {t.diagram.openDiagram}
             </Link>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6"
-              aria-label={t.common.edit}
-              onClick={() =>
-                setEdit({ id: s.id, name: s.name, address: s.address ?? "", timezone: s.timezone || "UTC" })
-              }
-            >
-              <Pencil className="h-3 w-3 text-muted-foreground" />
-            </Button>
-            <ConfirmButton
-              title={`${t.settings.removeSite}: ${s.name}`}
-              description={t.settings.removeSiteHint}
-              onConfirm={() => removeSite.mutate({ id: s.id })}
-            >
-              <Button variant="ghost" size="icon" className="h-6 w-6" aria-label={t.common.delete}>
-                <Trash2 className="h-3 w-3 text-red-500" />
-              </Button>
-            </ConfirmButton>
+            {canConfigure ? (
+              <>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-6 w-6"
+                  aria-label={`${t.common.edit}: ${s.name}`}
+                  onClick={() =>
+                    setEdit({ id: s.id, name: s.name, address: s.address ?? "", timezone: s.timezone || "UTC" })
+                  }
+                >
+                  <Pencil className="h-3 w-3 text-muted-foreground" />
+                </Button>
+                <ConfirmButton
+                  title={`${t.settings.removeSite}: ${s.name}`}
+                  description={t.settings.removeSiteHint}
+                  onConfirm={() => removeSite.mutate({ id: s.id })}
+                >
+                  <Button variant="ghost" size="icon" className="h-6 w-6" aria-label={`${t.common.delete}: ${s.name}`}>
+                    <Trash2 className="h-3 w-3 text-red-500" />
+                  </Button>
+                </ConfirmButton>
+              </>
+            ) : null}
           </li>
         ))}
         {(sites.data ?? []).length === 0 && <li className="text-sm text-muted-foreground">{t.common.noData}</li>}

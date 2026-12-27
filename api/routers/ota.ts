@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { desc, eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { createRouter, authed, operator } from "../middleware";
+import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
 import {
   firmwareReleases,
@@ -29,7 +29,7 @@ export const otaRouter = createRouter({
       .limit(100);
   }),
 
-  create: operator
+  create: engineer
     .input(
       z.object({
         gatewayId: z.number(),
@@ -40,12 +40,12 @@ export const otaRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const gw = await db.select({ id: gateways.id, orgId: gateways.orgId }).from(gateways).where(eq(gateways.id, input.gatewayId)).limit(1);
-      if (!gw[0]) throw new TRPCError({ code: "NOT_FOUND", message: `Gateway ${input.gatewayId} not found` });
+      if (!gw[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Gateway not found" });
       assertOrgWrite(ctx.user, gw[0].orgId, "Gateway"); // v8/D2
       return createOtaJob({ gatewayId: input.gatewayId, type: input.type, payload: input.payload, createdBy: ctx.user?.id ?? null });
     }),
 
-  cancel: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+  cancel: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
     // v8/D2: job rows carry org_id (stamped at creation via the gateway's org).
     const rows = await getDb().select({ orgId: otaJobs.orgId }).from(otaJobs).where(eq(otaJobs.id, input.id)).limit(1);
     if (rows[0]) assertOrgWrite(ctx.user, rows[0].orgId, "Job");
@@ -67,7 +67,7 @@ export const otaRouter = createRouter({
       .orderBy(desc(firmwareReleases.createdAt), desc(firmwareReleases.id));
   }),
 
-  createRelease: operator
+  createRelease: engineer
     .input(
       z.object({
         model: z.string().min(1).max(128),
@@ -84,7 +84,7 @@ export const otaRouter = createRouter({
       } catch (e) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: e instanceof BlockedEgressError ? e.message : "The firmware URL must be a valid URL",
+          message: e instanceof BlockedEgressError ? e.message : "Give the full address, starting with https://",
         });
       }
       const inserted = await getDb()
@@ -131,7 +131,7 @@ export const otaRouter = createRouter({
     return withProgress;
   }),
 
-  createRollout: operator
+  createRollout: engineer
     .input(
       z.object({
         releaseId: z.number(),
@@ -195,7 +195,7 @@ export const otaRouter = createRouter({
       return { id: rolloutId, targets: plan.length, batches: new Set(plan.map((t) => t.batchIndex)).size };
     }),
 
-  setRolloutStatus: operator
+  setRolloutStatus: engineer
     .input(z.object({ id: z.number(), status: z.enum(["running", "paused"]) }))
     .mutation(async ({ ctx, input }) => {
       const db = getDb();

@@ -1,16 +1,15 @@
 import { z } from "zod";
 import { and, eq, desc, isNull, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { createRouter, authed, operator } from "../middleware";
+import { authed, createRouter, engineer, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import { alarms, alarmRules, meters, gateways } from "@db/schema";
 import { invalidateRulesCache } from "../mqtt/handlers";
-import { assertOrgWrite, isSuper, meterOrg, orgWhere, stampOrg } from "../lib/org-scope";
-import type { User } from "@db/schema";
+import { assertOrgWrite, isSuper, meterOrg, orgWhere, stampOrg, type Caller } from "../lib/org-scope";
 
 // v8/D2: the alarms table has no org_id of its own — scope through the
 // meter's org, or the gateway's org for meter-less alarms (e.g. gateway offline).
-function alarmOrgCond(user: User | null) {
+function alarmOrgCond(user: Caller | null) {
   if (isSuper(user)) return undefined;
   const org = user!.orgId ?? -1;
   return or(eq(meters.orgId, org), and(isNull(alarms.meterId), eq(gateways.orgId, org)));
@@ -29,7 +28,7 @@ async function alarmOrg(id: number): Promise<number | null | undefined> {
   return rows[0].meterOrg ?? rows[0].gatewayOrg;
 }
 
-async function assertRuleOrg(user: User | null, id: number): Promise<void> {
+async function assertRuleOrg(user: Caller | null, id: number): Promise<void> {
   const db = getDb();
   const rows = await db.select({ orgId: alarmRules.orgId }).from(alarmRules).where(eq(alarmRules.id, id)).limit(1);
   if (!rows[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Rule not found" });
@@ -110,7 +109,7 @@ export const alarmsRouter = createRouter({
     return rows.map((r) => ({ ...r.rule, meterName: r.meterName }));
   }),
 
-  createRule: operator
+  createRule: engineer
     .input(
       z.object({
         name: z.string().min(1).max(255),
@@ -149,7 +148,7 @@ export const alarmsRouter = createRouter({
       return { ok: true, id: inserted[0].id };
     }),
 
-  toggleRule: operator
+  toggleRule: engineer
     .input(z.object({ id: z.number(), enabled: z.boolean() }))
     .mutation(async ({ input, ctx }) => {
       await assertRuleOrg(ctx.user, input.id);
@@ -159,7 +158,7 @@ export const alarmsRouter = createRouter({
       return { ok: true };
     }),
 
-  deleteRule: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+  deleteRule: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
     await assertRuleOrg(ctx.user, input.id);
     const db = getDb();
     await db.delete(alarmRules).where(eq(alarmRules.id, input.id));

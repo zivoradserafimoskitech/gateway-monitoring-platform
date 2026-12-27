@@ -12,6 +12,7 @@ import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -83,7 +84,7 @@ export function ProfileVerifyWizard({
   const { t } = useI18n();
   const s = t.settings;
   const utils = trpc.useUtils();
-  const { isAdmin } = useAccess();
+  const { canConfigure } = useAccess();
 
   const [open, setOpen] = useState(false);
   const [deviceId, setDeviceId] = useState<number | null>(null);
@@ -121,7 +122,7 @@ export function ProfileVerifyWizard({
   const verifyRead = trpc.profiles.verifyRead.useMutation({
     onSuccess: (res) => {
       setReadRows(res.rows as ReadRow[]);
-      setReadError(res.error ?? null);
+      setReadError(res.error ? inLanguageOfPage(res.error) : null);
       setReadConfirmed(false); // fresh data → confirm again
     },
     onError: (e) => toast.error(e.message),
@@ -147,7 +148,7 @@ export function ProfileVerifyWizard({
     onSuccess: (res) => {
       setRoundTripResults((r) => ({
         ...r,
-        [res.key]: { status: res.status, detail: res.detail, expectedRaw: res.expectedRaw, raw: res.readBack.raw, scaled: res.readBack.value },
+        [res.key]: { status: res.status, detail: inLanguageOfPage(res.detail), expectedRaw: res.expectedRaw, raw: res.readBack.raw, scaled: res.readBack.value },
       }));
       if (res.status === "ok") {
         setRoundTripsOk((ks) => (ks.includes(res.key) ? ks : [...ks, res.key]));
@@ -295,7 +296,7 @@ export function ProfileVerifyWizard({
                         ⚠ {s.commissioningOverride}
                       </span>
                     )}
-                    {isAdmin && needsOverride && (
+                    {canConfigure && needsOverride && (
                       <Button variant="outline" size="sm" disabled={setOverride.isPending} onClick={() => setOverride.mutate({ id, allowUnverifiedControl: true })}>
                         {s.verifyEnableOverride}
                       </Button>
@@ -308,7 +309,7 @@ export function ProfileVerifyWizard({
                     >
                       {running ? s.verifyStopDischarge : s.verifyCommandDischarge}
                     </Button>
-                    {signTest.data && <span className="text-xs text-muted-foreground">{signTest.data.detail}</span>}
+                    {signTest.data && <span className="text-xs text-muted-foreground">{inLanguageOfPage(signTest.data.detail)}</span>}
                   </div>
                 </>
               )}
@@ -410,7 +411,6 @@ export function ProfileVerifyWizard({
         {verificationStatus !== "bench_verified" && (
           <div className={"rounded-md border p-3 space-y-2 " + (completable ? "border-sky-300" : "border-border opacity-60")}>
             <p className="text-sm font-semibold">{s.verifyComplete}</p>
-            {!isAdmin && <p className="text-xs text-amber-600">{s.verifyCompleteAdminHint}</p>}
             <div className="grid gap-2 sm:grid-cols-2">
               <div>
                 <Label>{s.verifyFirmware}</Label>
@@ -427,7 +427,7 @@ export function ProfileVerifyWizard({
             </div>
             <Button
               size="sm"
-              disabled={!completable || !isAdmin || complete.isPending}
+              disabled={!completable || !canConfigure || complete.isPending}
               onClick={() => complete.mutate({ profileId: id, firmwareVersion: firmware, serial, testedNotes })}
             >
               {s.verifyComplete}

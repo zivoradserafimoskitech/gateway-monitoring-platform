@@ -7,6 +7,7 @@
 import { beforeEach, test, vi } from "vitest";
 import assert from "node:assert/strict";
 import { TRPCError } from "@trpc/server";
+import type { Role } from "@contracts/roles";
 import { deviceProfiles, meters } from "@db/schema";
 import { parseProfileCsv } from "../profile-import/csv";
 
@@ -80,11 +81,12 @@ const IMPORT_INPUT = {
   deviceType: "bess" as const,
 };
 
-function caller(role: "admin" | "operator" | "viewer" | null) {
+function caller(role: Role | null) {
   const ctx = {
     req: new Request("http://localhost/api/trpc"),
     resHeaders: new Headers(),
     sessionToken: null,
+    ip: null,
     user:
       role === null
         ? null
@@ -107,11 +109,11 @@ beforeEach(() => {
 
 test("importCsv: missing/blank sourceDocument → BAD_REQUEST, nothing inserted", async () => {
   await assert.rejects(
-    caller("operator").importCsv({ ...IMPORT_INPUT, sourceDocument: "" }),
-    (e: Error) => e instanceof TRPCError && e.code === "BAD_REQUEST" && /sourceDocument is required/.test(e.message),
+    caller("engineer").importCsv({ ...IMPORT_INPUT, sourceDocument: "" }),
+    (e: Error) => e instanceof TRPCError && e.code === "BAD_REQUEST" && /vendor's document/.test(e.message),
   );
   await assert.rejects(
-    caller("operator").importCsv({ ...IMPORT_INPUT, sourceDocument: "   " }),
+    caller("engineer").importCsv({ ...IMPORT_INPUT, sourceDocument: "   " }),
     (e: Error) => e instanceof TRPCError && e.code === "BAD_REQUEST",
   );
   assert.equal(state.inserts.length, 0);
@@ -120,7 +122,7 @@ test("importCsv: missing/blank sourceDocument → BAD_REQUEST, nothing inserted"
 test("importCsv: row-level validation errors reject the WHOLE import with an error list", async () => {
   const badCsv = `${HEADER}\nsoc,13022,3,u16,0.1,%,false,,,x\nsoc2,13022,3,u16,1,,false,,,overlap`;
   await assert.rejects(
-    caller("operator").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
+    caller("engineer").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
     (e: Error) => {
       if (!(e instanceof TRPCError) || e.code !== "BAD_REQUEST") return false;
       const payload = JSON.parse(e.message);
@@ -133,7 +135,7 @@ test("importCsv: row-level validation errors reject the WHOLE import with an err
 test("importCsv: writable row without min/max is rejected with the nameplate message", async () => {
   const badCsv = `${HEADER}\nsp,10,6,i16,0.1,kW,true,,,Power`;
   await assert.rejects(
-    caller("operator").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
+    caller("engineer").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
     (e: Error) => e instanceof TRPCError && /requires BOTH min and max/.test(e.message),
   );
   assert.equal(state.inserts.length, 0);
@@ -141,7 +143,7 @@ test("importCsv: writable row without min/max is rejected with the nameplate mes
 
 test("importCsv: success inserts a DRAFT vendor profile; writable rows land in controllable", async () => {
   // (post-insert re-fetch is served by the fake once the insert lands)
-  const result = await caller("operator").importCsv(IMPORT_INPUT);
+  const result = await caller("engineer").importCsv(IMPORT_INPUT);
   assert.equal(result?.id, 42);
   assert.equal(state.inserts.length, 1);
   const row = state.inserts[0];
@@ -160,7 +162,7 @@ test("importCsv: success inserts a DRAFT vendor profile; writable rows land in c
 test("importCsv: duplicate model → CONFLICT", async () => {
   state.profiles = [{ id: 1, model: IMPORT_INPUT.model }];
   await assert.rejects(
-    caller("operator").importCsv(IMPORT_INPUT),
+    caller("engineer").importCsv(IMPORT_INPUT),
     (e: Error) => e instanceof TRPCError && e.code === "CONFLICT",
   );
   assert.equal(state.inserts.length, 0);
@@ -181,7 +183,7 @@ test("importCsv: viewer is FORBIDDEN; anonymous is UNAUTHORIZED", async () => {
 // ─── previewImport ──────────────────────────────────────────────────────────
 
 test("previewImport: parses, auto-detects mapping, validates — without touching the DB", async () => {
-  const res = await caller("operator").previewImport({ csv: CSV });
+  const res = await caller("engineer").previewImport({ csv: CSV });
   assert.deepEqual(res.errors, []);
   assert.equal(res.rows.length, 2);
   assert.equal(res.rows[0].key, "socPercent");
@@ -192,14 +194,14 @@ test("previewImport: parses, auto-detects mapping, validates — without touchin
 
 test("previewImport: synonym + reordered headers are tolerated; row errors inline", async () => {
   const csv = "Description,Addr,Key,FC,Type,Scale\nBattery SOC,13022,socPercent,3,uint16,0.1\nBad,13022,soc2,3,uint16,0.1";
-  const res = await caller("operator").previewImport({ csv });
+  const res = await caller("engineer").previewImport({ csv });
   assert.equal(res.rows.length, 2);
   assert.ok(res.rows[1].errors.some((m) => /overlapping addresses/.test(m)));
 });
 
 test("previewImport: with deviceId reads live values through the decode path (mocked)", async () => {
   state.live = { ok: true, values: { socPercent: { key: "socPercent", raw: 655, value: 65.5 } }, error: undefined };
-  const res = await caller("operator").previewImport({ csv: CSV, deviceId: 5 });
+  const res = await caller("engineer").previewImport({ csv: CSV, deviceId: 5 });
   assert.equal(state.liveCalls.length, 1);
   assert.equal(state.liveCalls[0].meterId, 5);
   assert.deepEqual(res.rows[0].live, { key: "socPercent", raw: 655, value: 65.5 });
@@ -208,14 +210,14 @@ test("previewImport: with deviceId reads live values through the decode path (mo
 
 test("previewImport: device-level read failure surfaces as liveError, not a thrown error", async () => {
   state.live = { ok: false, values: {}, error: "connect ECONNREFUSED" };
-  const res = await caller("operator").previewImport({ csv: CSV, deviceId: 5 });
+  const res = await caller("engineer").previewImport({ csv: CSV, deviceId: 5 });
   assert.equal(res.liveError, "connect ECONNREFUSED");
 });
 
 test("previewImport: unknown device → NOT_FOUND", async () => {
   state.meters = [];
   await assert.rejects(
-    caller("operator").previewImport({ csv: CSV, deviceId: 999 }),
+    caller("engineer").previewImport({ csv: CSV, deviceId: 999 }),
     (e: Error) => e instanceof TRPCError && e.code === "NOT_FOUND",
   );
 });

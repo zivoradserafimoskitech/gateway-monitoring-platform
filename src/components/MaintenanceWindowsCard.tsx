@@ -30,7 +30,7 @@ function toDate(v: string): Date | null {
 export function MaintenanceWindowsCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const { canWrite } = useAccess();
+  const { canOperate } = useAccess();
   const windows = trpc.notifications.maintenance.useQuery();
   const sites = trpc.sites.list.useQuery();
 
@@ -67,7 +67,7 @@ export function MaintenanceWindowsCard() {
         <CardDescription>{t.notif.maintHint}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {canWrite && (
+        {canOperate && (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div className="space-y-1.5">
               <Label>{t.common.sites}</Label>
@@ -132,7 +132,7 @@ export function MaintenanceWindowsCard() {
               <TableHead>{t.notif.maintEnd}</TableHead>
               <TableHead>{t.notif.maintNote}</TableHead>
               <TableHead>{t.common.status}</TableHead>
-              {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+              {canOperate && <TableHead className="text-right">{t.common.actions}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -157,7 +157,7 @@ export function MaintenanceWindowsCard() {
                       {state}
                     </span>
                   </TableCell>
-                  {canWrite && (
+                  {canOperate && (
                     <TableCell className="text-right">
                       <ConfirmButton
                         title={t.notif.maintRemoveTitle}
@@ -171,7 +171,7 @@ export function MaintenanceWindowsCard() {
             })}
             {(windows.data ?? []).length === 0 && (
               <TableRow>
-                <TableCell colSpan={canWrite ? 6 : 5} className="text-sm text-muted-foreground">
+                <TableCell colSpan={canOperate ? 6 : 5} className="text-sm text-muted-foreground">
                   {t.common.noData}
                 </TableCell>
               </TableRow>

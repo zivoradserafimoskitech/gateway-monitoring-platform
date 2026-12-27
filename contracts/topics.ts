@@ -14,6 +14,16 @@ export const C30_DEFAULT_UPLINK_PREFIX = "d2g";
 export const C30_DEFAULT_DOWNLINK_PREFIX = "g2d";
 export const G30_DEFAULT_TOPIC_PREFIX = "matis/gateway/pVariable";
 
+/** The rows that directly polled devices hang off (api/poller/direct-gateway.ts)
+ *  are named so. No real gateway may be: it would be handed their devices. */
+export const DIRECT_UID = "direct-tcp";
+export const isReservedUid = (uid: string): boolean => uid.toLowerCase().startsWith(DIRECT_UID);
+
+/** v6/R1: a UID is part of every MQTT topic of its gateway, so it can only have
+ *  what a topic can hold. */
+export const isGatewayUid = (uid: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/.test(uid) && !isReservedUid(uid);
+export const INVALID_UID = "A UID has 4 to 64 letters, digits, '-' or '_', and starts with a letter or a digit";
+
 export function defaultTopicPrefix(model: GatewayModel): string {
   return model === "C30" ? C30_DEFAULT_UPLINK_PREFIX : G30_DEFAULT_TOPIC_PREFIX;
 }

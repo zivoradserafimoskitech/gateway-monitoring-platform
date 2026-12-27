@@ -24,6 +24,7 @@ import {
   apiKeys,
   commissioningSignoffs,
   dataExports,
+  deviceProfiles,
   deviceRegistrations,
   emsPeakShaving,
   firmwareReleases,
@@ -43,6 +44,7 @@ import {
   otaJobs,
   otaRolloutTargets,
   otaRollouts,
+  passwordResets,
   reportSchedules,
   sessions,
   sites,
@@ -51,9 +53,11 @@ import {
   webhookDeliveries,
   webhookSubscriptions,
 } from "@db/schema";
+import { legacyRole } from "../auth/accounts";
 import { evictUserCacheForUser } from "../lib/auth";
 import { withLease } from "../lib/leader";
 import { bringToRest } from "../control/stop";
+import { invalidateProfileCache } from "../mqtt/handlers";
 import { planUserRemoval } from "./purge-users";
 import { forgetDevices, forgetGateways, forgetTariffs, type Counts } from "./removal";
 
@@ -130,13 +134,19 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
     affectedUsers.map((u) => ({ ...u, isSuperadmin: Boolean(u.isSuperadmin) })),
     theirMemberships,
   );
+  const platformAdmins = new Set(affectedUsers.filter((u) => u.isSuperadmin).map((u) => u.id));
   for (const m of disposition.move) {
-    await db.update(users).set({ orgId: m.orgId, role: m.role }).where(eq(users.id, m.userId));
+    const role = platformAdmins.has(m.userId) ? "admin" : legacyRole(m.role);
+    await db.update(users).set({ orgId: m.orgId, role }).where(eq(users.id, m.userId));
   }
   if (disposition.detach.length > 0) {
     await db.update(users).set({ orgId: null }).where(inArray(users.id, disposition.detach));
   }
   for (const id of [...disposition.move.map((m) => m.userId), ...disposition.detach]) evictUserCacheForUser(id);
+  // Who was looking at it goes on where they belong; who was signed in by it
+  // is signed out.
+  await db.update(sessions).set({ actingOrgId: null }).where(eq(sessions.actingOrgId, orgId));
+  await db.delete(sessions).where(eq(sessions.limitedToOrgId, orgId));
   counts.usersMoved = disposition.move.length;
   counts.usersDetached = disposition.detach.length;
 
@@ -168,8 +178,11 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
     ["orgInvites", () => db.delete(orgInvites).where(eq(orgInvites.orgId, orgId))],
     ["orgMemberships", () => db.delete(orgMemberships).where(eq(orgMemberships.orgId, orgId))],
     ["sites", () => db.delete(sites).where(eq(sites.orgId, orgId))],
+    // Its own; the shared ones have no organisation. Its devices are gone.
+    ["deviceProfiles", () => db.delete(deviceProfiles).where(eq(deviceProfiles.orgId, orgId))],
   ];
   for (const [name, run] of byOrg) counts[name] = (counts[name] ?? 0) + affected(await run());
+  invalidateProfileCache();
 
   // Only the accounts that belong nowhere else, and their credentials with
   // them. The audit log is kept on purpose: it is the platform's record, this
@@ -179,6 +192,7 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
     await db.delete(sessions).where(inArray(sessions.userId, removeIds));
     await db.delete(mfaBackupCodes).where(inArray(mfaBackupCodes.userId, removeIds));
     await db.delete(mfaPendingChallenges).where(inArray(mfaPendingChallenges.userId, removeIds));
+    await db.delete(passwordResets).where(inArray(passwordResets.userId, removeIds));
     await db.delete(orgMemberships).where(inArray(orgMemberships.userId, removeIds));
   }
   counts.users = removeIds.length > 0 ? affected(await db.delete(users).where(inArray(users.id, removeIds))) : 0;

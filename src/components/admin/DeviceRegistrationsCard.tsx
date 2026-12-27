@@ -24,9 +24,7 @@ const NO_SITE = "none";
 export function DeviceRegistrationsCard() {
   const { t } = useI18n();
   const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery();
-  const { isAdmin } = useAccess();
-  const isSuper = me.data?.user?.isSuperadmin === true;
+  const { isAdmin, wholePlatform: isSuper } = useAccess();
 
   const registrations = trpc.orgs.registrations.useQuery(undefined, { enabled: isAdmin });
   const orgs = trpc.orgs.list.useQuery(undefined, { enabled: isSuper });
@@ -78,7 +76,7 @@ export function DeviceRegistrationsCard() {
           </div>
           {isSuper && (
             <div className="space-y-1.5">
-              <Label>{t.orgs.title}</Label>
+              <Label>{t.orgs.one}</Label>
               <Select value={orgId} onValueChange={setOrgId}>
                 <SelectTrigger>
                   <SelectValue placeholder={t.admin.chooseOrg} />
@@ -136,7 +134,7 @@ export function DeviceRegistrationsCard() {
           <TableHeader>
             <TableRow>
               <TableHead>{t.gateways.uid}</TableHead>
-              {isSuper && <TableHead>{t.orgs.title}</TableHead>}
+              {isSuper && <TableHead>{t.orgs.one}</TableHead>}
               <TableHead>{t.common.site}</TableHead>
               <TableHead>{t.notif.maintNote}</TableHead>
               <TableHead>{t.common.status}</TableHead>

@@ -270,6 +270,7 @@ CREATE TABLE `device_profiles` (
 	`allow_unverified_control` boolean NOT NULL DEFAULT false,
 	`watchdog` json,
 	`discharge_positive` boolean,
+	`org_id` bigint unsigned,
 	`updated_at` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `device_profiles_id` PRIMARY KEY(`id`),
@@ -512,7 +513,7 @@ CREATE TABLE `oidc_providers` (
 	`scopes` varchar(255) NOT NULL DEFAULT 'openid email profile',
 	`allowed_domains` json,
 	`auto_provision` boolean NOT NULL DEFAULT false,
-	`default_role` enum('admin','operator','viewer') NOT NULL DEFAULT 'viewer',
+	`default_role` enum('admin','operator','viewer','engineer') NOT NULL DEFAULT 'viewer',
 	`enabled` boolean NOT NULL DEFAULT false,
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
@@ -536,7 +537,7 @@ CREATE TABLE `org_invites` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`org_id` bigint unsigned NOT NULL,
 	`email` varchar(255) NOT NULL,
-	`role` enum('admin','operator','viewer') NOT NULL DEFAULT 'viewer',
+	`role` enum('admin','operator','viewer','engineer') NOT NULL DEFAULT 'viewer',
 	`token_hash` varchar(64) NOT NULL,
 	`invited_by` bigint unsigned,
 	`expires_at` timestamp NOT NULL,
@@ -552,7 +553,7 @@ CREATE TABLE `org_memberships` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`user_id` bigint unsigned NOT NULL,
 	`org_id` bigint unsigned NOT NULL,
-	`role` enum('admin','operator','viewer') NOT NULL DEFAULT 'viewer',
+	`role` enum('admin','operator','viewer','engineer') NOT NULL DEFAULT 'viewer',
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `org_memberships_id` PRIMARY KEY(`id`),
 	CONSTRAINT `org_membership_unique` UNIQUE(`user_id`,`org_id`)
@@ -562,6 +563,7 @@ CREATE TABLE `orgs` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`name` varchar(255) NOT NULL,
 	`telemetry_raw_days` int,
+	`require_mfa` boolean NOT NULL DEFAULT false,
 	`deletion_requested_at` timestamp,
 	`deletion_requested_by` bigint unsigned,
 	`deletion_scheduled_for` timestamp,
@@ -616,6 +618,17 @@ CREATE TABLE `ota_rollouts` (
 	CONSTRAINT `ota_rollouts_id` PRIMARY KEY(`id`)
 );
 
+CREATE TABLE `password_resets` (
+	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
+	`user_id` bigint unsigned NOT NULL,
+	`token_hash` varchar(64) NOT NULL,
+	`expires_at` timestamp NOT NULL,
+	`used_at` timestamp,
+	`created_at` timestamp NOT NULL DEFAULT (now()),
+	CONSTRAINT `password_resets_id` PRIMARY KEY(`id`),
+	CONSTRAINT `password_reset_token_unique` UNIQUE(`token_hash`)
+);
+
 CREATE TABLE `replica_heartbeats` (
 	`holder` varchar(128) NOT NULL,
 	`component` varchar(32) NOT NULL,
@@ -645,6 +658,9 @@ CREATE TABLE `sessions` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`token_hash` varchar(64) NOT NULL,
 	`user_id` bigint unsigned NOT NULL,
+	`acting_org_id` bigint unsigned,
+	`via_sso` boolean NOT NULL DEFAULT false,
+	`limited_to_org_id` bigint unsigned,
 	`expires_at` timestamp NOT NULL,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `sessions_id` PRIMARY KEY(`id`),
@@ -752,6 +768,7 @@ CREATE TABLE `users` (
 	`email` varchar(255) NOT NULL,
 	`name` varchar(255) NOT NULL,
 	`password_hash` varchar(255) NOT NULL,
+	`must_change_password` boolean NOT NULL DEFAULT false,
 	`role` enum('admin','operator','viewer') NOT NULL DEFAULT 'viewer',
 	`disabled` int NOT NULL DEFAULT 0,
 	`org_id` bigint unsigned,
@@ -759,6 +776,7 @@ CREATE TABLE `users` (
 	`totp_secret_enc` varchar(255),
 	`totp_enabled` tinyint NOT NULL DEFAULT 0,
 	`totp_last_step` bigint,
+	`last_sign_in_at` timestamp,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `users_id` PRIMARY KEY(`id`),
 	CONSTRAINT `users_email_unique` UNIQUE(`email`)
@@ -823,6 +841,7 @@ CREATE INDEX `commissioning_signoff_org_idx` ON `commissioning_signoffs` (`org_i
 CREATE INDEX `curtail_asset_site_idx` ON `curtailment_assets` (`site_id`);
 CREATE INDEX `data_exports_org_idx` ON `data_exports` (`org_id`);
 CREATE INDEX `data_exports_status_idx` ON `data_exports` (`status`);
+CREATE INDEX `device_profiles_org_idx` ON `device_profiles` (`org_id`);
 CREATE INDEX `device_reg_org_idx` ON `device_registrations` (`org_id`);
 CREATE INDEX `ems_peak_source_idx` ON `ems_peak_shaving` (`source_meter_id`);
 CREATE INDEX `ems_peak_bess_idx` ON `ems_peak_shaving` (`bess_meter_id`);
@@ -859,6 +878,7 @@ CREATE INDEX `ota_jobs_org_idx` ON `ota_jobs` (`org_id`);
 CREATE INDEX `ota_rollout_target_rollout_idx` ON `ota_rollout_targets` (`rollout_id`);
 CREATE INDEX `ota_rollouts_org_idx` ON `ota_rollouts` (`org_id`);
 CREATE INDEX `ota_rollouts_status_idx` ON `ota_rollouts` (`status`);
+CREATE INDEX `password_reset_user_idx` ON `password_resets` (`user_id`);
 CREATE INDEX `report_sched_site_idx` ON `report_schedules` (`site_id`);
 CREATE INDEX `report_sched_org_idx` ON `report_schedules` (`org_id`);
 CREATE INDEX `sessions_user_idx` ON `sessions` (`user_id`);

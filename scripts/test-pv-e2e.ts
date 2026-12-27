@@ -12,12 +12,13 @@ import "dotenv/config";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
-import { meters, gateways, alarmRules, alarms } from "../db/schema";
+import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
 import { invalidateRulesCache } from "../api/mqtt/handlers";
 import { startSimulator, type SimProfile } from "./device-simulator";
 import { DEVICE_PROFILE_LIBRARY } from "../db/device-profile-library";
+import { addDirectDevice, clearFleet, demoOrg } from "./lib/demo-fleet";
 
 const PORT = 5021;
 const TEST_HOST = "127.0.0.1";
@@ -50,38 +51,24 @@ async function main() {
   });
 
   console.log("2. provisioning test devices");
-  const directGw = await db.select().from(gateways).where(eq(gateways.uid, "direct-tcp")).limit(1);
-  let gwId = directGw[0]?.id;
-  if (!gwId) {
-    const ins = await db
-      .insert(gateways)
-      .values({ uid: "direct-tcp", name: "Direct Modbus TCP (poller)", model: "TCP", transport: "tcp", topicPrefix: "-", status: "online" })
-      .$returningId();
-    gwId = ins[0].id;
-  }
-  // Clean previous test devices
-  await db.delete(meters).where(and(eq(meters.gatewayId, gwId), eq(meters.host, TEST_HOST)));
-
+  const mine = and(eq(meters.host, TEST_HOST), eq(meters.port, PORT))!;
+  await clearFleet(mine, "E2E %");
+  const orgId = await demoOrg();
   const profileMeta = new Map(DEVICE_PROFILE_LIBRARY.map((p) => [p.model, p]));
-  const slotBase = 500;
   for (const dev of sim.devices) {
     const meta = profileMeta.get(dev.profile.model)!;
-    await db.insert(meters).values({
-      gatewayId: gwId,
+    await addDirectDevice(orgId, {
       name: `${meta.brand} ${meta.deviceType === "inverter" ? "INV" : "BESS"}-${dev.unitId}`,
       model: dev.profile.model,
       deviceType: meta.deviceType,
       brand: meta.brand,
-      phases: "three",
-      modbusAddress: slotBase + dev.unitId,
       host: TEST_HOST,
       port: PORT,
       unitId: dev.unitId,
       pollIntervalSec: 5,
-      status: "offline",
     });
   }
-  const devRows = await db.select().from(meters).where(and(eq(meters.gatewayId, gwId), eq(meters.host, TEST_HOST)));
+  const devRows = await db.select().from(meters).where(mine);
   // byUnit index removed — the assertions below read devRows directly.
 
   console.log("3. starting poller, waiting for poll cycles");

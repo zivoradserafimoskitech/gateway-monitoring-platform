@@ -1,5 +1,6 @@
 // Seeds exactly the two accounts tests/e2e/*.spec.ts sign in with.
-// Idempotent: an existing account is left untouched, including its password.
+// Idempotent: an existing account is left untouched, including its password —
+// so run db:setup, which makes an administrator, with ADMIN_PASSWORD=admin1234.
 //
 // These are throwaway credentials for a disposable CI database. Never point
 // this at anything that matters — it refuses to run unless the target is
@@ -8,7 +9,7 @@ import "dotenv/config";
 import { eq } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
 import { orgMemberships, users } from "../db/schema";
-import { hashPassword } from "../api/lib/auth";
+import { hashPassword, verifyPassword } from "../api/lib/auth";
 import { seedAdmin } from "../api/setup/seed";
 
 const ADMIN = { email: "admin@enertrek.local", name: "E2E Admin", password: "admin1234" };
@@ -30,6 +31,10 @@ async function main() {
   const db = getDb();
   const admin = await seedAdmin(db, { ...ADMIN, orgName: "E2E organization" });
   console.log(`${admin.email}: ${admin.status}`);
+  const [row] = await db.select().from(users).where(eq(users.email, ADMIN.email)).limit(1);
+  if (!(await verifyPassword(ADMIN.password, row?.passwordHash))) {
+    throw new Error(`${ADMIN.email} is there with another password: the tests cannot sign in. Start with an empty database and ADMIN_PASSWORD=${ADMIN.password}`);
+  }
 
   const existing = await db.select().from(users).where(eq(users.email, VIEWER.email)).limit(1);
   if (existing[0]) {
@@ -38,7 +43,7 @@ async function main() {
     const { password, ...account } = VIEWER;
     const ins = await db
       .insert(users)
-      .values({ ...account, passwordHash: hashPassword(password), orgId: admin.orgId })
+      .values({ ...account, passwordHash: await hashPassword(password), orgId: admin.orgId })
       .$returningId();
     await db.insert(orgMemberships).values({ userId: ins[0].id, orgId: admin.orgId, role: VIEWER.role });
     console.log(`${VIEWER.email}: created`);

@@ -23,7 +23,7 @@ const ALL_SITES = "all";
 
 export function TariffCard() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const tariffs = trpc.ems.tariffs.list.useQuery();
   const sites = trpc.sites.list.useQuery();
@@ -81,7 +81,7 @@ export function TariffCard() {
           <CardDescription>{t.tariff.hint}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {canWrite && (
+          {canConfigure && (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
               <div className="space-y-1.5">
                 <Label htmlFor="tariff-name">{t.tariff.name}</Label>
@@ -144,7 +144,7 @@ export function TariffCard() {
                   {tr.lastPriceAt && ` · ${t.tariff.lastPrice} ${fmtTime(tr.lastPriceAt)}`}
                 </span>
                 <span className="flex-1" />
-                {canWrite && (
+                {canConfigure && (
                   <>
                     <Button size="sm" variant="outline" onClick={() => toggle(tr.id, "period")}>
                       <Plus className="mr-1 h-3 w-3" />
@@ -163,7 +163,7 @@ export function TariffCard() {
                 )}
               </div>
 
-              {open?.tariffId === tr.id && open.form === "prices" && canWrite && (
+              {open?.tariffId === tr.id && open.form === "prices" && canConfigure && (
                 <PriceImport
                   tariff={tr}
                   onDone={() => {
@@ -172,7 +172,7 @@ export function TariffCard() {
                   }}
                 />
               )}
-              {open?.tariffId === tr.id && open.form === "period" && canWrite && (
+              {open?.tariffId === tr.id && open.form === "period" && canConfigure && (
                 <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3">
                   <WeekdayPicker mask={pDays} onChange={setPDays} />
                   <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
@@ -230,7 +230,7 @@ export function TariffCard() {
                       <TableHead>{t.tariff.to}</TableHead>
                       <TableHead>{t.tariff.importPrice}</TableHead>
                       <TableHead>{t.tariff.exportPrice}</TableHead>
-                      {canWrite && <TableHead className="text-right">{t.common.actions}</TableHead>}
+                      {canConfigure && <TableHead className="text-right">{t.common.actions}</TableHead>}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -246,7 +246,7 @@ export function TariffCard() {
                         <TableCell className="text-sm text-muted-foreground">
                           {p.exportPrice === null ? t.tariff.exportUnpaid : fmt(p.exportPrice, 6)}
                         </TableCell>
-                        {canWrite && (
+                        {canConfigure && (
                           <TableCell className="text-right">
                             <ConfirmButton
                               title={`${t.common.delete}: ${p.label ?? minToHhmm(p.startMin)}`}

@@ -81,8 +81,8 @@ export const meters = mysqlTable(
   {
     id: serial("id").primaryKey(),
     gatewayId: bigint("gateway_id", { mode: "number", unsigned: true }).notNull(),
-    // v6/R7: direct Modbus-TCP devices hang off the synthetic "direct-tcp"
-    // gateway (site_id null) and could never be assigned to a plant/site.
+    // v6/R7: direct Modbus-TCP devices hang off their organisation's synthetic
+    // "direct-tcp-N" gateway (site_id null), so they carry the site themselves.
     // Effective site = coalesce(meters.site_id, gateways.site_id).
     siteId: bigint("site_id", { mode: "number", unsigned: true }),
     name: varchar("name", { length: 255 }).notNull(),
@@ -440,10 +440,14 @@ export const deviceProfiles = mysqlTable(
     // NULL = never recorded (blocks bench_verified for profiles that have a
     // controllable power setpoint).
     dischargePositive: boolean("discharge_positive"),
+    // Whose profile it is. NULL = the platform's library, which every
+    // organisation uses and only a platform administrator changes: its register
+    // map decides where everybody's setpoints land.
+    orgId: bigint("org_id", { mode: "number", unsigned: true }),
     updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("device_profiles_model_unique").on(t.model)],
+  (t) => [uniqueIndex("device_profiles_model_unique").on(t.model), index("device_profiles_org_idx").on(t.orgId)],
 );
 export type DeviceProfile = typeof deviceProfiles.$inferSelect;
 export type InsertDeviceProfile = typeof deviceProfiles.$inferInsert;
@@ -651,6 +655,8 @@ export const orgs = mysqlTable(
     // interval data and one that wants nothing kept past a month cannot both
     // be served by a single global number.
     telemetryRawDays: int("telemetry_raw_days"),
+    // Everybody who signs in here with a password also needs a second factor.
+    requireMfa: boolean("require_mfa").notNull().default(false),
     // §9.14: the deletion path. Scheduled rather than immediate on purpose —
     // an irreversible delete of a tenant's entire history, executed the
     // instant somebody clicks, has no way back from a misclick. The grace
@@ -672,11 +678,15 @@ export const users = mysqlTable(
     id: serial("id").primaryKey(),
     email: varchar("email", { length: 255 }).notNull(),
     name: varchar("name", { length: 255 }).notNull(),
-    // scrypt hash: "scrypt:<saltHex>:<hashHex>" — no external deps
+    // scrypt hash: "scrypt:<saltHex>:<hashHex>" — no external deps. Anything
+    // else matches no password: the account signs in through its organisation.
     passwordHash: varchar("password_hash", { length: 255 }).notNull(),
+    // Set by somebody else (a new account, a reset): to be replaced at sign-in.
+    mustChangePassword: boolean("must_change_password").notNull().default(false),
+    // Read only by versions before 0046 — the role is that of the membership.
     role: mysqlEnum("role", ["admin", "operator", "viewer"]).notNull().default("viewer"),
     disabled: int("disabled").notNull().default(0), // 0 active, 1 disabled
-    // v8/D2: home org; isSuperadmin sees/manages all orgs.
+    // v8/D2: home org, where a session starts; isSuperadmin sees/manages all orgs.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
     isSuperadmin: boolean("is_superadmin").notNull().default(false),
     // audit #23: opt-in TOTP MFA. Secret is AES-256-GCM encrypted at rest
@@ -686,6 +696,7 @@ export const users = mysqlTable(
     // audit wave4: last accepted TOTP time-step — replay protection. A step
     // <= totpLastStep is never accepted again (see verifyTotp in api/lib/totp.ts).
     totpLastStep: bigint("totp_last_step", { mode: "number" }),
+    lastSignInAt: timestamp("last_sign_in_at"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [uniqueIndex("users_email_unique").on(t.email), index("users_org_idx").on(t.orgId)],
@@ -700,6 +711,14 @@ export const sessions = mysqlTable(
     // sha256 hex of the bearer token — the raw token only lives in the cookie
     tokenHash: varchar("token_hash", { length: 64 }).notNull(),
     userId: bigint("user_id", { mode: "number", unsigned: true }).notNull(),
+    // The organisation switched to; NULL = the home organisation, or for a
+    // platform administrator all of them.
+    actingOrgId: bigint("acting_org_id", { mode: "number", unsigned: true }),
+    // Signed in through an identity provider, which has its own second factor.
+    viaSso: boolean("via_sso").notNull().default(false),
+    // That provider belongs to this organisation: its word is good for nothing
+    // outside it.
+    limitedToOrgId: bigint("limited_to_org_id", { mode: "number", unsigned: true }),
     expiresAt: timestamp("expires_at").notNull(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
@@ -761,6 +780,7 @@ export const apiKeys = mysqlTable(
     // first 12 chars of the raw key — identifies the key in the UI without
     // exposing it (like GitHub's token prefixes)
     prefix: varchar("prefix", { length: 16 }).notNull(),
+    /** Decides nothing: the scopes do. Kept for versions before 0046. */
     role: mysqlEnum("role", ["admin", "operator", "viewer"]).notNull().default("viewer"),
     createdBy: bigint("created_by", { mode: "number", unsigned: true }),
     // v8/D2: owning org — REST reads are scoped to it.
@@ -1177,18 +1197,10 @@ export const dataExports = mysqlTable(
 export type DataExport = typeof dataExports.$inferSelect;
 
 // ─── §9.11: organization membership, invites and switching ───────────────────
-// A user belonged to exactly one org (users.org_id) with one global role. Two
-// things that come up constantly were therefore impossible: an engineer who
-// looks after three customer sites needs access to three tenants, and an
-// installer commissioning a new site needs to be brought in without somebody
-// typing a password on their behalf and sending it over chat.
-//
-// Membership is ADDITIVE rather than a rewrite of the scoping model.
-// users.org_id and users.role stay exactly what they were — the ACTIVE org and
-// the role in it — so every org-scoped query, every guard and every router is
-// untouched. Switching org means checking a membership and moving those two
-// fields. The invariant is one sentence: users.org_id/users.role mirror the
-// membership the user is currently acting under.
+// Who may act in which organisation, and as what. An engineer who looks after
+// three customers' sites is a member of three. Which of them they are acting in
+// is a property of the session (sessions.acting_org_id, api/auth/acting.ts),
+// not of the account.
 export const orgMemberships = mysqlTable(
   "org_memberships",
   {
@@ -1197,8 +1209,8 @@ export const orgMemberships = mysqlTable(
     orgId: bigint("org_id", { mode: "number", unsigned: true }).notNull(),
     // The role IN THIS ORG. The same person can be an operator for one tenant
     // and a viewer for another, which is the usual arrangement when a
-    // contractor looks after several customers.
-    role: mysqlEnum("role", ["admin", "operator", "viewer"]).notNull().default("viewer"),
+    // contractor looks after several customers. What each may do: contracts/roles.ts.
+    role: mysqlEnum("role", ["admin", "operator", "viewer", "engineer"]).notNull().default("viewer"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -1209,6 +1221,20 @@ export const orgMemberships = mysqlTable(
 );
 export type OrgMembership = typeof orgMemberships.$inferSelect;
 
+// A forgotten password: a link by mail, stored hashed like every other token.
+export const passwordResets = mysqlTable(
+  "password_resets",
+  {
+    id: serial("id").primaryKey(),
+    userId: bigint("user_id", { mode: "number", unsigned: true }).notNull(),
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    expiresAt: timestamp("expires_at").notNull(),
+    usedAt: timestamp("used_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("password_reset_token_unique").on(t.tokenHash), index("password_reset_user_idx").on(t.userId)],
+);
+
 // Invites. The token is stored HASHED, like a session token and an API key: a
 // database dump should not hand somebody the ability to create accounts in
 // every tenant that has an invite outstanding.
@@ -1218,7 +1244,7 @@ export const orgInvites = mysqlTable(
     id: serial("id").primaryKey(),
     orgId: bigint("org_id", { mode: "number", unsigned: true }).notNull(),
     email: varchar("email", { length: 255 }).notNull(),
-    role: mysqlEnum("role", ["admin", "operator", "viewer"]).notNull().default("viewer"),
+    role: mysqlEnum("role", ["admin", "operator", "viewer", "engineer"]).notNull().default("viewer"),
     tokenHash: varchar("token_hash", { length: 64 }).notNull(),
     invitedBy: bigint("invited_by", { mode: "number", unsigned: true }),
     // Invites expire. One that does not is a credential with no owner sitting
@@ -1551,7 +1577,7 @@ export const oidcProviders = mysqlTable(
     // mapping depends on the customer's group hygiene being perfect, and the
     // failure mode is somebody granting themselves administration of a system
     // that controls plant.
-    defaultRole: mysqlEnum("default_role", ["admin", "operator", "viewer"]).notNull().default("viewer"),
+    defaultRole: mysqlEnum("default_role", ["admin", "operator", "viewer", "engineer"]).notNull().default("viewer"),
     enabled: boolean("enabled").notNull().default(false),
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
     createdAt: timestamp("created_at").notNull().defaultNow(),

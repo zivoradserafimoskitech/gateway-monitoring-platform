@@ -65,7 +65,7 @@ export async function generateTotpCode(
 
 export class MfaNotConfiguredError extends Error {
   constructor() {
-    super("MFA not configured on server (set MFA_ENCRYPTION_KEY or SESSION_SECRET)");
+    super("This server is not set up for two-factor sign-in (MFA_ENCRYPTION_KEY is missing)");
     this.name = "MfaNotConfiguredError";
   }
 }

@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { desc, eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { createRouter, authed, operator } from "../middleware";
+import { authed, createRouter, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import { commands, meters } from "@db/schema";
 import { ControlError, controllableForModel, executeAndLog, executeControl, verificationForModel } from "../control/execute";

@@ -3,7 +3,9 @@ import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useSortable } from "@/hooks/use-sortable";
 import { SortHeader } from "@/components/SortHeader";
+import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { StatusBadge, DeviceTypeBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -39,6 +41,7 @@ const TYPE_FILTERS = ["all", "meter", "inverter", "bess", "weather"] as const;
 
 export default function Meters() {
   const { t } = useI18n();
+  const { canConfigure } = useAccess();
   const [typeFilter, setTypeFilter] = useState<(typeof TYPE_FILTERS)[number]>("all");
   const meters = trpc.meters.list.useQuery(undefined, { refetchInterval: 5000 });
 
@@ -66,16 +69,16 @@ export default function Meters() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t.meters.title}</h1>
           <p className="text-sm text-muted-foreground">{t.meters.subtitle}</p>
         </div>
-        <AddDeviceDialog />
+        {canConfigure ? <AddDeviceDialog /> : null}
       </div>
 
       <Tabs value={typeFilter} onValueChange={(v) => setTypeFilter(v as typeof typeFilter)}>
-        <TabsList>
+        <TabsList className="h-auto flex-wrap">
           {TYPE_FILTERS.map((ty) => (
             <TabsTrigger key={ty} value={ty}>
               {typeLabel(ty)}
@@ -169,7 +172,7 @@ function AddDeviceDialog() {
 
   const profile = (profiles.data ?? []).find((p) => p.model === profileModel);
   const isTcpProfile = profile?.protocol === "tcp";
-  const busGateways = (gateways.data ?? []).filter((g) => g.uid !== "direct-tcp");
+  const busGateways = (gateways.data ?? []).filter((g) => g.transport !== "tcp");
 
   const create = trpc.meters.create.useMutation({
     onSuccess: () => {
@@ -365,7 +368,7 @@ function AddDeviceDialog() {
                   </>
                 ) : (
                   <>
-                    <span className="font-medium">{t.devices.testFailed}</span> — {testResult.error}
+                    <span className="font-medium">{t.devices.testFailed}</span> — {inLanguageOfPage(testResult.error ?? "")}
                   </>
                 )}
               </div>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
 import {
   LayoutDashboard,
@@ -18,7 +18,9 @@ import {
   LogOut,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
-import { trpc, setSessionToken } from "@/providers/trpc";
+import { trpc } from "@/providers/trpc";
+import { useAccess } from "@/hooks/use-access";
+import { useSignOut } from "@/hooks/use-sign-out";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -29,6 +31,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/s
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { OrgSwitcher } from "@/components/OrgSwitcher";
+import { ConnectionBanner } from "@/components/ConnectionBanner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -112,14 +115,8 @@ function Brand({ onNavigate }: { onNavigate?: () => void }) {
 
 export function Layout() {
   const { t, lang, setLang } = useI18n();
-  const utils = trpc.useUtils();
-  const me = trpc.auth.me.useQuery(undefined, { retry: false, staleTime: 60_000 });
-  const logout = trpc.auth.logout.useMutation({
-    onSuccess: () => {
-      setSessionToken(null);
-      utils.invalidate();
-    },
-  });
+  const { user, isAdmin } = useAccess();
+  const signOut = useSignOut();
   // Drawer state is local and closes on navigation — a menu left open over the
   // page the user just picked is the classic mobile-nav bug.
   const [menuOpen, setMenuOpen] = useState(false);
@@ -136,13 +133,7 @@ export function Layout() {
     { to: "/commissioning", icon: ClipboardCheck, label: t.nav.commissioning },
     { to: "/settings", icon: Settings, label: t.nav.settings },
   ];
-  // Administration is admin-only. In demo mode (no auth) there is no user
-  // object at all, and the server enforces the role regardless — showing the
-  // entry there keeps the demo complete without weakening anything.
-  const role = me.data?.user?.role;
-  if (!me.data?.authRequired || role === "admin") {
-    nav.push({ to: "/admin", icon: ShieldCheck, label: t.nav.admin });
-  }
+  if (isAdmin) nav.push({ to: "/admin", icon: ShieldCheck, label: t.nav.admin });
 
   return (
     <div className="flex min-h-screen bg-muted/40">
@@ -154,8 +145,8 @@ export function Layout() {
       </aside>
 
       <div className="flex min-h-screen min-w-0 flex-1 flex-col lg:ml-60">
-        <header className="sticky top-0 z-10 flex h-14 items-center justify-between gap-2 border-b bg-background/80 px-4 backdrop-blur sm:px-6">
-          <div className="flex items-center gap-2">
+        <header className="sticky top-0 z-10 flex h-14 items-center justify-between gap-2 border-b bg-background/80 px-2 backdrop-blur sm:px-6">
+          <div className="flex min-w-0 items-center gap-1 sm:gap-2">
             <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
               <SheetTrigger asChild>
                 <Button variant="ghost" size="icon" className="lg:hidden" aria-label={t.common.menu}>
@@ -175,27 +166,25 @@ export function Layout() {
             </Sheet>
             {/* The drawer hides the brand on small screens, so the header
                 carries the current section instead of an empty gutter. */}
-            <span className="text-sm font-semibold text-foreground lg:hidden">
+            <span className="truncate text-sm font-semibold text-foreground lg:hidden">
               {nav.find((n) => (n.end ? location.pathname === n.to : location.pathname.startsWith(n.to)))?.label ??
                 t.appName}
             </span>
           </div>
-          <div className="flex items-center gap-2 sm:gap-3">
-            {me.data?.user && (
-              <span className="hidden items-center gap-2 text-sm text-muted-foreground sm:flex">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-3">
+            {user ? (
+              <Link to="/settings?tab=account" className="hidden items-center gap-2 text-sm text-muted-foreground hover:text-foreground sm:flex">
                 <UserCircle className="h-4 w-4" />
-                {me.data.user.name}
-                <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                  {me.data.user.role}
-                </span>
-              </span>
-            )}
-            {me.data?.user && (
-              <Button variant="ghost" size="sm" className="gap-1.5" onClick={() => logout.mutate()}>
+                {user.name}
+                <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{t.roles[user.role]}</span>
+              </Link>
+            ) : null}
+            {user ? (
+              <Button variant="ghost" size="sm" className="gap-1.5" onClick={signOut} aria-label={t.auth.signOut}>
                 <LogOut className="h-4 w-4" />
                 <span className="hidden sm:inline">{t.auth.signOut}</span>
               </Button>
-            )}
+            ) : null}
             {/* §9.11: renders nothing unless the user can act under more than
                 one organization, so a single-tenant deployment is unchanged. */}
             <OrgSwitcher />
@@ -215,8 +204,11 @@ export function Layout() {
             </DropdownMenu>
           </div>
         </header>
+        <ConnectionBanner />
         <main className="flex-1 p-4 sm:p-6">
-          <Outlet />
+          <Suspense fallback={<div className="py-20 text-center text-muted-foreground">…</div>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>

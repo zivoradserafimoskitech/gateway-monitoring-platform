@@ -13,7 +13,7 @@ import { PLAN_EXAMPLE, PRICES_EXAMPLE } from "../api/rest/openapi";
 describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () => {
   let drop: () => Promise<void>;
   let db: ReturnType<typeof import("../api/queries/connection").getDb>;
-  type Side = { org: number; site: number; battery: Meter; grid: Meter; pv: Meter; operator: User; viewer: User; key: string };
+  type Side = { org: number; site: number; battery: Meter; grid: Meter; pv: Meter; engineer: User; viewer: User; key: string };
   let a: Side;
   let b: Side;
   let root: User;
@@ -29,7 +29,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
       battery: await meter("SIM-BESS", { deviceType: "bess" }),
       grid: await meter("SIM-METER"),
       pv: await meter("SIM-PV"),
-      operator: await addUser(db, org, "operator"),
+      engineer: await addUser(db, org, "engineer"),
       viewer: await addUser(db, org, "viewer"),
       key: await addApiKey(db, org, ["read", "control", "ems:write"]),
     };
@@ -60,7 +60,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
   const peak = (s: Side, over = {}) => ({ sourceMeterId: s.grid.id, bessMeterId: s.battery.id, thresholdKw: 100, maxDischargeKw: 40, ...over });
 
   it("a setting may only refer to devices and sites of the caller, on every way in", async () => {
-    const op = await as(a.operator);
+    const op = await as(a.engineer);
     const { id } = await op.ems.peakShaving.create(peak(a, { minSoc: 15, sourceIncludesBess: false }));
     expect((await op.ems.peakShaving.list({}))[0]).toMatchObject({ minSoc: 15, sourceIncludesBess: false, orgId: a.org });
     // A battery that follows somebody else's meter, or somebody else's battery.
@@ -69,7 +69,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
       await expect(op.ems.peakShaving.update({ id, patch })).rejects.toThrow("another organization");
     }
     await op.ems.peakShaving.update({ id, patch: { thresholdKw: 90, siteId: a.site } });
-    await expect((await as(b.operator)).ems.peakShaving.update({ id, patch: { thresholdKw: 1 } })).rejects.toThrow("another organization");
+    await expect((await as(b.engineer)).ems.peakShaving.update({ id, patch: { thresholdKw: 1 } })).rejects.toThrow("another organization");
     await expect(op.ems.schedules.create({ meterId: b.battery.id, name: "x", dayOfWeekMask: 127, startMin: 0, endMin: 0, mode: "charge" })).rejects.toThrow(
       "another organization",
     );
@@ -99,7 +99,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
     expect(mine).toEqual([expect.objectContaining({ meterName: a.battery.name, target: 20, applied: 20, source: "peak", status: "ok" })]);
     expect(await (await as(b.viewer)).ems.state()).toEqual([]);
     expect(await (await as(root)).ems.state()).toHaveLength(1);
-    await expect((await as(null)).ems.state()).rejects.toThrow("Login required");
+    await expect((await as(null)).ems.state()).rejects.toThrow("Sign in first");
 
     const viewer = await as(a.viewer);
     // Also a battery that nobody has set up: here is where it is done.
@@ -107,7 +107,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
       { meterId: a.battery.id, meterName: a.battery.name, health: null, economics: null, power: { minKw: -40, maxKw: 40 }, canBeLimited: false, allowed: true },
     ]);
 
-    const op = await as(a.operator);
+    const op = await as(a.engineer);
     await op.ems.gridLimits.addAsset({ siteId: a.site, meterId: a.pv.id, ratedKw: 10, priority: 1 });
     await op.ems.gridLimits.addAsset({ siteId: a.site, meterId: a.grid.id, ratedKw: 10 });
     expect(await op.ems.gridLimits.assets({ siteId: a.site })).toEqual([
@@ -117,7 +117,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
   });
 
   it("switching the optimizer off takes its plan back at once", async () => {
-    const op = await as(a.operator);
+    const op = await as(a.engineer);
     const now = Date.now();
     await db.insert(emsPlans).values({
       meterId: a.battery.id, orgId: a.org, source: "tariff-optimizer", setpoints: [{ ts: new Date(now).toISOString(), kw: 30 }],

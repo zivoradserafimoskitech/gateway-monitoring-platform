@@ -152,7 +152,15 @@ export async function runSchedule(s: ReportSchedule, opts: { current: boolean })
   }
   const now = new Date();
   const period = reportPeriod(s.frequency, now, tz, opts.current);
-  const report = await queryEnergyReport({ scope: "site", siteId: s.siteId ?? undefined, from: period.from, to: period.to });
+  const report = await queryEnergyReport({
+    scope: "site",
+    siteId: s.siteId ?? undefined,
+    from: period.from,
+    to: period.to,
+    // "All sites" are those of its organisation; a schedule of the platform
+    // itself (no organisation) reports on every one.
+    orgId: s.orgId ?? undefined,
+  });
   const safeName = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "report";
   const file = await generateReportFile(report, {
     title: `VoltTrade energy report — ${s.name}`,

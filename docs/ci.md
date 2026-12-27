@@ -30,10 +30,11 @@ from a stale run: `rm -rf coverage` and re-run.
 ## Playwright E2E (D7.2 / D7.4)
 
 Config: `playwright.config.ts` — `baseURL http://localhost:3000` (override
-with `E2E_BASE_URL`), single chromium project, `testDir tests/e2e`, no
-retries locally (1 in CI), traces/screenshots kept on failure.
+with `E2E_BASE_URL`), single chromium project (`E2E_CHROMIUM` names one that is
+already on the machine), `testDir tests/e2e`, no retries locally (1 in CI),
+traces/screenshots kept on failure.
 
-Specs in `tests/e2e/login.spec.ts`:
+`tests/e2e/login.spec.ts`:
 
 1. `/` shows the login page when unauthenticated.
 2. `admin@enertrek.local / admin1234` logs in → Dashboard heading + Sign out
@@ -44,13 +45,24 @@ Specs in `tests/e2e/login.spec.ts`:
 4. Wrong password → visible "Invalid email or password" error, stays on the
    login page.
 
-Run locally:
+`tests/e2e/accounts.spec.ts`:
+
+1. An administrator invites an engineer to a new organization; behind the link
+   the engineer makes an account and sees that organization only. The link works
+   once.
+2. A password given by an administrator has to be replaced before anything else
+   opens.
+3. Without a connection the page says so, and what was asked for in the
+   meantime is not sent when the connection is back. (By default the query
+   library keeps such requests and sends them later — a setpoint an hour old.)
+
+Run locally, against an empty database:
 
 ```bash
-npm run db:setup                     # once (requires DATABASE_URL in .env)
-npx tsx scripts/seed-e2e-users.ts    # once, to create the two accounts
-npm run dev                          # app + API on :3000
-npx playwright test                  # or: npm run test:e2e
+ADMIN_PASSWORD=admin1234 npm run db:setup   # once (requires DATABASE_URL in .env)
+npx tsx scripts/seed-e2e-users.ts           # once, to create the two accounts
+npm run dev                                 # app + API on :3000
+npx playwright test                         # or: npm run test:e2e
 ```
 
 First-time setup: `npx playwright install chromium`.

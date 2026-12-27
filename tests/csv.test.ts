@@ -19,6 +19,7 @@ test("csvCell: RFC-4180 quoting for commas, quotes, newlines", () => {
 test("csvCell: plain values and nulls", () => {
   assert.equal(csvCell("Meter 1"), "Meter 1");
   assert.equal(csvCell(42.5), "42.5");
+  assert.equal(csvCell(-5), "-5"); // a number, not a formula
   assert.equal(csvCell(null), "");
   assert.equal(csvCell(undefined), "");
 });

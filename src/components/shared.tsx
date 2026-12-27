@@ -89,13 +89,13 @@ export function StatCard({
   hint?: string;
 }) {
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+    <Card className="gap-2 py-4 sm:py-5">
+      <CardHeader className="flex flex-row items-start justify-between gap-2 px-4 sm:px-6">
         <CardTitle className="text-sm font-medium text-muted-foreground">{title}</CardTitle>
-        <Icon className="h-4 w-4 text-muted-foreground" />
+        <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
       </CardHeader>
-      <CardContent>
-        <div className="text-2xl font-bold tracking-tight">
+      <CardContent className="px-4 sm:px-6">
+        <div className="text-xl font-bold tracking-tight sm:text-2xl">
           {value}
           {unit ? <span className="ml-1 text-sm font-normal text-muted-foreground">{unit}</span> : null}
         </div>

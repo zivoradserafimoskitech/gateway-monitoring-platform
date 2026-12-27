@@ -29,13 +29,15 @@ import type { ControllableMap } from "../control/encode";
 import { powerChannel } from "../ems/power";
 import { importPrices, MAX_PRICES, type ImportedPrice } from "../ems/prices";
 import { lookupApiKey } from "../lib/api-keys";
+import { digest, recordAudit } from "../lib/audit";
+import { clientAddress, socketAddress } from "../lib/request";
 import { getTelemetryStore } from "../telemetry";
 import { METRIC_KEY_RE } from "../telemetry/types";
 import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
 
 type Vars = {
-  Variables: { apiKey: { id: number; name: string; role: string; orgId: number | null; scopes: string[] | null } };
+  Variables: { apiKey: { id: number; name: string; orgId: number | null; scopes: string[] | null } };
 };
 export const restV1 = new Hono<Vars>();
 
@@ -79,14 +81,27 @@ restV1.use("*", async (c, next) => {
   if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) {
     return c.json({ error: "API key expired" }, 401);
   }
+  // Whatever changes something is on the same record as what people do.
+  const record = async (outcome: string) => {
+    if (c.req.method === "GET") return;
+    await recordAudit(
+      { req: c.req.raw, ip: clientAddress(c.req.raw, socketAddress(c)) },
+      {
+        userId: null,
+        email: `API: ${key.name}`,
+        orgId: key.orgId,
+        procedure: `${c.req.method} ${c.req.path}`.slice(0, 128),
+        summary: `${outcome}${digest(await c.req.json().catch(() => undefined))}`,
+      },
+    );
+  };
   // audit wave 4: scope enforcement (NULL scopes = READ-ONLY legacy keys).
   const coarse = requiredScope(c.req.method);
-  if (!scopeAllowed(key.scopes, coarse)) {
-    return c.json({ error: `API key lacks required scope: ${coarse}` }, 403);
-  }
   const extra = endpointScope(c.req.method, c.req.path);
-  if (extra && !scopeAllowed(key.scopes, extra)) {
-    return c.json({ error: `API key lacks required scope: ${extra}` }, 403);
+  for (const scope of extra ? [coarse, extra] : [coarse]) {
+    if (scopeAllowed(key.scopes, scope)) continue;
+    await record(`DENIED(${scope}): `);
+    return c.json({ error: `API key lacks required scope: ${scope}` }, 403);
   }
 
   // §9.13: rate limit per (key, scope). Charged against the MOST SPECIFIC
@@ -113,8 +128,9 @@ restV1.use("*", async (c, next) => {
   }
 
   // scopes are exposed on the context for debugging only — never log the raw key.
-  c.set("apiKey", { id: key.id, name: key.name, role: key.role, orgId: key.orgId, scopes: key.scopes });
+  c.set("apiKey", { id: key.id, name: key.name, orgId: key.orgId, scopes: key.scopes });
   await next();
+  await record(c.res.ok ? "" : `FAILED(${c.res.status}): `);
 });
 
 // §9.13: the machine-readable contract. Behind the key like every other route:

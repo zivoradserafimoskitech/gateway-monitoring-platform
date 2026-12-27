@@ -5,6 +5,7 @@ import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { fmtTime } from "@/components/shared";
@@ -33,7 +34,7 @@ interface ControllableDef {
 
 export function ControlPanel({ meterId }: { meterId: number }) {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canOperate } = useAccess();
   const wl = trpc.control.controllableFor.useQuery({ meterId });
   // Wave 5 / T1: verification state of the meter's device profile — a draft
   // profile blocks control writes; the commissioning override must be visible.
@@ -50,7 +51,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
   const [pending, setPending] = useState<{ key: string; def: ControllableDef; val: number } | null>(null);
   // §9.4: rehearse a setpoint, and the emergency stop.
   const preview = trpc.control.preview.useMutation({
-    onSuccess: (r) => setFeedback({ ok: r.status !== "failed", text: r.detail }),
+    onSuccess: (r) => setFeedback({ ok: r.status !== "failed", text: inLanguageOfPage(r.detail) }),
     onError: (e) => setFeedback({ ok: false, text: e.message }),
   });
   const setLock = trpc.control.setLock.useMutation({
@@ -117,7 +118,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
     setFeedback(null);
     try {
       const res = await execute.mutateAsync({ meterId, key, value: val });
-      setFeedback({ ok: res.status !== "failed", text: res.detail });
+      setFeedback({ ok: res.status !== "failed", text: inLanguageOfPage(res.detail) });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
     }
@@ -141,7 +142,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
             <p className="text-xs text-red-700 dark:text-red-300">
               {profileStatus.data?.lockReason || t.control.stopNoReason} · {fmtTime(profileStatus.data?.lockedAt)}
             </p>
-            {canWrite && (
+            {canOperate && (
               <Button
                 size="sm"
                 variant="outline"
@@ -153,7 +154,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
             )}
           </div>
         ) : (
-          canWrite && (
+          canOperate && (
             <ConfirmButton
               title={t.control.stopConfirm}
               description={t.control.stopConfirmHint}
@@ -190,14 +191,14 @@ export function ControlPanel({ meterId }: { meterId: number }) {
                 min={def.min}
                 max={def.max}
                 step="any"
-                disabled={!canWrite || execute.isPending}
+                disabled={!canOperate || execute.isPending}
                 value={values[key] ?? ""}
                 onChange={(e) => setValues((v) => ({ ...v, [key]: e.target.value }))}
               />
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!canWrite || preview.isPending}
+                disabled={!canOperate || preview.isPending}
                 onClick={() => {
                   const raw = values[key];
                   const val = Number(raw);
@@ -214,16 +215,16 @@ export function ControlPanel({ meterId }: { meterId: number }) {
               </Button>
               <Button
                 size="sm"
-                disabled={!canWrite || execute.isPending || locked}
+                disabled={!canOperate || execute.isPending || locked}
                 onClick={() => ask(key, def)}
-                title={canWrite ? undefined : t.control.readonlyRole}
+                title={canOperate ? undefined : t.control.readonlyRole}
               >
                 {execute.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
                 {t.control.execute}
               </Button>
             </div>
           ))}
-          {!canWrite && <p className="text-xs text-muted-foreground">{t.control.readonlyRole}</p>}
+          {!canOperate && <p className="text-xs text-muted-foreground">{t.control.readonlyRole}</p>}
         </div>
         {feedback && (
           <p className={`rounded-md p-2 text-sm ${feedback.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>

@@ -1,12 +1,10 @@
-// §9.11: invite state and who may act under which org. Both decide whether
-// somebody gets access, so both are driven directly rather than inferred from
-// reading the router.
+// §9.11: the state of an invitation decides whether somebody gets access, so
+// it is driven directly rather than inferred from reading the router.
 import { describe, it, expect } from "vitest";
 import {
   inviteExpiryFrom,
   inviteState,
   inviteTokenHash,
-  mayActAs,
   newInviteToken,
 } from "../api/orgs/invites";
 
@@ -69,39 +67,5 @@ describe("inviteState", () => {
     expect(inviteState({ expiresAt: new Date(NOW.getTime() - 1), acceptedAt: NOW, revokedAt: null }, NOW)).toBe(
       "accepted",
     );
-  });
-});
-
-describe("mayActAs", () => {
-  const member = { isSuperadmin: false };
-  const superadmin = { isSuperadmin: true };
-  const memberships = [
-    { orgId: 1, role: "operator" },
-    { orgId: 2, role: "viewer" },
-  ];
-
-  it("gives a member the role they hold in THAT org", () => {
-    expect(mayActAs(member, memberships, 1)).toEqual({ allowed: true, role: "operator" });
-    // The same person is deliberately allowed different rights per tenant —
-    // the usual arrangement when a contractor looks after several customers.
-    expect(mayActAs(member, memberships, 2)).toEqual({ allowed: true, role: "viewer" });
-  });
-
-  it("refuses an org the member does not belong to", () => {
-    expect(mayActAs(member, memberships, 3)).toEqual({ allowed: false, role: null });
-  });
-
-  it("lets a superadmin act anywhere, as admin", () => {
-    // Requiring a membership row in every tenant would make an org nobody
-    // added them to invisible to the one account meant to see everything.
-    expect(mayActAs(superadmin, [], 42)).toEqual({ allowed: true, role: "admin" });
-  });
-
-  it("prefers a superadmin's explicit membership over the implicit admin", () => {
-    expect(mayActAs(superadmin, [{ orgId: 5, role: "viewer" }], 5)).toEqual({ allowed: true, role: "viewer" });
-  });
-
-  it("refuses when there is no user at all", () => {
-    expect(mayActAs(null, memberships, 1)).toEqual({ allowed: false, role: null });
   });
 });

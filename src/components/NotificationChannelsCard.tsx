@@ -17,7 +17,7 @@ type ChannelType = "email" | "telegram" | "webhook";
 
 export function NotificationChannelsCard() {
   const { t } = useI18n();
-  const { canWrite } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const channels = trpc.notifications.channels.useQuery();
   const [name, setName] = useState("");
@@ -53,7 +53,7 @@ export function NotificationChannelsCard() {
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
-        {canWrite && (
+        {canConfigure && (
           <div className="flex flex-wrap items-center gap-2">
             <Input className="max-w-44" placeholder={t.notif.namePlaceholder} value={name} onChange={(e) => setName(e.target.value)} />
             <Select value={type} onValueChange={(v) => setType(v as ChannelType)}>
@@ -95,7 +95,7 @@ export function NotificationChannelsCard() {
               <TableHead>{t.notif.target}</TableHead>
               <TableHead>{t.notif.escalation}</TableHead>
               <TableHead>{t.apiKeys.status}</TableHead>
-              {canWrite && <TableHead />}
+              {canConfigure && <TableHead />}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -108,13 +108,13 @@ export function NotificationChannelsCard() {
                 </TableCell>
                 <TableCell>{c.escalation ? "✓" : "—"}</TableCell>
                 <TableCell>
-                  {canWrite ? (
+                  {canConfigure ? (
                     <Button size="sm" variant="ghost" disabled={toggle.isPending} onClick={() => toggle.mutate({ id: c.id, enabled: !c.enabled })}>
                       {c.enabled ? t.notif.enabled : t.notif.disabled}
                     </Button>
                   ) : c.enabled ? t.notif.enabled : t.notif.disabled}
                 </TableCell>
-                {canWrite && (
+                {canConfigure && (
                   <TableCell className="text-right">
                     <Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => remove.mutate({ id: c.id })}>
                       <Trash2 className="h-3 w-3 text-red-500" />

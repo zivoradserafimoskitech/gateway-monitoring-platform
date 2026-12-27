@@ -6,6 +6,7 @@
 import { useMemo, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
+import { downloadFile } from "@/lib/csv";
 import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -265,12 +266,7 @@ function ProfileTableRow({
   // installations, diff after a vendor firmware revision).
   const exportCsv = trpc.profiles.exportCsv.useMutation({
     onSuccess: (res) => {
-      const url = URL.createObjectURL(new Blob([res.csv], { type: "text/csv" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = res.filename;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadFile(res.filename, res.csv);
       toast.success(t.settings.csvExported);
     },
     onError: (e) => toast.error(e.message),
@@ -280,7 +276,7 @@ function ProfileTableRow({
   // so a profile imported by mistake stayed in the model picker forever. The
   // server refuses while any device still uses the model, so the only failure
   // mode here is a message, never an orphaned device.
-  const { isAdmin } = useAccess();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const removeProfile = trpc.profiles.remove.useMutation({
     onSuccess: () => {
@@ -342,7 +338,7 @@ function ProfileTableRow({
         <TableCell className="text-right">
           <div className="flex items-center justify-end gap-1">
             {/* Wave 5 / T3: guided bench verification turns draft → bench_verified */}
-            <ProfileVerifyWizard
+            {canConfigure ? <ProfileVerifyWizard
               id={p.id}
               model={p.model}
               label={p.label}
@@ -352,7 +348,7 @@ function ProfileTableRow({
               controllable={controllable}
               needsSign={p.needsSignTest}
               readsBatteryPower={registerMap.some((d) => d.key === "batteryPowerKw")}
-            />
+            /> : null}
             <Button
               variant="ghost"
               size="sm"
@@ -363,7 +359,7 @@ function ProfileTableRow({
             >
               <Download className="h-4 w-4" />
             </Button>
-            {isAdmin && (
+            {canConfigure && (
               <ConfirmButton
                 title={`${t.settings.removeProfile}: ${p.model}`}
                 description={t.settings.removeProfileHint}
@@ -398,6 +394,7 @@ function ProfileTableRow({
 // profiles.updateMap call) mounted ONLY while its row is expanded.
 function RegisterMapEditor({ id, initialMap }: { id: number; initialMap: RegisterDef[] }) {
   const { t } = useI18n();
+  const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const [map, setMap] = useState<RegisterDef[]>(initialMap);
   // Reset the draft when a different profile's map arrives. React's documented
@@ -423,7 +420,7 @@ function RegisterMapEditor({ id, initialMap }: { id: number; initialMap: Registe
 
   return (
     <div className="space-y-3">
-      <div className="flex justify-end">
+      <div className={canConfigure ? "flex justify-end" : "hidden"}>
         <Button
           size="sm"
           className="gap-2"

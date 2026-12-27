@@ -1,14 +1,17 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { eq, desc, sql } from "drizzle-orm";
-import { createRouter, authed, operator } from "../middleware";
+import { authed, createRouter, engineer, operator } from "../middleware";
 import { getDb } from "../queries/connection";
 import { gateways, meters, sites, commands } from "@db/schema";
 import { getTelemetryStore } from "../telemetry";
-import { defaultTopicPrefix, defaultTransport } from "@contracts/topics";
+import { defaultTopicPrefix, defaultTransport, INVALID_UID, isGatewayUid } from "@contracts/topics";
 import { sendReadNow, getMqttStatus, evictGatewayCache } from "../mqtt/service";
 import { removeGateway } from "../orgs/removal";
 import { isDuplicateKey } from "../queries/errors";
-import { assertOrgRead, assertOrgWrite, gatewayOrg, orgWhere, stampOrg } from "../lib/org-scope";
+import { assertOrgRead, assertOrgWrite, assertSiteOf, gatewayOrg, orgForNew, orgWhere } from "../lib/org-scope";
+
+const uidTaken = () => new TRPCError({ code: "CONFLICT", message: "A gateway with this UID already exists" });
 
 export const gatewaysRouter = createRouter({
   mqttStatus: authed.query(() => getMqttStatus()),
@@ -36,8 +39,7 @@ export const gatewaysRouter = createRouter({
     const db = getDb();
     const gwRows = await db.select().from(gateways).where(eq(gateways.id, input.id)).limit(1);
     const gw = gwRows[0];
-    if (!gw) throw new Error("Gateway not found");
-    assertOrgRead(ctx.user, gw.orgId, "Gateway");
+    assertOrgRead(ctx.user, gw?.orgId, "Gateway");
     // Through the store: under TELEMETRY_STORE=timescale the MySQL table this
     // used to count is empty, and every gateway read 0 messages a minute.
     const gwMeterIds = (await db.select({ id: meters.id }).from(meters).where(eq(meters.gatewayId, input.id))).map(
@@ -66,8 +68,7 @@ export const gatewaysRouter = createRouter({
   get: authed.input(z.object({ id: z.number() })).query(async ({ input, ctx }) => {
     const db = getDb();
     const gw = await db.select().from(gateways).where(eq(gateways.id, input.id)).limit(1);
-    if (!gw[0]) throw new Error("Gateway not found");
-    assertOrgRead(ctx.user, gw[0].orgId, "Gateway");
+    assertOrgRead(ctx.user, gw[0]?.orgId, "Gateway");
     const meterRows = await db
       .select()
       .from(meters)
@@ -82,18 +83,13 @@ export const gatewaysRouter = createRouter({
     return { gateway: gw[0], meters: meterRows, commands: cmdRows };
   }),
 
-  create: operator
+  create: engineer
     .input(
       z.object({
-        // v6/R1: uid becomes part of every MQTT topic for this gateway —
-        // restrict to topic-safe chars or the uplink can never be parsed.
         uid: z
           .string()
           .trim()
-          .regex(
-            /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/,
-            "UID must be 4-64 chars: letters, digits, '-' or '_', starting with a letter/digit",
-          ),
+          .refine(isGatewayUid, INVALID_UID),
         name: z.string().min(1).max(255),
         model: z.enum(["G30", "C30"]),
         siteId: z.number().optional().nullable(),
@@ -108,7 +104,8 @@ export const gatewaysRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const existing = await db.select().from(gateways).where(eq(gateways.uid, input.uid)).limit(1);
-      if (existing[0]) throw new Error("A gateway with this UID already exists");
+      if (existing[0]) throw uidTaken();
+      const orgId = await orgForNew(ctx.user, { siteId: input.siteId }); // v8/D2
       let inserted: { id: number }[];
       try {
         inserted = await db
@@ -120,20 +117,20 @@ export const gatewaysRouter = createRouter({
             transport: defaultTransport(input.model),
             topicPrefix: input.topicPrefix?.trim() || defaultTopicPrefix(input.model),
             siteId: input.siteId ?? null,
-            orgId: stampOrg(ctx.user), // v8/D2
+            orgId,
           })
           .$returningId();
       } catch (err) {
         // v6/R2: concurrent creates race past the pre-check — translate the
         // unique-index violation into the same friendly message.
-        if (isDuplicateKey(err)) throw new Error("A gateway with this UID already exists");
+        if (isDuplicateKey(err)) throw uidTaken();
         throw err;
       }
       const rows = await db.select().from(gateways).where(eq(gateways.id, inserted[0].id)).limit(1);
       return rows[0];
     }),
 
-  update: operator
+  update: engineer
     .input(
       z.object({
         id: z.number(),
@@ -144,7 +141,9 @@ export const gatewaysRouter = createRouter({
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      assertOrgWrite(ctx.user, await gatewayOrg(input.id), "Gateway");
+      const orgId = await gatewayOrg(input.id);
+      assertOrgWrite(ctx.user, orgId, "Gateway");
+      await assertSiteOf(ctx.user, input.siteId, orgId);
       const db = getDb();
       const { id, ...patch } = input;
       await db.update(gateways).set(patch).where(eq(gateways.id, id));
@@ -153,7 +152,7 @@ export const gatewaysRouter = createRouter({
       return rows[0];
     }),
 
-  remove: operator.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
+  remove: engineer.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
     const [gateway] = await getDb().select().from(gateways).where(eq(gateways.id, input.id)).limit(1);
     assertOrgWrite(ctx.user, gateway?.orgId, "Gateway");
     const owners = await getDb().selectDistinct({ orgId: meters.orgId }).from(meters).where(eq(meters.gatewayId, input.id));
@@ -167,8 +166,7 @@ export const gatewaysRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const rows = await db.select().from(gateways).where(eq(gateways.id, input.gatewayId)).limit(1);
-      if (!rows[0]) throw new Error("Gateway not found");
-      assertOrgWrite(ctx.user, rows[0].orgId, "Gateway");
+      assertOrgWrite(ctx.user, rows[0]?.orgId, "Gateway");
       return sendReadNow(rows[0], input.meterId);
     }),
 });

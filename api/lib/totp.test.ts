@@ -119,7 +119,7 @@ describe("encrypt/decrypt (AES-256-GCM at rest)", () => {
   it("throws MfaNotConfiguredError when no key source exists", () => {
     expect(mfaConfigured()).toBe(false);
     expect(() => encryptSecret("JBSWY3DPEHPK3PXP")).toThrow(MfaNotConfiguredError);
-    expect(() => decryptSecret("v1:00:00:00")).toThrow(/MFA not configured on server/);
+    expect(() => decryptSecret("v1:00:00:00")).toThrow(/not set up for two-factor/);
     process.env.MFA_ENCRYPTION_KEY = KEY;
     expect(mfaConfigured()).toBe(true);
   });

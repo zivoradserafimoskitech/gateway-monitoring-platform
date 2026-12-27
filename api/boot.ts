@@ -3,7 +3,8 @@ import { bodyLimit } from "hono/body-limit";
 import type { HttpBindings } from "@hono/node-server";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { appRouter } from "./router";
-import { createContext } from "./context";
+import { cookieOf, createContext } from "./context";
+import { clientAddress, socketAddress } from "./lib/request";
 import { env } from "./lib/env";
 import { startMqttService, getMqttStatus } from "./mqtt/service";
 import { startPollerService } from "./poller/service";
@@ -12,7 +13,7 @@ import { startOfflineLoop } from "./alarms/offline";
 import { databaseAnswers, metricsText, httpRequestDone, startWatchdogLoop } from "./lib/observability";
 import { standDown } from "./lib/leader";
 import { loopStates, startLoop } from "./lib/loops";
-import { installErrorHandlers } from "./lib/error-reporting";
+import { captureError, installErrorHandlers } from "./lib/error-reporting";
 import crypto from "node:crypto";
 
 // Audit wave 4: report unhandledRejection/uncaughtException (Sentry when
@@ -149,7 +150,16 @@ app.use("/api/trpc/*", async (c) => {
     endpoint: "/api/trpc",
     req: c.req.raw,
     router: appRouter,
-    createContext,
+    createContext: (opts) => createContext(opts, socketAddress(c)),
+    // More than a page of ours asks for at once (providers/trpc.tsx).
+    maxBatchSize: 100,
+    // The caller is told only that something went wrong (middleware.ts); what
+    // it was belongs here.
+    onError: ({ error, path }) => {
+      // The driver's own words rather than the query builder's, which repeat
+      // every value that was in the query.
+      if (error.code === "INTERNAL_SERVER_ERROR") captureError(error.cause?.cause ?? error.cause ?? error, { procedure: path });
+    },
   });
 });
 
@@ -165,6 +175,8 @@ app.route("/api/v1", restV1);
 // removed: this is the one §9 item that cannot be proved end to end in CI
 // (there is no identity provider on a runner), so it ships behind a flag with
 // the parts that decide trust covered by unit tests instead.
+const SSO_COOKIE = "et_sso";
+
 app.get("/api/auth/oidc/:providerId/start", async (c) => {
   const { startLogin } = await import("./auth/oidc-flow");
   const id = Number(c.req.param("providerId"));
@@ -173,9 +185,14 @@ app.get("/api/auth/oidc/:providerId/start", async (c) => {
     // From the origin the BROWSER sees, not c.req.url: behind the TLS proxy
     // the app is spoken to over plain HTTP, and an identity provider compares
     // redirect_uri exactly against the https:// one registered with it.
-    const { publicOrigin } = await import("./lib/auth");
+    const { isSecureReq, publicOrigin } = await import("./lib/auth");
     const redirectUri = `${publicOrigin(c.req.raw)}/api/auth/oidc/callback`;
-    const url = await startLogin(id, redirectUri, c.req.query("redirectTo") ?? null);
+    const { url, state } = await startLogin(id, redirectUri, c.req.query("redirectTo") ?? null);
+    // Whoever comes back must be who left. Otherwise somebody could begin a
+    // sign-in with their own account, send the last link of it to a colleague,
+    // and have them work — and type — in an account that is not theirs.
+    const secure = isSecureReq(c.req.raw) ? "; Secure" : "";
+    c.header("set-cookie", `${SSO_COOKIE}=${state}; Path=/api/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=600${secure}`);
     return c.redirect(url, 302);
   } catch (e) {
     console.warn("[oidc] start failed:", e instanceof Error ? e.message : e);
@@ -195,13 +212,18 @@ app.get("/api/auth/oidc/callback", async (c) => {
     return c.redirect("/?sso=failed", 302);
   }
   if (!state || !code) return c.redirect("/?sso=failed", 302);
+  if (cookieOf(c.req.raw, SSO_COOKIE) !== state) {
+    console.warn("[oidc] callback refused: this browser did not start that sign-in");
+    return c.redirect("/?sso=failed", 302);
+  }
   try {
     // The token exchange must send the SAME redirect_uri the authorization
     // request carried, so it is built by the same function.
-    const { cookieHeader, isSecureReq, publicOrigin } = await import("./lib/auth");
+    const { publicOrigin } = await import("./lib/auth");
     const redirectUri = `${publicOrigin(c.req.raw)}/api/auth/oidc/callback`;
-    const result = await completeLogin(state, code, redirectUri);
-    c.header("set-cookie", cookieHeader(result.sessionToken, result.expiresAt, isSecureReq(c.req.raw)));
+    const from = { req: c.req.raw, ip: clientAddress(c.req.raw, socketAddress(c)) };
+    const result = await completeLogin(from, state, code, redirectUri);
+    for (const cookie of result.cookies) c.header("set-cookie", cookie, { append: true });
     return c.redirect(safeRedirect(result.redirectTo), 302);
   } catch (e) {
     // Logged in full, shown as a generic failure: the reasons a login was

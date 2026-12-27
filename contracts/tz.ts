@@ -9,6 +9,15 @@
 // IANA offsets come from Intl, which is DST-correct per day and does not rely
 // on the database shipping timezone tables (TiDB does not).
 
+export function isTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Offset (local − UTC) in ms at a given UTC instant. */
 export function tzOffsetMs(tz: string, atUtc: Date): number {
   if (tz === "UTC") return 0;

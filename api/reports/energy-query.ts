@@ -2,6 +2,7 @@
 // UI) and the v8/D3 scheduled-report generator (xlsx/pdf). Scope "site" also
 // covers the fleet-wide case (siteId null = all sites).
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 import { withCoverage } from "./coverage";
 import { getDb } from "../queries/connection";
 import { gateways, meters, sites } from "@db/schema";
@@ -31,6 +32,8 @@ export interface EnergyReport {
   totalExportKwh: number;
 }
 
+const notFound = (what: string) => new TRPCError({ code: "NOT_FOUND", message: `${what} not found` });
+
 export async function queryEnergyReport(input: {
   scope: "meter" | "site";
   meterId?: number;
@@ -47,24 +50,21 @@ export async function queryEnergyReport(input: {
   const orgCond = input.orgId === undefined ? undefined : eq(meters.orgId, input.orgId);
 
   if (input.scope === "meter") {
-    if (!input.meterId) throw new Error("meterId is required for meter scope");
-    const m = await db.select().from(meters).where(eq(meters.id, input.meterId)).limit(1);
-    if (!m[0]) throw new Error("Meter not found");
-    if (input.orgId !== undefined && m[0].orgId !== input.orgId) throw new Error("Meter not found");
-    meterFilter = [input.meterId];
+    const m = input.meterId ? await db.select().from(meters).where(eq(meters.id, input.meterId)).limit(1) : [];
+    if (!m[0] || (input.orgId !== undefined && m[0].orgId !== input.orgId)) throw notFound("Device");
+    meterFilter = [m[0].id];
     scopeLabel = m[0].name;
   } else if (input.siteId != null) {
     const s = await db.select().from(sites).where(eq(sites.id, input.siteId)).limit(1);
-    if (!s[0]) throw new Error("Site not found");
-    if (input.orgId !== undefined && s[0].orgId !== input.orgId) throw new Error("Site not found");
+    if (!s[0] || (input.orgId !== undefined && s[0].orgId !== input.orgId)) throw notFound("Site");
     siteTz = s[0].timezone ?? "UTC";
-    // v6/R7: a device belongs to the site either directly (meters.site_id,
-    // used by direct Modbus-TCP devices) or via its gateway.
+    // v6/R7: a device is where it says itself (meters.site_id), else where its
+    // gateway is. Never both: it would be counted at two sites.
     const rows = await db
       .select({ id: meters.id })
       .from(meters)
       .innerJoin(gateways, eq(meters.gatewayId, gateways.id))
-      .where(and(sql`${meters.siteId} = ${input.siteId} or ${gateways.siteId} = ${input.siteId}`, orgCond));
+      .where(and(eq(sql`coalesce(${meters.siteId}, ${gateways.siteId})`, input.siteId), orgCond));
     meterFilter = rows.map((r) => r.id);
     scopeLabel = s[0].name;
   } else {

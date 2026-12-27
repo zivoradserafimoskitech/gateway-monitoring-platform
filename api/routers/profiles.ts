@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { eq, desc } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
-import { createRouter, authed, operator, admin } from "../middleware";
+import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
 import { commissioningSignoffs, deviceProfiles, sites, meters } from "@db/schema";
 import type { Meter } from "@db/schema";
@@ -9,8 +9,9 @@ import { siteChecklist, FRESHNESS_MS } from "../commissioning/evaluate";
 import { checklistSummary } from "@contracts/commissioning";
 import { type RegisterDef } from "@contracts/modbus";
 import { DEVICE_TYPES } from "@contracts/devices";
+import { isTimeZone } from "@contracts/tz";
 import { invalidateProfileCache } from "../mqtt/handlers";
-import { assertOrgRead, assertOrgWrite, meterOrg, orgWhere, siteOrg, stampOrg } from "../lib/org-scope";
+import { assertOrgRead, assertOrgWrite, meterOrg, orgForNew, orgWhere, siteOrg } from "../lib/org-scope";
 import {
   CANONICAL_COLUMNS,
   parseProfileCsv,
@@ -29,14 +30,7 @@ import { powerChannel, turnedAround, type RegisterWrite } from "../ems/power";
 import { removeSite } from "../orgs/removal";
 import { getTelemetryStore } from "../telemetry";
 
-// v7/C8: reject non-IANA timezones at the API boundary (Intl is the validator).
-function assertValidTz(tz: string): void {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-  } catch {
-    throw new Error(`Invalid IANA timezone: "${tz}" (e.g. Europe/Skopje, UTC)`);
-  }
-}
+const TIMEZONE = z.string().trim().max(64).refine(isTimeZone, "Unknown time zone");
 
 const registerDefSchema = z.object({
   key: z.string().min(1).max(64),
@@ -75,7 +69,7 @@ export const profilesRouter = createRouter({
   // register map decides which physical registers a control write lands on.
   // An operator in one org must not be able to re-point another org's writes,
   // so editing the map is admin-only — same bar as updateVerification below.
-  updateMap: admin
+  updateMap: engineer
     .input(
       z.object({
         id: z.number(),
@@ -101,7 +95,7 @@ export const profilesRouter = createRouter({
   // any device still references the model — removing a profile in use would
   // strand those meters with no register map (and no controllable whitelist,
   // which is a control-safety boundary, not just a display problem).
-  remove: admin.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+  remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
     const db = getDb();
     const rows = await db
       .select({ model: deviceProfiles.model })
@@ -117,7 +111,7 @@ export const profilesRouter = createRouter({
     if (inUse[0]) {
       throw new TRPCError({
         code: "CONFLICT",
-        message: `Profile ${rows[0].model} is still assigned to one or more devices`,
+        message: `Devices still use the profile "${rows[0].model}"`,
       });
     }
     await db.delete(deviceProfiles).where(eq(deviceProfiles.id, input.id));
@@ -133,7 +127,7 @@ export const profilesRouter = createRouter({
   //   → draft: revert (clears verifiedBy/verifiedAt).
   // bench_verified is deliberately NOT settable here — it is earned through
   // the guided bench-verification workflow (Task 3), never by a shortcut.
-  updateVerification: admin
+  updateVerification: engineer
     .input(
       z.object({
         id: z.number(),
@@ -173,7 +167,7 @@ export const profilesRouter = createRouter({
   // previewImport: parse + validate the CSV and (optionally) read a live
   // device's CURRENT values for each row through the poller's decode path, so
   // a wrong scale or byte order is visible BEFORE anything is saved.
-  previewImport: operator
+  previewImport: engineer
     .input(
       z.object({
         csv: z.string().min(1).max(2_000_000),
@@ -225,7 +219,7 @@ export const profilesRouter = createRouter({
   // importCsv: validate, then insert as a DRAFT profile with source="vendor".
   // sourceDocument is REQUIRED (constraint #5) — when a map turns out wrong
   // six months later, the first question is which document it came from.
-  importCsv: operator
+  importCsv: engineer
     .input(
       z.object({
         csv: z.string().min(1).max(2_000_000),
@@ -240,12 +234,7 @@ export const profilesRouter = createRouter({
     .mutation(async ({ input }) => {
       const sourceDocument = input.sourceDocument.trim();
       if (!sourceDocument) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message:
-            "sourceDocument is required — record the vendor document and revision this register map was " +
-            "transcribed from (e.g. 'Vendor X Modbus Interface Definition, Rev 2.1').",
-        });
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Name the vendor's document this register map comes from, with its revision" });
       }
       const parsed = parseProfileCsv(input.csv, sanitizeMapping(input.mapping));
       const errors: ImportError[] = [...parsed.errors, ...validateImportRows(parsed.rows)];
@@ -263,7 +252,7 @@ export const profilesRouter = createRouter({
       const db = getDb();
       const existing = await db.select().from(deviceProfiles).where(eq(deviceProfiles.model, input.model)).limit(1);
       if (existing[0]) {
-        throw new TRPCError({ code: "CONFLICT", message: `a profile with model '${input.model}' already exists` });
+        throw new TRPCError({ code: "CONFLICT", message: `A profile with the model "${input.model}" already exists` });
       }
       const { registerMap, controllable } = rowsToProfileMaps(parsed.rows);
       const inserted = await db
@@ -318,7 +307,7 @@ export const profilesRouter = createRouter({
   // Step 1 — read verification: poll EVERY key in the register map via the
   // T2 live-read path and flag declared min/max violations plus scaling-error
   // heuristics (SoC > 100 %, voltage > 1000 V, power beyond the nameplate).
-  verifyRead: operator
+  verifyRead: engineer
     .input(z.object({ profileId: z.number(), deviceId: z.number() }))
     .mutation(async ({ input, ctx }) => {
       const profile = await loadProfile(input.profileId);
@@ -356,7 +345,7 @@ export const profilesRouter = createRouter({
   // Step 2 — which way round the device counts. First a small discharge is
   // commanded, through the same control path as everything else: on a draft
   // profile that requires allowUnverifiedControl.
-  signTestPower: operator
+  signTestPower: engineer
     .input(z.object({ profileId: z.number(), deviceId: z.number(), run: z.boolean() }))
     .mutation(async ({ input, ctx }) => {
       const profile = await loadProfile(input.profileId);
@@ -374,7 +363,7 @@ export const profilesRouter = createRouter({
   // Then the operator says what the battery does. What its register shows at
   // that moment is read here: a person who had to report both used to turn the
   // sign back when the test was repeated on a profile that was right already.
-  verifySign: operator
+  verifySign: engineer
     .input(
       z.object({
         profileId: z.number(),
@@ -426,7 +415,7 @@ export const profilesRouter = createRouter({
   // and the T1 draft gate; a draft profile without the override surfaces the
   // ControlError BY DESIGN), then read the register back and show the raw
   // register value alongside the scaled engineering value.
-  verifyControlRoundTrip: operator
+  verifyControlRoundTrip: engineer
     .input(
       z.object({
         profileId: z.number(),
@@ -486,7 +475,7 @@ export const profilesRouter = createRouter({
   // what (firmware + serial + tested notes), and CLEAR the commissioning
   // override. Refuses when the profile has a controllable power setpoint but
   // the sign convention was never recorded (dischargePositive IS NULL).
-  completeBenchVerification: admin
+  completeBenchVerification: engineer
     .input(
       z.object({
         profileId: z.number(),
@@ -615,45 +604,42 @@ export const sitesRouter = createRouter({
     return db.select().from(sites).where(orgWhere(ctx.user, sites.orgId)).orderBy(desc(sites.createdAt), desc(sites.id));
   }),
 
-  create: operator
+  create: engineer
     .input(
       z.object({
         name: z.string().min(1).max(255),
         address: z.string().max(500).optional(),
-        timezone: z.string().max(64).optional(),
+        timezone: TIMEZONE.default("UTC"),
         orgId: z.number().optional(), // v8/D2: superadmin only; others get their own org stamped
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const tz = input.timezone?.trim() || "UTC";
-      assertValidTz(tz);
       const db = getDb();
       const inserted = await db
         .insert(sites)
-        .values({ name: input.name, address: input.address ?? null, timezone: tz, orgId: stampOrg(ctx.user, input.orgId) })
+        .values({ name: input.name, address: input.address ?? null, timezone: input.timezone, orgId: await orgForNew(ctx.user, { orgId: input.orgId }) })
         .$returningId();
       const rows = await db.select().from(sites).where(eq(sites.id, inserted[0].id)).limit(1);
       return rows[0];
     }),
 
-  update: operator
+  update: engineer
     .input(
       z.object({
         id: z.number(),
         name: z.string().min(1).max(255).optional(),
         address: z.string().max(500).nullable().optional(),
-        timezone: z.string().max(64).optional(),
+        timezone: TIMEZONE.optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const { id, ...patch } = input;
-      if (patch.timezone) assertValidTz(patch.timezone);
       assertOrgWrite(ctx.user, await siteOrg(id), "Site");
       await getDb().update(sites).set(patch).where(eq(sites.id, id));
       return { ok: true };
     }),
 
-  remove: operator.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
+  remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
     const [site] = await getDb().select().from(sites).where(eq(sites.id, input.id)).limit(1);
     assertOrgWrite(ctx.user, site?.orgId, "Site");
     ctx.audit.note = site.name;
@@ -692,7 +678,7 @@ export const sitesRouter = createRouter({
   // steps: a site can be signed and still show failures, which is exactly what
   // should happen when a gateway drops after handover — the signature records
   // what somebody saw, not what is true now.
-  signCommissioning: operator
+  signCommissioning: engineer
     .input(
       z.object({
         siteId: z.number(),
@@ -732,7 +718,7 @@ export const sitesRouter = createRouter({
       return { ok: true };
     }),
 
-  unsignCommissioning: operator.input(z.object({ siteId: z.number() })).mutation(async ({ ctx, input }) => {
+  unsignCommissioning: engineer.input(z.object({ siteId: z.number() })).mutation(async ({ ctx, input }) => {
     assertOrgWrite(ctx.user, await siteOrg(input.siteId), "Site");
     await getDb().delete(commissioningSignoffs).where(eq(commissioningSignoffs.siteId, input.siteId));
     return { ok: true };

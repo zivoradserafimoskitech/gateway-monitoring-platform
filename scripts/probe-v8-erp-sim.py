@@ -39,12 +39,12 @@ def trpc_proc(path, token, payload=None, query=False):
     return s, row
 
 # 1) admin login -> session token
-s, r = trpc_proc("auth.login", None, {"email": ADMIN_EMAIL, "password": ADMIN_PW})
+s, r = trpc_proc("auth.login", None, {"email": ADMIN_EMAIL, "password": ADMIN_PW, "embedded": True})
 token = (((r or {}).get("result") or {}).get("data") or {}).get("json", {}).get("token")
 check("admin login returns session token", s == 200 and token)
 
-# 2) create a temporary API key (viewer = read-only, like the ERP will use)
-s, r = trpc_proc("apiKeys.create", token, {"name": "erp-sim-probe", "role": "viewer"})
+# 2) create a temporary API key (no scopes = read only, like the ERP will use)
+s, r = trpc_proc("apiKeys.create", token, {"name": "erp-sim-probe"})
 j = (((r or {}).get("result") or {}).get("data") or {}).get("json") or {}
 api_key, key_id = j.get("key"), j.get("id")
 check("apiKeys.create returns etk_ key once", s == 200 and isinstance(api_key, str) and api_key.startswith("etk_"), j.get("error") or key_id)
