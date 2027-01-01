@@ -24,9 +24,9 @@ them, their silence means nothing.
    and the platform client's auth (`MQTT_USERNAME`/`MQTT_PASSWORD`).
 3. Restart the broker, then confirm the watchdog alarm auto-resolves
    (within ~1 min — the watchdog ticks every 60 s).
-4. Gateways reconnect and backfill from their own buffers if they have any;
-   otherwise there is a telemetry gap for the outage window. The local WAL
-   only protects rows that already reached the platform.
+4. Gateways reconnect and send what they kept, if they can. Otherwise nothing is
+   known of that time: reports spread what the counters show over it and mark it
+   as estimated.
 
 **Escalate if:** broker won't stay up > 10 min, or TLS handshake failures
 persist after cert renewal.
@@ -49,23 +49,30 @@ has answered in the last 5 minutes"; direct-TCP devices stale in the UI.
    a device that recovers resumes on its own — no restart needed.
 5. Watchdog auto-resolves once a poll succeeds.
 
-## 3. Database unreachable
+## 3. Measurements cannot be stored
 
-**Symptoms:** API errors/timeouts; telemetry rows pile up in the WAL;
-`enertrek_telemetry_rows_failed_total` climbs; watchdog may also fire
-(poll attempts fail at the persistence step).
+**Symptoms:** critical alarm "Platform: measurements cannot be stored …";
+`enertrek_telemetry_stuck_seconds` above 0 and `enertrek_telemetry_wal_bytes`
+growing in `/metrics`; API errors if it is the MySQL database that is away.
+
+**What happens meanwhile:** nothing is lost. Measurements are in files of the
+replica that received them (`TELEMETRY_WAL_DIR`, by default `data/wal`), up to
+`TELEMETRY_WAL_MAX_MB` (1 GB, some ten million samples). Above that the oldest are
+given up, and `enertrek_telemetry_rows_dropped_total` counts them.
 
 **Actions:**
-1. Verify connectivity to MySQL/TiDB (`DATABASE_URL`) — network, credentials,
-   server up. The batch writer retries with backoff; **rows are safe** in
-   `data/wal/` while this lasts.
-2. Fix the DB. On recovery the writer drains the WAL automatically —
-   confirm with `/metrics` (rows-written catches up, failed counter stops
-   growing) and check `data/wal/` empties.
-3. If the app was restarted/crashed during the outage, see runbook 5.
+1. Is the database up, and is there room on its disk? `docker compose -f
+   docker-compose.prod.yml ps`, then the log of `timescale` or `mysql`. The log of
+   the application has the reason after `[telemetry]`.
+2. Put it right. Within 15 s the newest measurements are written, then the ones
+   that waited. The files go away and the alarm closes by itself.
+3. Was the application restarted in between? Then it takes over the files it finds.
 
-**Do not:** delete `data/wal/` to "clear the backlog" — that is the
-backlog. Only rows that exhausted retries land in the failed counter.
+**Do not** delete the files to "clear the backlog": they are the backlog.
+
+**A few measurements are refused** (`enertrek_telemetry_rows_failed_total`):
+the database takes the others, but not these. They are in `refused.jsonl` next to
+the other files, each with the reason.
 
 ## 4. Alarm flood
 
@@ -91,41 +98,24 @@ each, people called again because nobody acknowledged.
 Settings → Notifications for the reason, use *Send a test* on the channel, and
 see `enertrek_outbox_waiting` / `enertrek_outbox_failed_last_day` in `/metrics`.
 
-## 5. WAL replay after crash/restart
+## 5. The application was killed
 
-**Symptoms:** app was killed (OOM, deploy, power) while telemetry was
-queued.
+**What happens automatically:** measurements that were not in the database yet are
+in the files of that replica, and are written when it starts again. At most one
+batch of them is stored twice, which changes neither energies nor averages much.
+Leases run out after 90 s (two minutes for the energy controller), so the other
+replica goes on with polling and with control, from what each device was last told.
 
-**What happens automatically:** on boot the WAL writer rotates any
-`data/wal/pending.jsonl` left by the crash into a replay segment and
-replays every `f-*.jsonl` segment before/while accepting new rows
-(`api/telemetry/index.ts`). Semantics are **at-least-once** — a few
-boundary rows may be written twice. Telemetry has no unique constraint;
-energy reports are unaffected because they use counter deltas.
+**Actions:** none, normally. Look whether `data/wal` is empty again after a
+minute. A line that was cut off in the middle is skipped.
 
-**Actions:**
-1. Nothing, normally — verify instead: `data/wal/` should drain to no
-   leftover `f-*.jsonl`; `/metrics` rows-written catches up.
-2. If a segment is corrupt (truncated final line from the crash), the
-   replay logs the failure; salvage by removing the malformed last line of
-   that file with the app stopped, then start the app.
-3. `scripts/wal-crash-child.ts` + the v7 WAL probe
-   (`scripts/probe-v7-wal.ts`) reproduce/verify this path on a test
-   deployment.
+If it is killed again and again, look at its memory (`docker stats`) and at the
+last lines of its log.
 
-## 6. Restore from backup (DR)
+## 6. Bringing back a backup
 
-Follow `docs/runbook-backup-dr.md` exactly. Summary:
-
-1. `npx tsx scripts/restore-db.ts <backup-dir> --verify` — check the
-   backup **before** touching anything.
-2. `ALLOW_UNSAFE_PROD=1 npx tsx scripts/restore-db.ts <backup-dir> --yes` —
-   DESTRUCTIVE replace of all 15 tables; both safeguards are mandatory on
-   non-local databases.
-3. Restart the app; the WAL replays rows queued since the backup moment
-   (at-least-once, boundary duplicates possible — harmless to energy
-   reports).
-4. Expect users to log in again (sessions restored from backup state).
+`docs/runbook-backup-dr.md`: what a backup holds, how to put it back on this
+machine or on a new one, and how to try it.
 
 ---
 
@@ -137,6 +127,6 @@ Follow `docs/runbook-backup-dr.md` exactly. Summary:
 | Messages and events that wait or were given up | `enertrek_outbox_waiting`, `enertrek_outbox_failed_last_day` (`queue="alarm-messages"`, `"webhooks"`) in `/metrics` |
 | Prometheus metrics | `GET /metrics` (unauthenticated by design — restrict at proxy) |
 | Access/error log with request ids | app stdout (`x-request-id` header per call) |
-| Telemetry WAL | `data/wal/` (`pending.jsonl` + `f-*.jsonl` segments) |
-| Backup/restore scripts | `scripts/backup-db.ts`, `scripts/restore-db.ts` |
+| Measurements that are not in the database yet | `data/wal` of each replica (`pending.jsonl`, `f-*.jsonl`) |
+| Backup and restore | `deploy/backup.sh`, `deploy/restore.sh` |
 | Control audit trail | `commands` table (every attempt, success and failure) |

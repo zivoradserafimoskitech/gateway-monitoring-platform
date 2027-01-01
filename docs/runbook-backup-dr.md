@@ -1,77 +1,98 @@
-# Backup & disaster-recovery runbook (v7/C10)
+# Backup and restore
 
-> **Tested 2026-08-13** — full backup→scratch-restore drill executed green
-> (see `docs/DRILL-EVIDENCE.md`). Drill script:
-> `ALLOW_DR_DRILL=1 npx tsx scripts/dr/backup-restore-drill.ts` (dry-run
-> without the env flag). Drills run quarterly; next: 2026-11-13.
+`deploy/backup.sh` copies everything that `docker-compose.prod.yml` consists of
+into one folder, while the platform goes on working. `deploy/restore.sh` puts
+such a folder back, on the same machine or on a new one.
 
-## What is backed up
+| File | What is in it |
+|---|---|
+| `platform.sql.gz` | MySQL: organizations, people and their second factor, devices, register maps, settings, alarms, the record of actions — every table, from one moment |
+| `telemetry.dump` | TimescaleDB: samples and quarter-hours |
+| `broker.tar.gz` | EMQX: the account of every gateway. Without it no gateway could connect until its account is made again |
+| `settings.tar.gz` | `.env` and `deploy/certs` |
 
-`scripts/backup-db.ts` dumps **all 22 tables** (metadata, telemetry raw +
-hourly rollups, alarms, users, audit log, notification config, orgs, API
-keys, EMS schedules/plans, report schedules, OTA jobs — everything in
-MySQL) to a timestamped directory of gzip'd JSONL files plus a
-`manifest.json` (per-table row counts, column counts, creation timestamp).
-Row identity (primary keys) is preserved, so a restore reproduces the exact
-pre-loss state. (Until audit wave 3 the backup covered only the v7 15-table
-list — the v8/v9 tables were added after the 2026-08-13 drill exposed the
-gap; see Finding A in `docs/DRILL-EVIDENCE.md`.)
+`.env` holds `MFA_ENCRYPTION_KEY`. Without that very key nobody's second factor
+and no secret of a sign-in provider can be read from the database, so the
+databases alone are not enough. It also means that the folder holds every secret
+of the platform: the script makes it readable for its owner only. Keep it that
+way where you copy it to.
 
-## Scheduled backups
+Not in it: organization exports (`exports` volume), which can be made again, and
+measurements that are not in the database yet (`wal-1`, `wal-2`), which there
+are only while the database is away.
+
+## Every night
 
 ```cron
-# /etc/crontab — nightly at 02:15, keep 14 days
-15 2 * * * root cd /opt/enertrek-cloud && npx tsx scripts/backup-db.ts /var/backups/enertrek >> /var/log/enertrek-backup.log 2>&1
-20 2 * * * root find /var/backups/enertrek -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
+# /etc/cron.d/volttrade — at 02:15, kept for 14 days
+15 2 * * * root cd /opt/volttrade && sh deploy/backup.sh /var/backups/volttrade 14 >> /var/log/volttrade-backup.log 2>&1
 ```
 
-Copy the backup directory off-box (object storage / second host) — a backup on
-the same disk as the database is not a DR strategy.
+- **Copy the folder to another machine or an object store.** A backup on the
+  disk of the database is lost together with it.
+- **See that it is made.** The script ends with an error, and leaves a folder
+  called `….unfinished`, when anything is missing: let cron mail its output, or
+  watch the age of the newest folder.
+- Samples make up most of it, and they are kept for `TELEMETRY_RAW_DAYS`. If the
+  night is too short for a large fleet, use the continuous backup of a managed
+  TimescaleDB, or [pgBackRest](https://pgbackrest.org), for that database.
 
-## Restore (disaster recovery)
+### Databases outside the stack
 
-1. Provision a fresh MySQL/TiDB and apply the migrations (`db/migrations/*.sql`)
-   — or reuse the existing server.
-2. Verify the backup **before** touching anything:
+Where `.env` sets `DATABASE_URL` or `TIMESCALE_URL`, that database runs somewhere
+else. The script says so and leaves it out: use the backups of the provider, or
+from any machine that reaches it
 
-   ```bash
-   npx tsx scripts/restore-db.ts /var/backups/enertrek/<stamp> --verify
-   # prints per-table counts; refuses incomplete/corrupt backups
-   ```
+```bash
+mysqldump -h HOST -u USER -p --single-transaction --quick --hex-blob \
+  --no-tablespaces --set-gtid-purged=OFF DATABASE | gzip > platform.sql.gz
+pg_dump "$TIMESCALE_URL" -Fc > telemetry.dump
+```
 
-3. Restore (DESTRUCTIVE — empties every table and replaces it with the backup):
+The same `mysqldump` is the backup of an installation without the compose stack,
+which keeps its measurements in MySQL too.
 
-   ```bash
-   ALLOW_UNSAFE_PROD=1 npx tsx scripts/restore-db.ts /var/backups/enertrek/<stamp> --yes
-   ```
+## Bringing it back
 
-   Both safeguards are mandatory on non-local databases: the
-   `ALLOW_UNSAFE_PROD=1` environment opt-in and the `--yes` confirmation flag.
+On the same machine:
 
-4. Restart the application. The ingestion WAL (`data/wal/`) replays any rows
-   queued between the backup moment and the outage — at-least-once, so a few
-   boundary duplicates are possible (telemetry has no unique constraint; they
-   do not distort energy reports because those use counter deltas).
+```bash
+sh deploy/restore.sh /var/backups/volttrade/2027-01-01T021500Z
+```
 
-## Failure modes & notes
+It asks first, because **everything that is there now is replaced**. Then it stops
+the application, fills both databases and the broker, and starts everything again.
 
-- **RPO** = backup interval (24 h with the cron above; lower it for stricter
-  RPO). **RTO** = time to provision MySQL + restore (~minutes for typical
-  fleets; telemetry volume dominates).
-- Restoring kills active **sessions** (users log in again) and replays the
-  escalation/maintenance state from the backup — expected.
-- The restore aborts if the manifest disagrees with the file contents
-  (truncated/corrupt backup) instead of writing partial state.
-- Generated columns (`alarms.active_dedup_key`) are stripped on restore —
-  MySQL recomputes them.
-- Verified by `scripts/probe-v7-backup.ts` (canary loss → full recovery,
-  guard refusal without opt-in, `--verify` consistency check) — re-run green
-  on 2026-08-13 against the 22-table backup.
-- Non-destructive drill: `scripts/dr/backup-restore-drill.ts` restores the 7
-  audit tables (`users, sites, meters, gateways, ems_plans, api_keys,
-  audit_log`) into a scratch database `volttrade_dr_drill` on the same
-  server, compares row counts + per-table id checksums, and drops ONLY the
-  scratch database. Requires `ALLOW_DR_DRILL=1`; if `CREATE DATABASE` is not
-  permitted it falls back to backup-vs-live count/checksum verification and
-  says so loudly. Last executed 2026-08-13 — PASS
-  (`docs/DRILL-EVIDENCE.md`).
+On a new machine: Docker, the same version of this repository, and the folder.
+
+```bash
+tar xzf /path/to/2027-01-01T021500Z/settings.tar.gz     # in the repository: .env and deploy/certs
+docker compose -f docker-compose.prod.yml build
+sh deploy/restore.sh /path/to/2027-01-01T021500Z
+```
+
+Then point the DNS name to it. The gateways connect by themselves: same name,
+same certificate, same accounts.
+
+- A backup of an **earlier version** is brought to the current schema when the
+  application starts. A later version cannot be put into an earlier one.
+- People who signed in after the backup have to sign in again.
+- What was measured between the backup and the loss is gone, unless the gateways
+  keep it themselves and send it again. Measurements that were still waiting in
+  `wal-1` and `wal-2` on the same machine are written when it starts.
+- The EMS reads from the database what each device was last told, and goes on
+  from there. Look at the batteries after a restore: a command given after the
+  backup is not known to it.
+
+## Trying it
+
+A backup that was never restored is a hope. Once in three months, on another
+machine: restore the newest folder as above with `PUBLIC_URL` changed in `.env`,
+sign in, and compare the number of devices and the newest measurement with the
+real installation. Do **not** let it reach the real devices: no route to their
+addresses, and no gateway that points to it.
+
+Executed on 2027-01-01 against the stack as shipped: backup taken, all volumes
+deleted, restored from the folder alone. 48 tables with the same checksum, the
+same samples and quarter-hours (MD5), and the gateway reported again with its own
+account. See `docs/DRILL-EVIDENCE.md`.

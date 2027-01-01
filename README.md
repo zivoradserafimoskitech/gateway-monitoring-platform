@@ -138,18 +138,19 @@ that change behaviour most:
 | `npm run test:e2e` | Playwright end-to-end tests |
 | `npm run broker` / `npm run simulator` | Local MQTT broker and device simulator |
 
-Continuous integration runs typecheck, lint, unit tests with coverage
-thresholds, the build, and an npm audit gate that hard-fails on any
-high or critical advisory.
+Continuous integration (`docs/ci.md`) runs typecheck, lint, unit tests with
+coverage thresholds, every suite against a real MySQL and a real TimescaleDB, the
+build, the production image, and an npm audit gate that hard-fails on any high or
+critical advisory.
 
 ## Operational notes
 
 - **Schema changes:** see `db/migrations/README.md`.
-- **Tests (v5 #23):** `npm test` (vitest, `tests/`) — codec offset/stride,
-  CSV formula-injection guard, poller backoff/transport classification,
-  offline thresholds, G30 unit-hint normalization. E2E harnesses:
-  `npx tsx scripts/test-esmu-e2e.ts`, `scripts/test-pv-e2e.ts`.
-- **Destructive scripts** (`cleanup-*`, `clear-telemetry`, `repair-orphans`)
+- **Tests:** `npm test`. Most of `tests/` needs real databases and is skipped
+  without them: see "Tests against real databases" in `docs/ci.md`.
+- **Backup:** `deploy/backup.sh` and `deploy/restore.sh`, see
+  `docs/runbook-backup-dr.md`.
+- **Destructive scripts** (`cleanup-*`, `clear-telemetry`)
   refuse to run against a non-local `DATABASE_URL` unless `ALLOW_UNSAFE_PROD=1`
   is set (v5 #22).
 - **Optional hardening env:** `API_TOKEN` (Bearer guard on /api/trpc/*) +
@@ -165,8 +166,9 @@ high or critical advisory.
   `engineer` also sets up sites, devices, limits and schedules, `admin` also
   decides about people, keys and the record. They are per organization
   (`contracts/roles.ts`).
-- **Day/timezone policy (v5 #8):** all server-side "day" bucketing is UTC
-  (epoch-based); the browser renders in its local tz. One conversion point.
+- **Days and time zones:** everything is stored in UTC. A day, in reports and on
+  the dashboard, is the one at the site (`sites.timezone`), also when the clocks
+  change; the intervals of the REST interface begin at midnight UTC.
 - **Error reporting (audit wave 4):** set `SENTRY_DSN` to push background-task
   failures (EMS tick, poller loop, report scheduler, unhandled rejections) to
   Sentry. The reporter (`api/lib/error-reporting.ts`) speaks the Sentry HTTP

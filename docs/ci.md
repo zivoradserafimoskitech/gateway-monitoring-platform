@@ -4,10 +4,26 @@ Pipeline: `.github/workflows/ci.yml` (D7).
 
 | Job | Trigger | Gates |
 | --- | --- | --- |
-| `quality` | push / PR to `main`, or `workflow_dispatch` on any branch | lockfile registry guard → `npm ci` → typecheck (`npm run check`, i.e. `tsc -b` — the root `tsconfig.json` is a solution file, plain `tsc --noEmit` would no-op) → schema snapshot up to date → `npm run lint` → `npm run test:coverage` (vitest v8 coverage, thresholds enforced) → `npm run build` → npm audit gate (runtime deps, high+) → npm audit report (dev deps, informational) |
-| `databases` | same | a real MySQL and a real TimescaleDB: a new database equals a migrated one, interrupted setups recover, reports from the aggregate equal reports from raw rows |
+| `quality` | push / PR to `main`, or `workflow_dispatch` on any branch | lockfile registry guard → `npm ci` → typecheck (`npm run check`, i.e. `tsc -b` — the root `tsconfig.json` is a solution file, plain `tsc --noEmit` would no-op; it covers the application, `scripts/`, `tests/` and the configuration files) → schema snapshot up to date → `npm run lint` → `npm run test:coverage` (vitest v8 coverage, thresholds enforced) → `npm run build` → npm audit gate (runtime deps, high+) → npm audit report (dev deps, informational) |
+| `databases` | same | every suite in `tests/` against a real MySQL and a real TimescaleDB: a new database equals a migrated one, interrupted setups recover, both stores measure the same, control, alarms, accounts, reports |
 | `images` | same | builds the production image, starts `docker-compose.prod.yml` from nothing and asks it whether it is ready |
 | `e2e` | `workflow_dispatch` only | Playwright chromium specs against a live dev server backed by a `mysql:8.4` service container the job starts itself |
+
+## Tests against real databases
+
+The suites in `tests/` that need a database make one of their own, with a name of
+its own, and drop it afterwards. Without these settings they are skipped:
+
+```bash
+docker run -d --name t-mysql -e MYSQL_ROOT_PASSWORD=root -p 127.0.0.1:3307:3306 mysql:8.4
+docker run -d --name t-ts -e POSTGRES_PASSWORD=ts -p 127.0.0.1:5433:5432 timescale/timescaledb:2.17.2-pg16
+
+MYSQL_TEST_URL=mysql://root:root@127.0.0.1:3307 \
+TIMESCALE_TEST_URL=postgres://postgres:ts@127.0.0.1:5433/postgres npm test
+```
+
+`MYSQL_REQUIRED=1` and `TIMESCALE_REQUIRED=1`, which CI sets, turn a database that
+cannot be reached into a failure.
 
 ## Coverage (D7.3)
 

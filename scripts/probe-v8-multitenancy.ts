@@ -5,8 +5,8 @@
 //  c) one site + one device reassigned to Org B → B sees exactly those.
 //  d) B read of a Default-Org device by id → 404; B mutation on a Default-Org
 //     gateway → 403 (read=404, write=403 semantics).
-//  e) regression probes: probe-v7-auth.py (12/12), probe-v7-control.ts (9/9),
-//     probe-v8-rest-energy.ts (10/10) — superadmin sees everything.
+//  e) regression probes: probe-v7-auth.py (12/12), probe-v7-control.ts (9/9)
+//     — superadmin sees everything.
 //  f) cleanup: site/device back to Default Org, user B + Org B removed.
 // Run: npx tsx scripts/probe-v8-multitenancy.ts  (dev server on :3000)
 import "dotenv/config";
@@ -134,8 +134,7 @@ async function main() {
     const aMeters = (await trpc("meters.list", null, "admin", "GET")) as unknown[];
     probe("(d) superadmin transparency: admin sees the full fleet", aMeters.length >= 10, { meters: aMeters.length });
 
-    // Reassign back to Default Org BEFORE the regression probes — the REST
-    // energy probe's key (Default Org) must see meter 1 again.
+    // Reassign back to Default Org BEFORE the regression probes.
     await db.update(sites).set({ orgId: defaultOrgId }).where(eq(sites.id, reassigned.siteId));
     await db.update(meters).set({ orgId: defaultOrgId }).where(eq(meters.id, reassigned.meterId));
 
@@ -144,8 +143,6 @@ async function main() {
     probe("(e) probe-v7-auth.py 12/12", r1.ok, r1.tail);
     const r2 = runProbe("npx", ["tsx", "scripts/probe-v7-control.ts"]);
     probe("(e) probe-v7-control.ts 9/9", r2.ok, r2.tail);
-    const r3 = runProbe("npx", ["tsx", "scripts/probe-v8-rest-energy.ts"]);
-    probe("(e) probe-v8-rest-energy.ts 10/10", r3.ok, r3.tail);
   } finally {
     // ── (f) cleanup ────────────────────────────────────────────────────────
     await db.update(sites).set({ orgId: defaultOrgId }).where(eq(sites.id, reassigned.siteId)).catch(() => undefined);

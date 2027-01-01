@@ -1,4 +1,40 @@
+# Evidence of the drills
+
+What was really broken on purpose and brought back. The procedure is in
+`docs/runbook-backup-dr.md`; drills of the running system (a replica killed, both
+replaced) are in `docs/ha.md`.
+
+## 2027-01-01: everything lost, brought back from one folder
+
+The stack of `docker-compose.prod.yml` (two replicas, nginx, MySQL, TimescaleDB, two
+EMQX) on one machine. A gateway with its own broker account reports every second.
+
+| Step | Result |
+|---|---|
+| `deploy/backup.sh` while the gateway reports | 2 s, four files |
+| `docker compose down -v`, and `.env` and the certificates deleted | nothing left but the folder |
+| `settings.tar.gz` unpacked, `deploy/restore.sh` | 22 s until everything is healthy |
+| MySQL, `CHECKSUM TABLE` of the 48 tables that do not change by themselves | the same |
+| TimescaleDB, MD5 over all samples and quarter-hours; chunks, background jobs, applied files | the same |
+| Names in Cyrillic | the same |
+| The gateway signs in to the broker with the account it had | connected, 19 of 19 messages confirmed, 19 more samples in the database |
+
+Also tried: a stopped database makes the backup fail (exit 1, folder
+`….unfinished`); an answer other than "replace" changes nothing; a database outside the
+stack is named and left out; folders older than the given number of days are deleted,
+others in the same place are not.
+
+Not tried: a history of many gigabytes, and a restore by somebody who did not write
+the scripts.
+
+---
+
 # DR drill evidence — 2026-08-13 (audit wave 3, "DR tested")
+
+> The scripts of this drill (`scripts/backup-db.ts`, `scripts/restore-db.ts`,
+> `scripts/dr/backup-restore-drill.ts`) have been replaced. They copied a fixed list
+> of tables that had fallen behind (22 of 54), nothing from TimescaleDB, and no
+> account of any gateway.
 
 Scope: backup → restore drill (DR-1) and embedded-broker failover drill (DR-2)
 on the VoltTrade Cloud demo environment (TiDB Serverless + embedded aedes dev
@@ -178,8 +214,5 @@ server in one cycle:
 
 ## Schedule
 
-DR drills run **quarterly**: next drill **2026-11-13** (backup→scratch
-restore + one component kill; rotate the killed component: broker → app
-replica → DB failover simulation). Drill script:
-`ALLOW_DR_DRILL=1 npx tsx scripts/dr/backup-restore-drill.ts` (dry-run
-without the env flag). Evidence template = this file.
+Once in three months: a restore of the newest backup on another machine, and one
+component killed (broker, application replica, database in turn).

@@ -8,7 +8,7 @@ availability are excluded (see §7).
 ## 1. Service description
 
 Cloud energy monitoring: telemetry ingest (MQTT gateways + Modbus TCP
-poller), storage with rollups, dashboards/reports, alarm rules with
+poller), storage, dashboards/reports, alarm rules with
 notification/escalation, device control (setpoints/curtailment), REST v1
 API, Prometheus metrics endpoint.
 
@@ -22,10 +22,9 @@ API, Prometheus metrics endpoint.
 - Measured as: HTTP 200 on the app health surface and successful telemetry
   ingest commits, sampled [1 min] intervals, excluding maintenance windows
   (§6) and exclusions (§7).
-- The platform is single-node by default (app + embedded broker). Achieving
-  99.9% requires the Premium deployment pattern: managed/HA database
-  (e.g. TiDB Cloud), external HA MQTT broker (`MQTT_URL`), and a standby
-  app instance behind the reverse proxy.
+- The production stack (`docs/ha.md`) has two replicas of the application and two
+  brokers, on one machine and with one database each. 99.9% needs more than one
+  machine, and databases with a standby of their own.
 
 ## 3. Data durability: RPO / RTO
 
@@ -34,14 +33,16 @@ deployed configuration:
 
 | Layer | Mechanism | Contribution |
 |---|---|---|
-| Ingest queue | Telemetry WAL (`data/wal/`, replay on boot, at-least-once) | Survives app crash/restart with **zero loss of received rows** |
-| Raw telemetry | 90-day retention (`TELEMETRY_RAW_DAYS`, default 90) + hourly rollups retained beyond | History survives raw-data pruning |
-| Database | Nightly `scripts/backup-db.ts` (all 15 tables, gzip JSONL + manifest), off-box copy | **RPO = [24 h]** (= backup interval; schedule more often for stricter RPO) |
-| Restore | `scripts/restore-db.ts --verify` then restore + WAL replay | **RTO = [4 h]** typical (minutes to provision DB + restore for typical fleets; telemetry volume dominates) |
+| Measurements that have arrived | Files next to the application until the database has them (`TELEMETRY_WAL_DIR`, at most `TELEMETRY_WAL_MAX_MB`) | Survive a crash of the application and an outage of the database |
+| History | Samples for `TELEMETRY_RAW_DAYS` (default 90), quarter-hours for good | Energy and reports of years ago |
+| Backup | Every night `deploy/backup.sh` (both databases, gateway accounts, settings), copied to another machine | **RPO = [24 h]** (= how often it runs; more often for a stricter RPO) |
+| Restore | `deploy/restore.sh`, on the same machine or a new one | **RTO = [4 h]** (22 s for a small installation with everything at hand; a new machine, and the size of the history, take the time) |
 
 - Contractual **RPO: [24 h]**, **RTO: [4 h]** for the Standard tier.
-  Premium: RPO [1 h] via 1-hourly backup cron, RTO [1 h] with warm standby.
-- Verified by `scripts/probe-v7-backup.ts` and `scripts/probe-v7-wal.ts`.
+  Premium: RPO [1 h] with a backup every hour, RTO [1 h] with warm standby.
+- Executed for real: `docs/DRILL-EVIDENCE.md` (backup and restore), `docs/ha.md`
+  (a replica killed, both replaced one after the other). Checked with every change
+  of the code: `tests/batch-writer.test.ts`.
 
 ## 4. Support tiers & response times
 
@@ -69,8 +70,9 @@ Premium.
 - Scheduled maintenance: [Tue/Thu 02:00–04:00 local], announced ≥ [48 h]
   in advance by email. Emergency security patches may be applied with
   [4 h] notice.
-- During a window, ingest continues to buffer in the WAL and replays after
-  restart — short windows cause **no data loss**, only delayed visibility.
+- The replicas are replaced one after the other, so that an update loses no
+  measurement (`docs/ha.md`, "Updating"). If the database is down for
+  maintenance, measurements wait in files and are written afterwards.
 
 ## 7. Exclusions
 
@@ -85,6 +87,6 @@ Premium.
 ## 8. Reporting & review
 
 Monthly SLA report: availability %, S1/S2 incidents with timeline (from
-audit log + watchdog alarm history), backup success rate (verify via
-`--verify` spot checks), capacity/telemetry volume trend. Quarterly review to
+audit log + watchdog alarm history), backups made and the last one that was
+restored as a trial, capacity/telemetry volume trend. Quarterly review to
 re-baseline tiers against actual `/metrics` history.

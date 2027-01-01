@@ -19,8 +19,8 @@ flowchart LR
         MQT[MQTT ingest<br/>api/mqtt/* — auto-provision,<br/>G30 JSON + C30 RTU decode]
         POL[Modbus TCP poller<br/>api/poller/* — per-device loop,<br/>read blocks, backoff]
         DEC[Modbus codec<br/>api/modbus.ts + RegisterDef maps<br/>contracts/modbus.ts]
-        WAL[WAL batch writer<br/>data/wal/ → bulk insert<br/>api/telemetry/index.ts]
-        DB[(TiDB / MySQL<br/>telemetry raw 90 d + hourly rollup<br/>metadata, alarms, users, audit)]
+        WAL[Batch writer<br/>files while the database is away<br/>api/telemetry/writer.ts]
+        DB[(MySQL / TiDB: metadata, alarms, people, audit<br/>TimescaleDB or MySQL:<br/>samples 90 d, quarter-hours for good)]
         EMS[EMS controller<br/>schedules / peak shaving<br/>api/ems/controller.ts]
         API[HTTP :3000<br/>tRPC /api/trpc + REST /api/v1<br/>api/boot.ts]
         WD[Watchdog + /metrics<br/>api/lib/observability.ts]
@@ -64,17 +64,23 @@ evaluation per sample, and the WAL batch writer.
 
 ## Storage
 
-- **WAL batch writer** (`api/telemetry/index.ts`): rows append to
-  `data/wal/pending.jsonl` and flush in bulk; segments replay on boot
-  (at-least-once — boundary duplicates harmless, reports use counter
-  deltas). Rows that exhaust retries surface in
-  `enertrek_telemetry_rows_failed_total`.
-- **MySQL/TiDB store** (default): raw `telemetry` rows kept
-  `TELEMETRY_RAW_DAYS` (default **90**); an hourly rollup job aggregates
-  closed hours into `telemetry_hourly` (counter-reset-safe) and prunes raw
-  rows. Reports for days beyond the cutoff read the rollup.
-- **TimescaleDB store** (optional, `TIMESCALE_URL`): native continuous
-  aggregates + retention policies (`db/timescale/001_init.sql`).
+- **Writing** (`api/telemetry/writer.ts`): samples go to a file of this replica and
+  are written in batches. While the database is away they wait in files, up to
+  `TELEMETRY_WAL_MAX_MB`; the next process takes over what it finds. Delivery is
+  at-least-once: after a crash the last batch may be there twice, which changes no
+  energy. An alarm of the platform says when nothing can be written.
+- **Two stores, one behaviour** (`api/telemetry/store.ts`): TimescaleDB
+  (`TIMESCALE_URL`, the production stack) or MySQL/TiDB. `tests/measurements.test.ts`
+  runs the same factory through both.
+- **Samples and quarter-hours**: a minute's work of `api/telemetry/upkeep.ts`
+  summarises every finished quarter of an hour (averages, lowest, highest, what the
+  counters showed first and last) for good, and then deletes samples older than
+  `TELEMETRY_RAW_DAYS` (default 90, an organization can have its own number).
+- **One calculation of energy** (`api/telemetry/energy.ts`, `measured.ts`) for the
+  dashboard, the reports and REST: differences of counters, restarts and readings that
+  cannot be true taken care of, gaps spread and marked as estimated.
+- **Newest values** have a table of their own: pages and control do not search the
+  history for them, and every value has its own time.
 
 ## APIs & UI
 
@@ -111,8 +117,8 @@ through this same path. Future protocols plug into
   the same way to people as every other alarm: `docs/alarms.md`.
 - **Audit** — tRPC mutations logged; control attempts in `commands`;
   request ids (`x-request-id`) on every API call.
-- **Backup/DR** — `scripts/backup-db.ts` (all 15 tables, manifest-verified)
-  and `scripts/restore-db.ts`; see `docs/runbook-backup-dr.md`.
+- **Backup/DR** — `deploy/backup.sh` and `deploy/restore.sh`: both databases, the
+  gateways' broker accounts and the settings; see `docs/runbook-backup-dr.md`.
 - **TLS** — mqtts for gateways, HTTPS via reverse proxy for the app;
   `docs/tls.md`.
 

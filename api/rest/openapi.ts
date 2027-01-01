@@ -169,8 +169,9 @@ export function openApiSpec(): Record<string, unknown> {
         get: {
           summary: "Latest telemetry for one device",
           parameters: [deviceIdParam],
+          description: "The newest value of everything it measures. `times` says when each one was measured: not every value comes every time.",
           responses: {
-            200: jsonObject("`{ deviceId, ts, values }`"),
+            200: jsonObject("`{ deviceId, ts, values, times }`"),
             404: errorResponse("Unknown device, or one outside the key's organization."),
             ...common,
           },
@@ -178,11 +179,12 @@ export function openApiSpec(): Record<string, unknown> {
       },
       "/devices/{id}/energy": {
         get: {
-          summary: "Settlement energy intervals",
+          summary: "Energy by intervals",
           description:
-            "A consecutive UTC-aligned grid: empty buckets are PRESENT with null values, " +
-            "so a gap and a measured zero can never be confused. `quality` is `measured` " +
-            "or `estimated`.",
+            "For settlement. Every interval from midnight UTC is there, the empty ones with nulls. " +
+            "`importKwh` and `exportKwh` of a meter, `producedKwh` of an inverter, `chargedKwh` and " +
+            "`dischargedKwh` of a battery. `quality` is `measured`, `estimated` (spread over a time " +
+            "without data, or made from the power) or `missing`.",
           parameters: [
             deviceIdParam,
             ...isoRange,
@@ -208,7 +210,8 @@ export function openApiSpec(): Record<string, unknown> {
           description:
             "Requires the `telemetry:read` scope IN ADDITION to `read`, and is rate limited " +
             "against that scope — a range scan costs more than a row lookup. Empty buckets " +
-            "are present with all keys null and `samples: 0`.",
+            "are present with all keys null and `samples: 0`. `estimated: true` marks one that is " +
+            "shorter than a quarter of an hour and older than the samples that are kept.",
           parameters: [
             deviceIdParam,
             ...isoRange,
@@ -217,7 +220,7 @@ export function openApiSpec(): Record<string, unknown> {
               in: "query",
               required: true,
               schema: { type: "string" },
-              description: "1–16 comma-separated metric keys, e.g. `activePowerKw,socPct`.",
+              description: "1–16 comma-separated metric keys, e.g. `activePowerKw,socPercent`.",
             },
             {
               name: "bucketMin",

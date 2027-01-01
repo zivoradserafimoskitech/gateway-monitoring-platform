@@ -35,9 +35,9 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/v1/sites` | All sites (id, name, timezone, address). |
-| GET | `/api/v1/devices` | All devices: `{ devices: [{ id, name, model, deviceType, siteId, gatewayId, status, … }] }` — `deviceType` ∈ `meter\|inverter\|bess`, `status` ∈ `online\|offline` (liveness). Extra backward-compatible fields: gateway context (`gatewayUid`, `gatewayStatus`, …) and `effectiveSiteId` (own site ?? gateway site — the v6 coalesce rule). |
-| GET | `/api/v1/devices/:id/latest` | Latest telemetry: `{ deviceId, ts, values }` — the full open-key map (power, energy, BESS/inverter keys per device profile). `ts: null, values: {}` when no data yet. (Legacy `latest: { ts, values }` wrapper still included.) |
-| GET | `/api/v1/devices/:id/energy` | **v8/D2 settlement energy intervals** — see below. |
+| GET | `/api/v1/devices` | All devices: `{ devices: [{ id, name, model, deviceType, siteId, gatewayId, status, … }] }` — `deviceType` ∈ `meter\|inverter\|bess\|weather`, `status` ∈ `online\|offline` (liveness). Extra backward-compatible fields: gateway context (`gatewayUid`, `gatewayStatus`, …) and `effectiveSiteId` (own site ?? gateway site — the v6 coalesce rule). |
+| GET | `/api/v1/devices/:id/latest` | The newest value of everything the device measures: `{ deviceId, ts, values, times }`. `ts` is the newest of them, `times` says for each one when it was measured: **not every value comes every time**, so look there before you act on one. `ts: null, values: {}, times: {}` when there is nothing yet. (The older `latest: { ts, values }` is still there.) |
+| GET | `/api/v1/devices/:id/energy` | **Energy by intervals**, for settlement — see below. |
 | GET | `/api/v1/devices/:id/telemetry` | **several measurements over time** (any telemetry keys, e.g. SoC trend) — see below. Requires `telemetry:read`. |
 | PUT | `/api/v1/devices/:id/ems-plan` | **v9 Contract A: push an EMS plan** (upsert/supersede) — see below. |
 | GET | `/api/v1/devices/:id/ems-plan` | **v9 Contract A:** the active plan covering now, else the next upcoming active plan, else `{ "plan": null }`. |
@@ -50,10 +50,10 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
 
 `GET /api/v1/devices/:id/energy?from=<ISO8601>&to=<ISO8601>&bucketMin=<15..1440>`
 
-Settlement-grade per-bucket energy for one device — designed for ERP pulls
-(e.g. Supabase edge functions). Buckets are **UTC-aligned** (epoch multiples of
-`bucketMin × 60`), consecutive from `floor(from)` to `ceil(to)`; buckets with
-no samples are present with `null` values (never omitted).
+Energy of one device by intervals, for settlement and for an ERP (for example
+from a scheduled function). Intervals are whole ones **from midnight UTC**
+(multiples of `bucketMin`), one after the other from `floor(from)` to `ceil(to)`.
+Every interval is there, also one that nothing is known about.
 
 | Param | Required | Rule |
 |---|---|---|
@@ -61,18 +61,33 @@ no samples are present with `null` values (never omitted).
 | `to` | yes | ISO8601 |
 | `bucketMin` | no (default 60) | integer, 15..1440 |
 
-`importKwh`/`exportKwh` are counter deltas within the bucket using the
-counter-reset-safe non-negative-delta logic (a counter decrease clamps the
-delta to 0 instead of exploding the total; keys `energyImportKwh` /
-`energyExportKwh`, fixed column with `values_json` fallback). `avgPowerKw` is
-the mean of `activePowerKw` samples. Ranges older than the raw-retention
-cutoff (`TELEMETRY_RAW_DAYS`, default 90 d) are served from hourly aggregates;
-sub-hour buckets over that range are expanded evenly and marked `estimated`.
+Which energies there are depends on the kind of device; the others are `null`:
 
-`quality`: `"measured"` normally; `"estimated"` when a counter reset was
-detected inside the bucket or the bucket was expanded from hourly aggregates.
+| Field | Kind of device | From the counter |
+|---|---|---|
+| `importKwh`, `exportKwh` | meter | `energyImportKwh`, `energyExportKwh` |
+| `producedKwh` | inverter | `energyTotalKwh` |
+| `chargedKwh`, `dischargedKwh` | battery, and an inverter with a battery | `chargeEnergyTotalKwh`, `dischargeEnergyTotalKwh` |
 
-Response 200 (worst case 31 d × 15 min = 2976 buckets):
+Energy is the difference of the counters, and what they show between two
+intervals is divided between them, so that the intervals of a day add up to the
+day. A counter that starts again goes on from there, a reading that cannot be
+true (more than the device could have done) is left out. A device without any
+counter gets its energy from its power; that is an estimate.
+
+`avgPowerKw` is the average power: `activePowerKw`, for a battery
+`batteryPowerKw`, where + is discharging. It can go back as far as you like:
+quarter-hours are kept for good.
+
+**`quality` says how well the energy is known:**
+
+| `quality` | Meaning |
+|---|---|
+| `measured` | The counters were read throughout |
+| `estimated` | There are energies, but for more than a tenth of the interval nothing was read and they were spread evenly over it, or they are made from the power |
+| `missing` | Nothing is known; the energies are `null` |
+
+Response 200 (at most 31 d × 15 min = 2976 intervals):
 
 ```json
 {
@@ -81,8 +96,8 @@ Response 200 (worst case 31 d × 15 min = 2976 buckets):
   "to": "2026-08-10T00:00:00.000Z",
   "bucketMin": 60,
   "buckets": [
-    { "ts": "2026-08-09T00:00:00.000Z", "importKwh": 14.974, "exportKwh": 0, "avgPowerKw": 15.01, "quality": "measured" },
-    { "ts": "2026-08-09T01:00:00.000Z", "importKwh": null, "exportKwh": null, "avgPowerKw": null, "quality": "measured" }
+    { "ts": "2026-08-09T00:00:00.000Z", "importKwh": 14.974, "exportKwh": 0, "producedKwh": null, "chargedKwh": null, "dischargedKwh": null, "avgPowerKw": 15.01, "quality": "measured" },
+    { "ts": "2026-08-09T01:00:00.000Z", "importKwh": null, "exportKwh": null, "producedKwh": null, "chargedKwh": null, "dischargedKwh": null, "avgPowerKw": null, "quality": "missing" }
   ]
 }
 ```
@@ -98,10 +113,9 @@ Response 200 (worst case 31 d × 15 min = 2976 buckets):
 
 `GET /api/v1/devices/:id/telemetry?from=<ISO8601>&to=<ISO8601>&keys=<a,b,…>&bucketMin=<1..1440>`
 
-Bucketed **AVG series for arbitrary metric keys** of one device — designed
-for ERP/InfluxDB-style consumers that need trends (state of charge, battery
-power, …) rather than settlement energy. Requires the **`telemetry:read`**
-scope in addition to `read`.
+The **averages of any measurements** of one device over time — for trends (state
+of charge, power, temperature, …); for energy use the route above. Requires the
+**`telemetry:read`** scope in addition to `read`.
 
 | Param | Required | Rule |
 |---|---|---|
@@ -110,18 +124,17 @@ scope in addition to `read`.
 | `keys` | yes | 1–16 comma-separated metric keys, each matching `/^[A-Za-z][A-Za-z0-9_]{0,63}$/` |
 | `bucketMin` | no (default 15) | integer, 1..1440 |
 
-Metric keys are either **column-backed** (`activePowerKw`, `voltageL1..3`,
-`currentL1..3`, `reactivePowerKvar`, `apparentPowerKva`, `powerFactor`,
-`frequencyHz`, `energyImportKwh`, `energyExportKwh`, `demandKw` — averaged
-from the real indexed column) or open keys read from `values_json` (e.g.
-`socPercent`, `batteryPowerKw` for BESS). The key whitelist is enforced
-before any SQL interpolation — keys are identifiers, not bind values.
+Keys are the names that `/latest` answers with (`activePowerKw`, `voltageL1`,
+`socPercent`, `batteryPowerKw`, …).
 
-Buckets are **UTC-aligned** (epoch multiples of `bucketMin × 60`) and the
-response is the **full consecutive grid** from `floor(from)` to `ceil(to)`:
-buckets without samples are **present** with every key `null` and
-`samples: 0` — a measured `0` ("the battery was idle") and "no data" are
-never indistinguishable.
+Intervals are whole ones **from midnight UTC**, and **all of them are there**, from
+`floor(from)` to `ceil(to)`: without a sample every key is `null` and `samples` is
+`0`, so that a measured `0` ("the battery was idle") and "no data" cannot be
+mistaken for each other.
+
+Samples are kept for `TELEMETRY_RAW_DAYS` (90 days, or what the organization has
+set), averages of a quarter of an hour for good. Older intervals shorter than that
+get the average of their quarter-hour and say so: `"estimated": true`.
 
 ```bash
 curl -H "Authorization: Bearer etk_…" \
@@ -464,8 +477,9 @@ profiles of the models it uses, users and memberships, energy management
 (schedules, plans, peak shaving, connection limits, tariffs with their prices,
 battery economics and health), reports, maintenance windows, sign-offs, alarms
 with their notifications, every command that was sent to a device and the audit
-log. Raw telemetry is added when asked for with a date range: every stored
-column, times in UTC, under the same names whichever store holds it.
+log. Measurements are added when asked for with a range of dates, times in UTC:
+the samples, as far back as there are any, and the quarter-hours
+(`telemetrySummaries`).
 
 What opens a door is **not** in it: password hashes, MFA secrets, API key
 hashes, and where webhooks and notification channels send to (a Telegram target
@@ -481,16 +495,14 @@ travels in a URL, and URLs end up in proxy logs and browser history. Ask for
 another link whenever you need one.
 
 **Retention.** `orgs.setRetention` sets `telemetryRawDays` per organization;
-NULL means the deployment default (`TELEMETRY_RAW_DAYS`, 90). Only RAW samples
-are purged — hourly rollups are kept, and charts and reports past the cutoff
-are served from them.
+NULL means the deployment default (`TELEMETRY_RAW_DAYS`, 90). Only the samples
+are deleted. Before that, every quarter of an hour is summarised — averages,
+lowest and highest values, what the counters showed — and these are kept for good:
+energy and reports do not change when the samples go, charts of a time that long ago
+have a point every quarter of an hour.
 
-The purge sweeps a shared table, so it runs at the **longest** retention anyone
-asked for and applies shorter ones as targeted deletes. Otherwise a global
-sweep at ninety days would delete the rows a tenant is paying to keep for five
-years. Everything about to be deleted is rolled up to the latest cutoff in the
-plan first, so a tenant on a short retention gets coarse history rather than a
-blank chart.
+An organization that keeps its samples longer than the others really keeps them: its
+devices are left out when the old ones are deleted.
 
 **Deletion.** `orgs.scheduleDeletion` requires the organization's exact name
 and schedules the purge `ORG_DELETION_GRACE_DAYS` (default 7) ahead;
@@ -517,7 +529,7 @@ arrives with every procurement checklist, so it is documented here.
 OpenID Connect, Authorization Code with PKCE. No implicit or hybrid flow: an
 id_token in a redirect fragment is a credential in a URL.
 
-**Setup.** Settings → Security → Single sign-on. Register this redirect URI
+**Setup.** Administration → Signing in. Register this redirect URI
 with your provider:
 
 ```
@@ -574,4 +586,5 @@ provider must not become an outage.
 - Rate limiting is built in as of §9.13 (per key, per scope — see above). A
   reverse proxy in front is still worth having for TLS and for bounding
   unauthenticated traffic, which never reaches a bucket by design.
-- Verified by `scripts/probe-v7-rest-api.py` (10/10) and `scripts/probe-v8-rest-energy.ts` (energy intervals, 10/10).
+- Kept true by `tests/rest-measurements.test.ts`, `tests/other-systems.test.ts` and
+  `api/rest/openapi-routes.test.ts`.

@@ -57,7 +57,7 @@ nginx answers `/readyz` and `/metrics` with 404 from outside. Prometheus belongs
 on the compose network and scrapes `app-1:3000` and `app-2:3000` separately.
 Worth alerting on: `enertrek_mqtt_subscribed == 0` (connected, but the broker
 refuses the subscription), `enertrek_db_up == 0`, `enertrek_loop_started == 0`,
-`enertrek_telemetry_queue_length` growing.
+`enertrek_telemetry_stuck_seconds > 120` (measurements cannot be stored).
 
 The platform also raises its own alarm (`Platform watchdog: …`). Every replica
 reports once a minute what it sees (`replica_heartbeats`); the alarm is active
@@ -89,12 +89,13 @@ reload.
 | Pending MFA challenge | `mfa_pending` table | yes — any replica can complete a challenge another issued |
 | Alarm rules: what is out of its limits, and since when | `alarm_breach_state` table + a copy of a few seconds per replica | yes — the table decides whenever something changes |
 | API keys | DB, asked at every request | yes — a revoked key is refused at once everywhere |
-| Telemetry WAL | **local disk per replica** (`TELEMETRY_WAL_DIR`) | per-replica by design — **never share the volume** (append/offset log; two writers corrupt offsets and double-replay). Replicas write disjoint batches because ingestion is shared-subscription balanced |
+| Measurements on their way into the database | files on the **local disk of each replica** (`TELEMETRY_WAL_DIR`) | per replica by design — **never share the volume**: each takes over the files it finds when it starts. Replicas write different samples, because the subscription is shared |
 | Telemetry data | TimescaleDB | yes |
 | OTA job state | `ota_jobs` in DB | yes (see below) |
 | EMS schedules/config | DB | yes (see below) |
 | Report schedules | DB | yes (see below) |
-| Reports, organization exports | `reports` and `exports` volumes, shared by the replicas | yes — each file is written once, by one replica |
+| Organization exports | `exports` volume, shared by the replicas | yes — each file is written once, by one replica |
+| Reports | nowhere: made when they are asked for or sent | yes |
 | Replica health | `replica_heartbeats` | yes — each replica writes its own rows |
 | MQTT broker state | EMQX cluster | 2-node static cluster, shared cookie |
 
@@ -138,6 +139,8 @@ generalises the conditional UPDATE the report scheduler was already using.
 | `modbus-poller` | the direct-TCP poll loop |
 | `c30-bus` | polling behind transparent gateways, and the answers' time limits |
 | `ota-manager` | OTA dispatch and the ack-timeout sweep |
+| `report-scheduler` | reports that are sent by schedule |
+| `telemetry-upkeep` | quarter-hours made from the samples, and samples deleted when they are old enough |
 | `data-export`, `org-deletion` | organisation exports and deletions; held for as long as one takes |
 
 A failure to reach the database means **not** the leader. Failing closed is
@@ -148,8 +151,8 @@ it has nothing useful to do while the database is unreachable.
 deployments, where the round trip per tick buys nothing.
 
 Not leased, deliberately: **MQTT ingestion**, which is balanced across replicas
-by the shared subscription and is supposed to run everywhere; and the **report
-scheduler**, which already claims each period atomically.
+by the shared subscription and is supposed to run everywhere, and the messages
+of alarms and webhooks, where every single one is claimed before it is sent.
 
 ## Duplicate-loop analysis (2 replicas)
 
@@ -160,8 +163,8 @@ All background loops run on **every** replica. Effects and guards:
 | **MQTT ingestion** | Two clients subscribing `#` would both receive every uplink → double telemetry rows | **Shared subscription**: when `MQTT_URL` is set the app subscribes `$share/enertrek/#` — EMQX delivers each message to exactly one group member. (A broker that speaks only MQTT 3.1.1 — like aedes, the development broker — usually lacks `$share`, so the app subscribes plain `#` there and says so in the log: every replica then gets every message, i.e. run a single replica. `MQTT_SHARED_SUB=1` insists on sharing, `0` turns it off.) |
 | **EMS controller** | Both replicas evaluate the same schedules and could write the same setpoint twice | **Leased** (`api/lib/leader.ts`, lease `ems-controller`): exactly one replica runs the tick. A replica that dies stops renewing and another takes over once the lease lapses, so control moves rather than stopping. Previously this relied on FC6 writes being value-idempotent, which made a duplicate merely cosmetic — but the in-RAM 5-minute dedup was per replica, so the guarantee was weaker than it looked. |
 | **OTA manager** | Both replicas dispatch the same pending job → two publishes of the same jobId | **Leased** (`ota-manager`). The ack path was already tolerant — `handleOtaAck` only transitions jobs still in `sent` — but the timeout sweep could double-increment `attempts` and fail a job an attempt early. |
-| **Report scheduler** | Both replicas pass `isDue` in the same minute → **duplicate email** | **Implemented guard**: before generating, the loop claims the period with an atomic conditional `UPDATE report_schedules SET last_run_at = <now> WHERE id = ? AND (last_run_at IS NULL OR last_run_at < <period_start>)`. TiDB row-locking lets exactly one replica win; the loser sees 0 affected rows and skips. At-most-once per period: if the winner crashes mid-send, that period's email is lost rather than doubled. |
-| **Retention/rollup** | Both replicas run the hourly rollup + raw retention | Rollup upserts hourly aggregates (`INSERT … ON DUPLICATE KEY UPDATE`) and retention deletes by time window — both are naturally idempotent. |
+| **Report scheduler** | Both replicas find the same report due → **two mails** | **Leased** (`report-scheduler`). What has been reported is noted after the mail has gone out (`report_schedules.reported_until`): one that could not be sent is tried again every half hour, and after a crash in between a mail may come twice, never not at all. |
+| **Quarter-hours and deleting old samples** | Both replicas do the same work | **Leased** (`telemetry-upkeep`). Every step can be repeated: a quarter-hour depends on nothing but its own samples, and samples are deleted only once they are summarised. |
 | **Alarms and their messages, webhook events** | Both replicas notice the same condition, or work on the same queue | Not leased. An open alarm has a unique key; whoever tells about it does so in one transaction that only one replica can win; every message and event is claimed by a conditional update before it is sent. A claim that is not finished runs out after two minutes: after a crash a message may arrive twice, and none is lost. |
 | **Modbus TCP poller** | Two replicas polling the same direct-TCP device → **double telemetry rows** | **Leased** (`modbus-poller`). A replica that does not hold the lease tears down its per-device timers and stands by. This used to be a manual limit requiring `POLLER_ENABLED=0` on the second replica; that variable still works as a hard override. |
 
@@ -174,14 +177,13 @@ Executed 2026-08-13 (audit wave 3) — full evidence in
   restarted it in 20 s, `/readyz` back to 200 in ≤ 59 s, sims + app MQTT
   client reconnected, **0 telemetry rows lost**, ~60 duplicate rows from
   at-least-once redelivery (documented tolerance).
-- **Backup → scratch restore drill**: `scripts/dr/backup-restore-drill.ts`,
-  all 7 audit tables restored into `volttrade_dr_drill` and checksum-verified
-  (backup 11.4 s, restore 2.8 s), scratch DB dropped afterwards.
+- **Backup → scratch restore drill** of the scripts of that time, which copied
+  only a part of the tables.
 - Organic same-day evidence: the watchdog recovered the whole stack after a
   full outage at 10:19Z; a second outage (11:08Z–12:21Z) showed the watchdog
   itself has no supervisor — run it under systemd/cron in real deployments.
 
-Drills repeat quarterly (next: 2026-11-13), rotating the killed component.
+Drills repeat quarterly, rotating the killed component.
 
 Executed 2026-12-26 against `docker-compose.prod.yml` as shipped, with one
 gateway publishing over TLS and a client using the API all the time:
@@ -191,6 +193,10 @@ gateway publishing over TLS and a client using the API all the time:
 | `emqx1` killed, later `app-1` killed (SIGKILL), 5 messages/s | 149 sent, 149 stored | 1 of 119 requests failed, in the seconds after the replica died |
 | both replicas replaced one after the other, 10 messages/s | 338 sent, 338 stored | 0 of 552 failed |
 
+Executed 2027-01-01, with everything on one machine: backup, loss of every
+volume, restore from the folder alone in 22 s, and everything was the same. See
+`docs/runbook-backup-dr.md`.
+
 ## Limits
 
 - **One machine.** The compose stack survives the loss of a process or a
@@ -199,5 +205,5 @@ gateway publishing over TLS and a client using the API all the time:
   the rest on an orchestrator.
 - **A replica that dies** (rather than being stopped) can fail the few requests
   that nginx had just sent to it. The web application repeats reads by itself.
-- **Broker accounts** live in EMQX's own database (`emqx1-data`, `emqx2-data`).
-  Back these volumes up with the databases.
+- **Broker accounts** live in EMQX's own database. `deploy/backup.sh` copies them
+  together with the other databases.
