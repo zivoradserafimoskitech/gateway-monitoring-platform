@@ -41,7 +41,25 @@ type Transport = keyof Listening;
 
 const ms = (d: Date | null): number => d?.getTime() ?? 0;
 
+/** When the database did not answer the last time, or took very long. Who has
+ *  reported meanwhile could not be written down and looks silent in it: the
+ *  time is counted from here on. */
+let awayAt = 0;
+const SLOW_MS = 10_000;
+
 export async function offlineSweep(listening: Listening, now = Date.now()): Promise<void> {
+  const since = (at: number | null): number | null => (at === null ? null : Math.max(at, awayAt));
+  const began = Date.now();
+  let failed = true;
+  try {
+    await lookForSilent({ json: since(listening.json), transparent: since(listening.transparent), tcp: since(listening.tcp) }, now);
+    failed = false;
+  } finally {
+    if (failed || Date.now() - began > SLOW_MS) awayAt = Date.now();
+  }
+}
+
+async function lookForSilent(listening: Listening, now: number): Promise<void> {
   const db = getDb();
   const heard = (Object.keys(listening) as Transport[]).filter((t) => listening[t] !== null);
   const heardFrom = (transport: string, lastSeen: Date | null): number => Math.max(ms(lastSeen), listening[transport as Transport] ?? now);

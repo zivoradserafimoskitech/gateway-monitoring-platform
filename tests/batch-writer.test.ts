@@ -96,6 +96,28 @@ describe("samples on their way into the store", () => {
     expect(w.stats).toMatchObject({ rowsWritten: 20, queueLength: 0, dropped: 0, refused: 0, stuckSince: null });
   });
 
+  it("are known to be stuck when the database does not say anything at all", async () => {
+    vi.useFakeTimers();
+    try {
+      let goOn = () => {};
+      store.hold = new Promise((resolve) => (goOn = resolve));
+      const w = writer({ flushMs: 1000 });
+      const began = Date.now();
+      w.push(row(1));
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(w.stats).toMatchObject({ stuckSince: null, queueLength: 1 });
+      w.push(row(2));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(w.stats).toMatchObject({ stuckSince: began + 1000, queueLength: 2, lastError: "no answer" });
+      goOn();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(store.ids).toEqual([1, 2]); // once each
+      expect(w.stats).toMatchObject({ stuckSince: null, queueLength: 0, rowsWritten: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("are all stored but the one that the database refuses, which is kept to look at", async () => {
     const w = writer({ batch: 100 });
     store.refuses = (r) => r.meterId === 37;
@@ -124,7 +146,9 @@ describe("samples on their way into the store", () => {
     const before = new Store();
     before.hold = new Promise(() => undefined); // it was killed while it wrote
     const killed = writer({ batch: 10 }, before);
-    for (const i of numbers(25)) killed.push(row(i));
+    for (const i of numbers(24)) killed.push(row(i));
+    const without: TelemetryRow = { ...row(24, {}), rejected: { activePowerKw: ["none", null], socPercent: ["range", 655.35] } };
+    killed.push(without);
     const left = fs.mkdtempSync(path.join(os.tmpdir(), "writer-"));
     fs.cpSync(dir, left, { recursive: true });
     fs.appendFileSync(path.join(left, "pending.jsonl"), '{"meterId":99,"ts":"2026-12-'); // … in the middle of a line
@@ -134,6 +158,7 @@ describe("samples on their way into the store", () => {
     await vi.waitFor(() => expect(next.stats.segments).toBe(0));
     expect(store.ids.sort((a, b) => a - b)).toEqual(numbers(25));
     expect(store.written.find((r) => r.meterId === 7)).toEqual(row(7));
+    expect(store.written.find((r) => r.meterId === 24)).toEqual(without);
     expect(fs.readdirSync(left)).toEqual([]);
     fs.rmSync(left, { recursive: true });
   });

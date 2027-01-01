@@ -25,8 +25,7 @@ import { DOWNLOAD_TTL_MIN, newDownloadToken } from "../orgs/export";
 import { deletionDueAt, DELETION_GRACE_DAYS } from "../orgs/purge";
 import { actInOrg, evictUserCache } from "../lib/auth";
 import { mfaConfigured } from "../lib/totp";
-import { clearMeterCache } from "../mqtt/handlers";
-import { evictGatewayCache } from "../mqtt/service";
+import { fleetChanged } from "../ingest/fleet";
 import { moveToOrg } from "../poller/direct-gateway";
 import { isDuplicateKey } from "../queries/errors";
 import { createOrg } from "../setup/seed";
@@ -45,9 +44,7 @@ async function giveGateway(gateway: Gateway, orgId: number, siteId?: number | nu
   const db = getDb();
   await db.update(gateways).set({ orgId, ...(siteId != null ? { siteId } : {}) }).where(eq(gateways.id, gateway.id));
   const [devices] = await db.update(meters).set({ orgId }).where(and(eq(meters.gatewayId, gateway.id), isNull(meters.orgId)));
-  // What arrives is stored, and its alarms raised, under the row kept here.
-  evictGatewayCache(gateway.uid);
-  clearMeterCache();
+  fleetChanged(); // what arrives is stored, and its alarms raised, for the owner
   return devices.affectedRows;
 }
 
@@ -375,7 +372,7 @@ export const orgsRouter = createRouter({
     if (meter.orgId !== null) throw new TRPCError({ code: "CONFLICT", message: "This device already belongs to an organization" });
     if (meter.host !== null) await moveToOrg(meter, input.orgId);
     else await getDb().update(meters).set({ orgId: input.orgId }).where(eq(meters.id, meter.id));
-    clearMeterCache();
+    fleetChanged();
     Object.assign(ctx.audit, { note: `${meter.name} (${modelName(meter.model)})`, orgId: input.orgId });
     return { ok: true };
   }),

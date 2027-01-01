@@ -21,7 +21,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("../queries/connection", () => ({ getDb: () => state.db }));
-vi.mock("../mqtt/handlers", () => ({ invalidateProfileCache: () => undefined }));
+vi.mock("../ingest/fleet", () => ({ fleetChanged: () => undefined }));
 vi.mock("../profile-import/preview", () => ({
   readDeviceRegisters: async (meter: { id: number }, defs: unknown[]) => {
     state.liveCalls.push({ meterId: meter.id, defCount: defs.length });

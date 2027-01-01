@@ -13,6 +13,7 @@ import { METRIC_NAMES, metricUnit } from "@contracts/metric-names";
 import type { RegisterDef } from "@contracts/modbus";
 import { alarmBreachState, alarmRules, alarms } from "@db/schema";
 import type { AlarmRule, Meter } from "@db/schema";
+import { Kept } from "../lib/kept";
 import { getDb } from "../queries/connection";
 import { isDuplicateKey } from "../queries/errors";
 import { thisSecond } from "../queries/time";
@@ -34,68 +35,54 @@ interface Rules {
   ofMeter: Map<number, AlarmRule[]>;
 }
 
-/** Something read from the database and used again for a while. Asked for by
- *  many at once, it is read once. */
-class Kept<T> {
-  private readonly forMs: number;
-  private readonly read: () => Promise<T>;
-  private value: { at: number; is: T } | null = null;
-  private reading: Promise<T> | null = null;
-
-  constructor(forMs: number, read: () => Promise<T>) {
-    this.forMs = forMs;
-    this.read = read;
-  }
-
-  get(): Promise<T> | T {
-    if (this.value && Date.now() - this.value.at < this.forMs) return this.value.is;
-    this.reading ??= this.read()
-      .then((is) => {
-        this.value = { at: Date.now(), is };
-        return is;
-      })
-      .finally(() => {
-        this.reading = null;
-      });
-    return this.reading;
-  }
-
-  forget(): void {
-    this.value = null;
-  }
-}
-
 const push = (map: Map<number, AlarmRule[]>, id: number, rule: AlarmRule): void => void map.set(id, [...(map.get(id) ?? []), rule]);
 const keyOf = (ruleId: number, meterId: number): string => `${ruleId}:${meterId}`;
 
 /** One replica's view of the rules. The application has one, a test may have
  *  two to play two replicas. */
 export class RuleWatch {
-  private readonly rules = new Kept(RULES_KEPT_MS, () => this.readRules());
-  private readonly breaches = new Kept(BREACHES_KEPT_MS, () => this.readBreaches());
+  private readonly rules = new Kept("the alarm rules", RULES_KEPT_MS, () => this.readRules());
+  private readonly breaches = new Kept("what is out of its limits", BREACHES_KEPT_MS, () => this.readBreaches());
   /** Changed here while the table was being read: what was read may be older. */
   private changed = new Map<string, BreachRecord | null>();
   /** How long each value has stood still, for the rules about that. */
   private runs = new Map<string, StuckRecord>();
+  /** When a breach began that could not be written down yet. */
+  private begun = new Map<string, number>();
+  /** Being judged. When the database is slow to answer, values do not queue up:
+   *  one of the next is judged. */
+  private judging = new Set<string>();
 
   /** Judge the new values of a device. `registers`: its profile, for the names
-   *  of quantities the platform does not know itself. */
+   *  of quantities the platform does not know itself. Throws when a rule could
+   *  not be judged; the others have been. */
   async check(meter: Meter, values: Record<string, number>, registers: RegisterDef[] = []): Promise<void> {
     const { everybody, ofOrg, ofMeter } = await this.rules.get();
     const own = meter.orgId === null ? [] : (ofOrg.get(meter.orgId) ?? []);
+    const failed: unknown[] = [];
     for (const rule of [...everybody, ...own, ...(ofMeter.get(meter.id) ?? [])]) {
       // A device that has changed hands is none of the rule's business any more.
       if (rule.orgId !== null && rule.orgId !== meter.orgId) continue;
       const value = values[rule.metric];
-      if (value === undefined || !Number.isFinite(value)) continue;
-      await this.judge(rule, meter, value, registers);
+      const key = keyOf(rule.id, meter.id);
+      if (value === undefined || !Number.isFinite(value) || this.judging.has(key)) continue;
+      this.judging.add(key);
+      try {
+        await this.judge(rule, meter, value, registers);
+      } catch (err) {
+        failed.push(err);
+      } finally {
+        this.judging.delete(key);
+      }
     }
+    if (failed.length > 0) throw failed[0];
   }
 
   /** After a change to the rules here; other replicas notice within 30 s. */
   forgetRules(): void {
     this.rules.forget();
     this.runs.clear();
+    this.begun.clear();
   }
 
   /** What is open or remembered because of a rule goes with it. */
@@ -156,6 +143,7 @@ export class RuleWatch {
           : value < rule.threshold;
     if (breached === null) return; // not to be found out just now
     if (!breached) {
+      this.begun.delete(key);
       if (known) await this.over(rule, meter.id);
       return;
     }
@@ -166,7 +154,10 @@ export class RuleWatch {
   /** A breach that is new here. Another replica may have seen it before. */
   private async begin(ruleId: number, meterId: number, now: number): Promise<BreachRecord> {
     const db = getDb();
-    const at = sql.param(thisSecond(now), alarmBreachState.since);
+    const key = keyOf(ruleId, meterId);
+    const began = this.begun.get(key) ?? now;
+    this.begun.set(key, began);
+    const at = sql.param(thisSecond(began), alarmBreachState.since);
     // `breached` last: the others ask for its value before this.
     await db.execute(sql`
       INSERT INTO alarm_breach_state (rule_id, meter_id, breached, since, raised_at) VALUES (${ruleId}, ${meterId}, 1, ${at}, NULL)
@@ -176,9 +167,10 @@ export class RuleWatch {
       .from(alarmBreachState)
       .where(and(eq(alarmBreachState.ruleId, ruleId), eq(alarmBreachState.meterId, meterId)))
       .limit(1);
+    this.begun.delete(key);
     if (!row) return NO_BREACH; // and over again, says another replica
     const is = { breached: true, since: row.since?.getTime() ?? now, raisedAt: row.raisedAt?.getTime() ?? null };
-    await this.know(keyOf(ruleId, meterId), is);
+    await this.know(key, is);
     return is;
   }
 

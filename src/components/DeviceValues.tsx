@@ -1,6 +1,8 @@
 // What a device says right now: what matters most of its kind as tiles, and
 // below them everything else that it reports. What did not come together with
-// the others is shown as old, with the time that it is from.
+// the others is shown as old, with the time that it is from; what the device
+// could not say, with the reason.
+import type { ReactNode } from "react";
 import type { Outputs } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
@@ -53,71 +55,102 @@ const columnsFor = (tiles: number) => (tiles < 5 ? 5 : (([5, 4, 3] as const).fin
 
 const DIGITS: Record<string, number> = { "": 3, kW: 2, kvar: 2, kVA: 2, Hz: 2 };
 const shown = (key: string, value: number) => fmt(value, DIGITS[metricUnit(key)] ?? 1);
+const nameOf = (key: string) => inLanguageOfPage(metricName(key));
 const STILL_KW = 0.05;
 
 export function DeviceValues({ type, reading }: { type: DeviceType; reading: Reading }) {
   const { t } = useI18n();
   const d = t.devices;
-  const { values } = reading;
+  const { values, rejected } = reading;
+
+  // One that never had a value is no more than a name, in the lines at the end.
+  const had = (key: string) => values[key] !== undefined || rejected[key]?.reason === "range";
+  const never = (reason: "none" | "refused") =>
+    Object.keys(rejected)
+      .filter((key) => !had(key) && rejected[key].reason === reason)
+      .map(nameOf)
+      .sort((a, b) => a.localeCompare(b));
 
   const tiles = TILES[type]
-    .map((tile) => (typeof tile === "string" ? { label: inLanguageOfPage(metricName(tile)), keys: [tile] } : { label: d.values[tile.label].replace("{n}", String(tile.number)), keys: tile.keys }))
-    .map(({ label, keys }) => ({ label, keys: keys.filter((k) => values[k] !== undefined) }))
+    .map((tile) => (typeof tile === "string" ? { label: nameOf(tile), keys: [tile] } : { label: d.values[tile.label].replace("{n}", String(tile.number)), keys: tile.keys }))
+    .map(({ label, keys }) => ({ label, keys: keys.filter(had) }))
     .filter(({ keys }) => keys.length > 0);
   const among = new Set(tiles.flatMap((tile) => tile.keys));
-  const others = Object.keys(values)
-    .filter((key) => !among.has(key))
-    .map((key) => ({ key, name: inLanguageOfPage(metricName(key)) }))
+  const others = [...new Set([...Object.keys(values), ...Object.keys(rejected)])]
+    .filter((key) => had(key) && !among.has(key))
+    .map((key) => ({ key, name: nameOf(key) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const from = (key: string) => <span className="block text-xs font-normal text-muted-foreground">{fmtTime(new Date(reading.times[key]))}</span>;
+  const text = (key: string) => (rejected[key] ? "—" : shown(key, values[key]));
+  /** What is wrong with the first of them, if anything is. */
+  const remark = (keys: string[]): ReactNode => {
+    const missing = keys.find((key) => rejected[key]);
+    if (missing) {
+      const { reason, value } = rejected[missing];
+      const why = d.reasons[reason].replace("{value}", value === null ? "" : `${shown(missing, value)} ${metricUnit(missing)}`.trim());
+      return <span className={cn("block text-xs font-normal", reason === "none" ? "text-muted-foreground" : "text-amber-700 dark:text-amber-400")}>{why}</span>;
+    }
+    const old = keys.find((key) => isOld(reading, key));
+    return old && <span className="block text-xs font-normal text-muted-foreground">{fmtTime(new Date(reading.times[old]))}</span>;
+  };
   const power = values.batteryPowerKw;
+  const lines = [
+    { title: d.neverHad.none, names: never("none"), className: "text-muted-foreground" },
+    { title: d.neverHad.refused, names: never("refused"), className: "text-amber-700 dark:text-amber-400" },
+  ].filter(({ names }) => names.length > 0);
 
   return (
     <>
       {tiles.length > 0 && (
         <div className={cn("grid grid-cols-2 gap-3 sm:gap-4", WIDTH[columnsFor(tiles.length)])}>
           {tiles.map(({ label, keys }) => {
-            const old = keys.find((key) => isOld(reading, key));
+            const wrong = remark(keys);
             return (
               <Card key={label} className="gap-1.5 py-4">
                 <CardHeader className="px-4">
                   <CardTitle className="text-xs font-medium text-muted-foreground">{label}</CardTitle>
                 </CardHeader>
                 <CardContent className="px-4">
-                  <p className={cn("text-xl font-semibold", old && "text-muted-foreground")}>
-                    {keys.map((key) => shown(key, values[key])).join(" / ")}{" "}
+                  <p className={cn("text-xl font-semibold", wrong && "text-muted-foreground")}>
+                    {keys.map(text).join(" / ")}{" "}
                     <span className="text-xs font-normal text-muted-foreground">{[...new Set(keys.map(metricUnit))].join(" / ")}</span>
                   </p>
-                  {old ? from(old) : keys[0] === "batteryPowerKw" && <p className="text-xs text-muted-foreground">{power > STILL_KW ? d.discharging : power < -STILL_KW ? d.charging : d.idle}</p>}
+                  {wrong || (keys[0] === "batteryPowerKw" && <p className="text-xs text-muted-foreground">{power > STILL_KW ? d.discharging : power < -STILL_KW ? d.charging : d.idle}</p>)}
                 </CardContent>
               </Card>
             );
           })}
         </div>
       )}
-      {others.length > 0 && (
+      {others.length + lines.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle>{d.otherValues}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <dl className="grid gap-x-8 gap-y-1 text-sm sm:grid-cols-2 lg:grid-cols-3">
-              {others.map(({ key, name }) => {
-                const old = isOld(reading, key);
-                return (
-                  <div key={key} className="flex items-baseline justify-between gap-3 border-b border-border py-1">
-                    <dt className="min-w-0 break-words text-muted-foreground" title={key}>
-                      {name}
-                    </dt>
-                    <dd className={cn("shrink-0 text-right", old ? "text-muted-foreground" : "font-medium")}>
-                      {shown(key, values[key])} <span className="text-xs font-normal text-muted-foreground">{metricUnit(key)}</span>
-                      {old && from(key)}
-                    </dd>
-                  </div>
-                );
-              })}
-            </dl>
+          <CardContent className="space-y-3">
+            {others.length > 0 && (
+              <dl className="grid gap-x-8 gap-y-1 text-sm sm:grid-cols-2 lg:grid-cols-3">
+                {others.map(({ key, name }) => {
+                  const wrong = remark([key]);
+                  return (
+                    <div key={key} className="flex items-baseline justify-between gap-3 border-b border-border py-1">
+                      <dt className="min-w-0 break-words text-muted-foreground" title={key}>
+                        {name}
+                      </dt>
+                      <dd className={cn("shrink-0 text-right", wrong ? "text-muted-foreground" : "font-medium")}>
+                        {text(key)} <span className="text-xs font-normal text-muted-foreground">{metricUnit(key)}</span>
+                        {wrong}
+                      </dd>
+                    </div>
+                  );
+                })}
+              </dl>
+            )}
+            {lines.map(({ title, names, className }) => (
+              <p key={title} className={cn("text-xs", className)}>
+                {title}: {names.join(", ")}
+              </p>
+            ))}
           </CardContent>
         </Card>
       )}

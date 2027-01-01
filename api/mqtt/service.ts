@@ -5,24 +5,21 @@
 // - Otherwise connects to mqtt://127.0.0.1:MQTT_EMBEDDED_PORT (default 1883),
 //   served in development by `npx tsx scripts/broker.ts` (aedes).
 //
-// Routing: every uplink message is matched to a gateway by the UID segment of its
-// topic (auto-provisions unknown gateways), then decoded as G30 JSON or C30 raw
-// Modbus RTU depending on the gateway's transport.
+// What arrives goes to uplink.ts.
 import { TRPCError } from "@trpc/server";
-import mqtt, { type MqttClient } from "mqtt";
+import mqtt, { type IPublishPacket, type MqttClient } from "mqtt";
 import { eq } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { gateways, meters, commands, deviceRegistrations } from "@db/schema";
+import { gateways, meters, commands } from "@db/schema";
 import type { Gateway } from "@db/schema";
-import { defaultTopicPrefix, defaultTransport, downlinkTopic, isReservedUid } from "@contracts/topics";
-import { handleG30Message, handleC30Frame, getRegisterMaps, meterCache } from "./handlers";
+import { downlinkTopic } from "@contracts/topics";
+import { fleet } from "../ingest/fleet";
 import { buildReadRequest } from "../modbus";
 import { ended, enqueue, pump } from "./c30-bus";
 import { readRequests, startC30Loop } from "./c30-loop";
 import { publishDownlink, setPublisher } from "./publish";
 import { getTelemetryStats } from "../telemetry";
-import { markGatewaySeen } from "./liveness";
-import { parseDefaultOrgId, resolveProvisionTarget } from "./provision-org";
+import { handleUplink } from "./uplink";
 import { brokerUrls, configuredTopics, NOT_SUBSCRIBED, subscribeUplinks, type SubscriptionState } from "./subscribe";
 
 interface MqttService {
@@ -43,173 +40,18 @@ declare global {
   var __enertrekMqtt: MqttService | undefined;
 }
 
-// Gateway rows are cached — otherwise every MQTT message costs a lookup query.
-const gwCache = new Map<string, { at: number; gw: Gateway }>();
-const GW_CACHE_TTL_MS = 300_000;
-
-async function findGatewayByUid(uid: string): Promise<Gateway | null> {
-  const cached = gwCache.get(uid);
-  if (cached && Date.now() - cached.at < GW_CACHE_TTL_MS) return cached.gw;
-  const db = getDb();
-  const rows = await db.select().from(gateways).where(eq(gateways.uid, uid)).limit(1);
-  const gw = rows[0] ?? null;
-  if (gw) gwCache.set(uid, { at: Date.now(), gw });
-  return gw;
-}
-
-// Routers must call this after gateway update/delete — otherwise the 5-min
-// cache keeps serving stale (or deleted) rows to the ingestion path (#16).
-export function evictGatewayCache(uid?: string): void {
-  if (uid === undefined) {
-    gwCache.clear();
-    return;
-  }
-  gwCache.delete(uid);
-}
-
-// UIDs rejected while auto-provisioning is disabled (log-once throttle).
-const deniedUids = new Set<string>();
-
-async function ensureGateway(uid: string, topic: string): Promise<Gateway | null> {
-  if (isReservedUid(uid)) return null;
-  const existing = await findGatewayByUid(uid);
-  if (existing) return existing;
-
-  // Auto-provisioning can be disabled so rogue devices can't inject
-  // themselves into the fleet merely by publishing with a fresh UID.
-  if ((process.env.MQTT_AUTO_PROVISION ?? "1") !== "1") {
-    if (!deniedUids.has(uid)) {
-      deniedUids.add(uid);
-      console.warn(`[mqtt] auto-provision disabled; ignoring unknown gateway uid=${uid}`);
-    }
-    return null;
-  }
-
-  // Auto-provision: a gateway we've never seen just published to us.
-  const firstSeg = topic.split("/")[0];
-  const model = firstSeg === "d2g" ? ("C30" as const) : ("G30" as const);
-  const db = getDb();
-  // §1.4: decide the tenant BEFORE the insert. Without this every
-  // auto-provisioned gateway landed with org_id NULL, which under org scoping
-  // means invisible to every tenant — the device ingests into a database
-  // nobody can see. A pre-registered UID wins; otherwise a single-tenant
-  // installation can name its one org; otherwise the device stays unclaimed
-  // and shows up in the superadmin queue.
-  const registration = await db
-    .select({ id: deviceRegistrations.id, orgId: deviceRegistrations.orgId, siteId: deviceRegistrations.siteId })
-    .from(deviceRegistrations)
-    .where(eq(deviceRegistrations.uid, uid))
-    .limit(1);
-  const target = resolveProvisionTarget(registration[0] ?? null, parseDefaultOrgId(process.env.MQTT_DEFAULT_ORG_ID));
+async function onMessage(svc: MqttService, topic: string, payload: Buffer, packet: IPublishPacket): Promise<void> {
+  // Kept by the broker from some time ago, and sent again to whoever
+  // subscribes: it says nothing about now.
+  if (packet.retain) return;
+  svc.messagesIn++;
+  svc.lastMessageAt = new Date();
   try {
-    const inserted = await db
-      .insert(gateways)
-      .values({
-        uid,
-        name: `${model} ${uid}`,
-        model,
-        transport: defaultTransport(model),
-        topicPrefix: defaultTopicPrefix(model),
-        status: "online",
-        lastSeenAt: new Date(),
-        orgId: target.orgId,
-        siteId: target.siteId,
-      })
-      .$returningId();
-    const rows = await db.select().from(gateways).where(eq(gateways.id, inserted[0].id)).limit(1);
-    console.log(
-      `[mqtt] auto-provisioned gateway ${model} uid=${uid} org=${target.orgId ?? "none"} (${target.source})`,
-    );
-    // Close the registration so the list distinguishes "waiting for hardware"
-    // from "arrived". Best effort: failing to tick the row must never cost the
-    // device its provisioning.
-    if (registration[0]) {
-      try {
-        await db
-          .update(deviceRegistrations)
-          .set({ claimedAt: new Date(), gatewayId: inserted[0].id })
-          .where(eq(deviceRegistrations.id, registration[0].id));
-      } catch (e) {
-        console.warn(`[mqtt] could not mark registration ${uid} claimed:`, e);
-      }
-    }
-    gwCache.set(uid, { at: Date.now(), gw: rows[0] });
-    return rows[0];
-  } catch {
-    // Concurrent first messages raced the insert — re-read the winner
-    const raced = await findGatewayByUid(uid);
-    if (raced) return raced;
-    throw new Error(`Failed to provision gateway ${uid}`);
-  }
-}
-
-function uidFromAnyTopic(topic: string): string | null {
-  const parts = topic.split("/").filter(Boolean);
-  if (parts.length < 2) return null;
-  // d2g/{uid}[/...] — uid is the segment right after the d2g prefix
-  if (parts[0] === "d2g") return parts[1];
-  // {prefix}/{uid} — uid is the last segment for G30-style topics
-  return parts[parts.length - 1];
-}
-
-// Liveness goes to the batched tracker — zero DB queries in the hot path.
-function markSeen(gateway: Gateway): void {
-  const now = new Date();
-  markGatewaySeen(gateway.id, now);
-  gateway.status = "online";
-  gateway.lastSeenAt = now;
-}
-
-async function onMessage(topic: string, payload: Buffer): Promise<void> {
-  const svc = globalThis.__enertrekMqtt;
-  if (svc) {
-    svc.messagesIn++;
-    svc.lastMessageAt = new Date();
-  }
-  try {
-    if (topic.startsWith("g2d/")) return; // our own downlink echo, ignore
-    const uid = uidFromAnyTopic(topic);
-    if (!uid) return;
-    const gateway = await ensureGateway(uid, topic);
-    if (!gateway) return;
-    await markSeen(gateway);
-
-    // v8/D5: OTA ack frames (d2g/<uid>/ota) are management traffic, not
-    // telemetry — route to the OTA manager before the telemetry decoders.
-    if (topic.endsWith("/ota")) {
-      const { handleOtaAck } = await import("../ota/manager");
-      await handleOtaAck(gateway, payload);
-      return;
-    }
-
-    if (gateway.transport === "transparent") {
-      const result = await handleC30Frame(gateway, payload);
-      if (!result.decoded) {
-        console.log(`[mqtt] C30 frame not decoded uid=${uid} len=${payload.length}`);
-      }
-    } else {
-      const result = await handleG30Message(gateway, payload.toString("utf8"));
-      if (result.readings === 0) {
-        console.log(`[mqtt] G30 payload had no readings uid=${uid}`);
-      }
-    }
+    await handleUplink(topic, payload);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (svc) svc.lastError = msg;
-    console.error(`[mqtt] message handling error on ${topic}:`, msg);
+    svc.lastError = err instanceof Error ? err.message : String(err);
+    console.error(`[mqtt] message handling error on ${topic}:`, svc.lastError);
   }
-}
-
-// Pre-warm gateway/meter caches from the DB at startup. Without this, the first
-// message wave after a restart costs a metadata query per reading — thousands of
-// concurrent SELECTs against MySQL before anything gets written.
-async function warmCaches(): Promise<void> {
-  const db = getDb();
-  const gwRows = await db.select().from(gateways);
-  for (const gw of gwRows) gwCache.set(gw.uid, { at: Date.now(), gw });
-  const meterRows = await db.select().from(meters);
-  for (const m of meterRows) meterCache.set(`${m.gatewayId}:${m.modbusAddress}`, { at: Date.now(), meter: m });
-  console.log(`[mqtt] caches warmed: ${gwRows.length} gateways, ${meterRows.length} meters`);
 }
 
 const RESUBSCRIBE_MS = 60_000;
@@ -285,9 +127,7 @@ function connectToBroker(svc: MqttService): void {
     svc.subscription = NOT_SUBSCRIBED;
     svc.listeningSince = null;
   });
-  client.on("message", (topic, payload) => {
-    void onMessage(topic, payload);
-  });
+  client.on("message", (topic, payload, packet) => void onMessage(svc, topic, payload, packet));
   client.on("error", (err) => {
     svc.lastError = err.message;
     console.error("[mqtt] client error:", err.message);
@@ -337,8 +177,8 @@ export function startMqttService(): MqttService {
   void (async () => {
     for (let waitMs = 1000; ; waitMs = Math.min(waitMs * 2, 30_000)) {
       try {
-        await getRegisterMaps(); // seeds the device profiles on a first run
-        await warmCaches();
+        const { gateways, devices } = await fleet();
+        console.log(`[mqtt] ${gateways.size} gateways and ${devices.size} devices are known`);
         break;
       } catch (err) {
         svc.lastError = "waiting for the database";

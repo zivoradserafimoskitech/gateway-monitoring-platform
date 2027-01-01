@@ -13,7 +13,6 @@ import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
 import { DeviceTrends } from "@/components/DeviceTrends";
 import { DeviceValues } from "@/components/DeviceValues";
 import { asDeviceType, PRIMARY_POWER_KEY } from "@contracts/devices";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ArrowLeft, Pencil } from "lucide-react";
 import { toast } from "sonner";
@@ -39,24 +38,6 @@ export default function MeterDetail() {
     onError: (e) => !isStillRunning(e) && toast.error(e.message),
   });
   const readings = trpc.meters.readings.useQuery({ meterIds: [meterId] }, { refetchInterval: 5000 });
-
-  // Wave 4 / C30 T3: values dropped by the profile's plausibility bounds — a
-  // wrong scale shows up here as a spike instead of silently stored bad data.
-  // Read through the API, not by scraping /metrics from the browser: the
-  // recommended deployment restricts that endpoint to the monitoring system.
-  // Counters only: a per-minute rate needs cross-render memory, and rates
-  // belong in the monitoring system that already scrapes /metrics.
-  const rejections = trpc.diagnostics.telemetryRejections.useQuery(undefined, {
-    refetchInterval: 15_000,
-  });
-  const rejected = rejections.data
-    ? {
-        total: rejections.data.rejected,
-        byKey: Object.fromEntries(
-          Object.entries(rejections.data.byKey).map(([k, v]) => [k, v.rejected]),
-        ),
-      }
-    : null;
 
   if (!meter && detail.error && !serverFailed(detail.error)) {
     return <NotFound hint={t.common.goneHint} back={{ to: "/meters", label: t.nav.meters }} />;
@@ -101,24 +82,6 @@ export default function MeterDetail() {
       </div>
 
       {last && (last.ts === null ? <p className="text-sm text-muted-foreground">{t.devices.nothingYet}</p> : <DeviceValues type={deviceType} reading={last} />)}
-
-      {rejected && rejected.total > 0 && (
-        <Card>
-          <CardHeader className="pb-1 pt-4">
-            <CardTitle className="text-xs font-medium text-amber-600">{t.meters.rejectedValues}</CardTitle>
-          </CardHeader>
-          <CardContent className="pb-4 text-sm" title={t.meters.rejectedValuesHint}>
-            <span className="font-semibold text-amber-600">{rejected.total}</span>
-            <span className="ml-2 text-xs text-muted-foreground">
-              {Object.entries(rejected.byKey)
-                .sort(([, a], [, b]) => b - a)
-                .slice(0, 6)
-                .map(([k, n]) => `${k}: ${n}`)
-                .join(" · ")}
-            </span>
-          </CardContent>
-        </Card>
-      )}
 
       {/* v7/C12: active control — renders only when the model has a writable whitelist */}
       <ControlPanel meterId={meterId} />

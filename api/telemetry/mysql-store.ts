@@ -5,7 +5,7 @@ import { getDb, createWriteDb, type Tx } from "../queries/connection";
 import { thisSecond } from "../queries/time";
 import { deviceValues, telemetry, telemetryLate, telemetryProgress, telemetrySummaries } from "@db/schema";
 import { isEnergyCounter } from "@contracts/devices";
-import { asBucket, asReadings, asSummary, lateQuarters, updatedReadings } from "./arrived";
+import { asBucket, asNewest, asStored, asSummary, lateQuarters, updated, withValues } from "./arrived";
 import type { Sample, Summary } from "./summary";
 import {
   assertValidMetricKeys,
@@ -14,8 +14,8 @@ import {
   type Bucket,
   type Expired,
   type LateNote,
+  type Newest,
   type Progress,
-  type Readings,
   type TelemetryRow,
   type TelemetryStore,
   type Wanted,
@@ -52,14 +52,17 @@ const DELETE_AT_ONCE = 5_000;
 
 async function putNewest(tx: Tx, rows: TelemetryRow[]): Promise<void> {
   const stored = await tx
-    .select({ meterId: deviceValues.meterId, readings: deviceValues.readings })
+    .select({ meterId: deviceValues.meterId, readings: deviceValues.readings, rejected: deviceValues.rejected })
     .from(deviceValues)
     .where(inArray(deviceValues.meterId, [...new Set(rows.map((r) => r.meterId))]))
     .orderBy(asc(deviceValues.meterId))
     .for("update");
-  const newest = updatedReadings(new Map(stored.map((r) => [r.meterId, r.readings])), rows);
+  const newest = updated(new Map(stored.map((r) => [r.meterId, asStored(r)])), rows);
   if (newest.length > 0) {
-    await tx.insert(deviceValues).values(newest).onDuplicateKeyUpdate({ set: { readings: sql`values(readings)` } });
+    await tx
+      .insert(deviceValues)
+      .values(newest)
+      .onDuplicateKeyUpdate({ set: { readings: sql`values(readings)`, rejected: sql`values(rejected)` } });
   }
 }
 
@@ -68,29 +71,28 @@ export class MySqlTelemetryStore implements TelemetryStore {
     if (rows.length === 0) return;
     await getWriteDb().transaction(
       async (tx) => {
-        await tx.insert(telemetry).values(
-          rows.map(({ meterId, ts, values: v, raw }) => ({
-            meterId,
-            // The column rounds; the last half second would be in the next quarter.
-            ts: thisSecond(ts.getTime()),
-            voltageL1: v.voltageL1 ?? null,
-            voltageL2: v.voltageL2 ?? null,
-            voltageL3: v.voltageL3 ?? null,
-            currentL1: v.currentL1 ?? null,
-            currentL2: v.currentL2 ?? null,
-            currentL3: v.currentL3 ?? null,
-            activePowerKw: v.activePowerKw ?? null,
-            reactivePowerKvar: v.reactivePowerKvar ?? null,
-            apparentPowerKva: v.apparentPowerKva ?? null,
-            powerFactor: v.powerFactor ?? null,
-            frequencyHz: v.frequencyHz ?? null,
-            energyImportKwh: v.energyImportKwh ?? null,
-            energyExportKwh: v.energyExportKwh ?? null,
-            demandKw: v.demandKw ?? null,
-            valuesJson: v,
-            raw: (raw ?? null) as Record<string, unknown> | null,
-          })),
-        );
+        const samples = withValues(rows).map(({ meterId, ts, values: v, raw }) => ({
+          meterId,
+          // The column rounds; the last half second would be in the next quarter.
+          ts: thisSecond(ts.getTime()),
+          voltageL1: v.voltageL1 ?? null,
+          voltageL2: v.voltageL2 ?? null,
+          voltageL3: v.voltageL3 ?? null,
+          currentL1: v.currentL1 ?? null,
+          currentL2: v.currentL2 ?? null,
+          currentL3: v.currentL3 ?? null,
+          activePowerKw: v.activePowerKw ?? null,
+          reactivePowerKvar: v.reactivePowerKvar ?? null,
+          apparentPowerKva: v.apparentPowerKva ?? null,
+          powerFactor: v.powerFactor ?? null,
+          frequencyHz: v.frequencyHz ?? null,
+          energyImportKwh: v.energyImportKwh ?? null,
+          energyExportKwh: v.energyExportKwh ?? null,
+          demandKw: v.demandKw ?? null,
+          valuesJson: v,
+          raw: (raw ?? null) as Record<string, unknown> | null,
+        }));
+        if (samples.length > 0) await tx.insert(telemetry).values(samples);
         await putNewest(tx, rows);
         // By the clock as it is now: the insert may have taken its time.
         const late = lateQuarters(rows);
@@ -105,13 +107,10 @@ export class MySqlTelemetryStore implements TelemetryStore {
     );
   }
 
-  async newest(meterIds: number[]): Promise<Map<number, Readings>> {
+  async newest(meterIds: number[]): Promise<Map<number, Newest>> {
     if (meterIds.length === 0) return new Map();
-    const rows = await getDb()
-      .select({ meterId: deviceValues.meterId, readings: deviceValues.readings })
-      .from(deviceValues)
-      .where(inArray(deviceValues.meterId, meterIds));
-    return new Map(rows.map((r) => [r.meterId, asReadings(r.readings)]));
+    const rows = await getDb().select().from(deviceValues).where(inArray(deviceValues.meterId, meterIds));
+    return new Map(rows.map((r) => [r.meterId, asNewest(r)]));
   }
 
   async noteNewest(rows: TelemetryRow[]): Promise<void> {

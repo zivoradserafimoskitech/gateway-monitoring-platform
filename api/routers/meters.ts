@@ -9,7 +9,7 @@ import { isDuplicateKey } from "../queries/errors";
 import { meters, gateways, sites } from "@db/schema";
 import type { DeviceProfile, Meter } from "@db/schema";
 import { DEFAULT_METER_PHASES } from "@contracts/modbus";
-import { DEVICE_TYPES } from "@contracts/devices";
+import { DEVICE_TYPES, LEAST_INTERVAL_SEC } from "@contracts/devices";
 import type { DeviceType } from "@contracts/devices";
 import { modelName } from "@contracts/profiles";
 import { controllableForModel } from "../control/execute";
@@ -18,9 +18,9 @@ import { limitChannel, powerChannel } from "../ems/power";
 import { forgetState } from "../ems/state";
 import { deviceAddress, DeviceHostError, devicesAt } from "../lib/device-host";
 import { getTelemetryStore } from "../telemetry";
-import { newestReadings, seriesOf } from "../telemetry/measured";
+import { answeredAt, newestOf, seriesOf } from "../telemetry/measured";
 import { METRIC_KEY_RE } from "../telemetry/types";
-import { clearMeterCache } from "../mqtt/handlers";
+import { fleetChanged } from "../ingest/fleet";
 import { atDirectPlace, type Place } from "../poller/direct-gateway";
 import { testDevice } from "../poller/test-connection";
 import { profileFor, profileNamed } from "../profiles/access";
@@ -99,6 +99,11 @@ async function assertPartOf(user: Caller | null, wholeId: number | null | undefi
   }
 }
 
+function assertInterval(seconds: number | undefined, onNetwork: boolean): void {
+  if (onNetwork || seconds === undefined || seconds >= LEAST_INTERVAL_SEC.gateway) return;
+  throw new TRPCError({ code: "BAD_REQUEST", message: `Behind a gateway a device can be read every ${LEAST_INTERVAL_SEC.gateway} seconds at most` });
+}
+
 /** Steps of a trend. From a quarter of an hour on, they are made of quarters. */
 const STEPS_SEC = [10, 30, 60, 300, 900, 3600, 21_600, 86_400];
 
@@ -159,12 +164,13 @@ export const metersRouter = createRouter({
         host: HOST.optional(),
         port: z.number().int().min(1).max(65535).optional(),
         unitId: z.number().int().min(0).max(255).optional(),
-        pollIntervalSec: z.number().int().min(5).max(3600).default(60),
+        pollIntervalSec: z.number().int().min(LEAST_INTERVAL_SEC.network).max(3600).default(60),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const { host, port = 502, unitId = 1 } = input;
+      assertInterval(input.pollIntervalSec, host !== undefined);
       const add = async (orgId: number | null, place: Place, profile: DeviceProfile) => {
         const kind = kindOf(profile);
         const [{ id }] = await db
@@ -184,6 +190,7 @@ export const metersRouter = createRouter({
             pollIntervalSec: input.pollIntervalSec,
           })
           .$returningId();
+        fleetChanged();
         return (await db.select().from(meters).where(eq(meters.id, id)).limit(1))[0];
       };
 
@@ -268,7 +275,7 @@ export const metersRouter = createRouter({
         host: HOST.optional(),
         port: z.number().int().min(1).max(65535).optional(),
         unitId: z.number().int().min(0).max(255).optional(),
-        pollIntervalSec: z.number().int().min(5).max(3600).optional(),
+        pollIntervalSec: z.number().int().min(LEAST_INTERVAL_SEC.network).max(3600).optional(),
         force: z.boolean().optional(),
       }),
     )
@@ -279,6 +286,7 @@ export const metersRouter = createRouter({
       assertOrgWrite(ctx.user, meter?.orgId, "Device");
       await assertSiteOf(ctx.user, patch.siteId, meter.orgId);
       await assertPartOf(ctx.user, patch.partOfId, meter.orgId, id);
+      assertInterval(patch.pollIntervalSec, meter.host !== null);
 
       const next: Partial<Meter> = { ...patch };
       const anotherModel = model !== undefined && model !== meter.model;
@@ -325,7 +333,7 @@ export const metersRouter = createRouter({
         }
         // What was read until now is not what the device there says.
         if (anotherModel || moved) await getTelemetryStore().forgetNewest([id]);
-        clearMeterCache();
+        fleetChanged();
       };
       if (moved || anotherModel) {
         ctx.audit.note = [
@@ -355,16 +363,19 @@ export const metersRouter = createRouter({
       .select({ id: meters.id })
       .from(meters)
       .where(and(inArray(meters.id, input.meterIds), orgWhere(ctx.user, meters.orgId)));
-    const readings = await newestReadings(own.map((m) => m.id));
+    const newest = await newestOf(own.map((m) => m.id));
     return own.map(({ id }) => {
-      const all = Object.entries(readings.get(id) ?? {});
+      const device = newest.get(id) ?? { readings: {}, rejected: {} };
+      const all = Object.entries(device.readings);
       return {
         meterId: id,
-        /** Of the newest of them. */
-        ts: all.length === 0 ? null : new Date(Math.max(...all.map(([, r]) => r.at))),
+        /** When it last answered. */
+        ts: newest.has(id) ? new Date(answeredAt(device)) : null,
         values: Object.fromEntries(all.map(([key, r]) => [key, r.value])),
         /** When each was taken, epoch ms. */
         times: Object.fromEntries(all.map(([key, r]) => [key, r.at])),
+        /** What it could not say the last time. */
+        rejected: device.rejected,
       };
     });
   }),

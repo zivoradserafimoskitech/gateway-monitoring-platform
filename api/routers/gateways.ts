@@ -7,7 +7,9 @@ import { gateways, meters, sites, commands } from "@db/schema";
 import { getTelemetryStore } from "../telemetry";
 import type { GatewayModel } from "@contracts/modbus";
 import { defaultTopicPrefix, defaultTransport, INVALID_UID, isGatewayUid } from "@contracts/topics";
-import { sendReadNow, getMqttStatus, evictGatewayCache } from "../mqtt/service";
+import { problemOf } from "../ingest/condition";
+import { fleetChanged } from "../ingest/fleet";
+import { sendReadNow, getMqttStatus } from "../mqtt/service";
 import { removeGateway } from "../orgs/removal";
 import { isDuplicateKey } from "../queries/errors";
 import { assertOrgRead, assertOrgWrite, assertSiteOf, orgForNew, orgWhere } from "../lib/org-scope";
@@ -87,7 +89,7 @@ export const gatewaysRouter = createRouter({
       .where(eq(commands.gatewayId, input.id))
       .orderBy(desc(commands.createdAt), desc(commands.id))
       .limit(20);
-    return { gateway: gw[0], meters: meterRows, commands: cmdRows };
+    return { gateway: { ...gw[0], lastProblem: problemOf(gw[0], meterRows) }, meters: meterRows, commands: cmdRows };
   }),
 
   create: engineer
@@ -128,6 +130,7 @@ export const gatewaysRouter = createRouter({
         if (isDuplicateKey(err)) throw uidTaken();
         throw err;
       }
+      fleetChanged();
       const rows = await db.select().from(gateways).where(eq(gateways.id, inserted[0].id)).limit(1);
       return rows[0];
     }),
@@ -150,7 +153,7 @@ export const gatewaysRouter = createRouter({
       await assertSiteOf(ctx.user, input.siteId, gateway.orgId);
       if (patch.topicPrefix === "") patch.topicPrefix = defaultTopicPrefix(gateway.model as GatewayModel);
       if (Object.keys(patch).length > 0) await db.update(gateways).set(patch).where(eq(gateways.id, id));
-      evictGatewayCache(gateway.uid); // #16
+      fleetChanged();
       return (await db.select().from(gateways).where(eq(gateways.id, id)).limit(1))[0];
     }),
 

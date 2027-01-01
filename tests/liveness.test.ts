@@ -138,13 +138,48 @@ describe.skipIf(!MYSQL_TEST_URL)("with a database", () => {
     });
   });
 
+  describe("who has reported", () => {
+    it("is written with the time it was heard, for each device at most once a minute, and never backwards", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = Math.floor(Date.now() / 1000) * 1000;
+      vi.setSystemTime(t0);
+      const { markMeterSeen, markGatewaySeen, writeSeen } = await import("../api/ingest/liveness");
+      const gateway = await addGateway(db, "json");
+      const [a, b, c] = [await addMeter(db, gateway, "M"), await addMeter(db, gateway, "M"), await addMeter(db, gateway, "M")];
+      const heard = async (at: number) => {
+        vi.setSystemTime(at);
+        await writeSeen();
+        return Promise.all([a, b, c].map(async ({ id }) => {
+          const [m] = await db.select().from(meters).where(eq(meters.id, id));
+          return m.lastSeenAt && [m.status, (m.lastSeenAt.getTime() - t0) / SECOND];
+        }));
+      };
+      markMeterSeen(a.id, t0);
+      markGatewaySeen(gateway.id, t0);
+      expect(await heard(t0 + 4 * SECOND)).toEqual([["online", 0], null, null]);
+      expect((await db.select().from(gateways).where(eq(gateways.id, gateway.id)))[0]).toMatchObject({ status: "online", lastSeenAt: new Date(t0) });
+      markMeterSeen(a.id, t0 + 10 * SECOND);
+      markMeterSeen(b.id, t0 + 10 * SECOND);
+      expect(await heard(t0 + 20 * SECOND)).toEqual([["online", 0], ["online", 10], null]);
+      // It reported once more and no more: that is not forgotten.
+      expect(await heard(t0 + 70 * SECOND)).toEqual([["online", 10], ["online", 10], null]);
+      // The database was away for ten minutes, and the other replica has heard b.
+      markMeterSeen(b.id, t0 + 80 * SECOND);
+      markMeterSeen(c.id, t0 + 80 * SECOND);
+      await db.update(meters).set({ status: "offline", lastSeenAt: new Date(t0 + 300 * SECOND) }).where(eq(meters.id, b.id));
+      await db.update(meters).set({ status: "offline" }).where(eq(meters.id, c.id));
+      expect(await heard(t0 + 680 * SECOND)).toEqual([["online", 10], ["offline", 300], ["offline", 80]]);
+      vi.useRealTimers();
+    });
+  });
+
   describe("leases", () => {
     const holders = async () => ((await db.execute(sql`SELECT name, holder FROM leader_leases ORDER BY name`)) as unknown as [Array<{ name: string; holder: string }>])[0];
 
     it("go by the database's clock, not by the replica's", async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: Date.now() - HOUR });
       try {
-        expect(await leader.acquireLease("a")).toBe(true);
+        expect(await leader.acquireLease("a")).toBe("here");
       } finally {
         vi.useRealTimers();
       }
@@ -155,10 +190,10 @@ describe.skipIf(!MYSQL_TEST_URL)("with a database", () => {
 
     it("are free as soon as the process that held them stops, and are not taken again by it", async () => {
       await db.execute(sql`INSERT INTO leader_leases (name, holder, expires_at) VALUES ('other', 'somebody-else', TIMESTAMPADD(SECOND, 60, CURRENT_TIMESTAMP))`);
-      expect(await leader.acquireLease("b")).toBe(true);
+      expect(await leader.acquireLease("b")).toBe("here");
       await leader.standDown();
       expect(await holders()).toEqual([{ name: "other", holder: "somebody-else" }]);
-      expect(await leader.acquireLease("b")).toBe(false);
+      expect(await leader.acquireLease("b")).toBe("elsewhere");
       expect(await holders()).toHaveLength(1);
     });
   });

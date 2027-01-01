@@ -10,7 +10,7 @@ import type { DeviceProfile, Meter } from "@db/schema";
 import { type RegisterDef } from "@contracts/modbus";
 import { DEVICE_TYPES } from "@contracts/devices";
 import { changedReadings, modelName } from "@contracts/profiles";
-import { clearMeterCache, invalidateProfileCache } from "../mqtt/handlers";
+import { fleetChanged } from "../ingest/fleet";
 import { assertOrgRead, assertOrgWrite, orgWhere } from "../lib/org-scope";
 import {
   CANONICAL_COLUMNS,
@@ -147,8 +147,7 @@ export const profilesRouter = createRouter({
           }
           return created.id;
         });
-        invalidateProfileCache();
-        clearMeterCache();
+        fleetChanged();
         return { id, model: place.model, name: input.name };
       } catch (err) {
         if (isDuplicateKey(err)) throw nameTaken(input.name);
@@ -167,7 +166,7 @@ export const profilesRouter = createRouter({
     }
     ctx.audit.note = modelName(profile.model);
     await db.delete(deviceProfiles).where(eq(deviceProfiles.id, profile.id));
-    invalidateProfileCache();
+    fleetChanged();
     return { ok: true };
   }),
 
@@ -311,7 +310,7 @@ export const profilesRouter = createRouter({
           verificationStatus: "draft",
         })
         .$returningId();
-      invalidateProfileCache();
+      fleetChanged();
       return { id: inserted[0].id, model: place.model, name: input.model };
     }),
 
@@ -430,13 +429,13 @@ export const profilesRouter = createRouter({
           });
         }
         await db.update(deviceProfiles).set({ controllable: turned, dischargePositive: null }).where(eq(deviceProfiles.id, profile.id));
-        invalidateProfileCache();
+        fleetChanged();
         return { setpointTurned: true as const, reads, dischargePositive: null, stopped };
       }
 
       const dischargePositive = reads === null || (reads > 0) === input.discharging;
       await db.update(deviceProfiles).set({ dischargePositive }).where(eq(deviceProfiles.id, profile.id));
-      invalidateProfileCache();
+      fleetChanged();
       return { setpointTurned: false as const, reads, dischargePositive, stopped };
     }),
 
@@ -532,7 +531,7 @@ export const profilesRouter = createRouter({
           allowUnverifiedControl: false,
         })
         .where(eq(deviceProfiles.id, profile.id));
-      invalidateProfileCache();
+      fleetChanged();
       const rows = await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, profile.id)).limit(1);
       return rows[0];
     }),
@@ -563,7 +562,7 @@ async function changeProfile(profile: DeviceProfile, patch: ProfilePatch, who: {
   const db = getDb();
   const change = async () => {
     if (Object.keys(patch).length > 0) await db.update(deviceProfiles).set(patch).where(eq(deviceProfiles.id, profile.id));
-    invalidateProfileCache();
+    fleetChanged();
     return (await db.select().from(deviceProfiles).where(eq(deviceProfiles.id, profile.id)).limit(1))[0];
   };
   if (!mayCommand(profile) || mayCommand({ ...profile, ...patch })) return change();

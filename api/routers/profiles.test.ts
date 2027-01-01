@@ -16,7 +16,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("../queries/connection", () => ({ getDb: () => state.db }));
-vi.mock("../mqtt/handlers", () => ({ invalidateProfileCache: () => undefined }));
+vi.mock("../ingest/fleet", () => ({ fleetChanged: () => undefined }));
 
 import { profilesRouter } from "./profiles";
 

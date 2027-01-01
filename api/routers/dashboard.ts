@@ -8,7 +8,7 @@ import type { EnergyFlow } from "@contracts/devices";
 import { isTimeZone, localDate, startOfDay } from "@contracts/tz";
 import { isSuper, orgWhere, type Caller } from "../lib/org-scope";
 import { placesOf, type Place, type PlacedDevice } from "../sites/places";
-import { currentValue, energySince, newestReadings, powerTogether } from "../telemetry/measured";
+import { currentValue, energySince, newestOf, powerTogether } from "../telemetry/measured";
 
 // Every open page asks for the same every few seconds: it is worked out once
 // for all of an organisation.
@@ -57,12 +57,12 @@ const overview = remembered(5_000, async (user, timezone) => {
       return p.devices.map((d) => [d.id, since] as const);
     }),
   );
-  const [readings, energies] = await Promise.all([
-    newestReadings(ids(all)),
+  const [newest, energies] = await Promise.all([
+    newestOf(ids(all)),
     energySince(all.map((d) => ({ ...d, since: sinceOf.get(d.id)! }))),
   ]);
 
-  const valueOf = (d: PlacedDevice, key: string): number | null => (d.status === "online" ? currentValue(readings.get(d.id), key) : null);
+  const valueOf = (d: PlacedDevice, key: string): number | null => (d.status === "online" ? currentValue(newest.get(d.id), key) : null);
   const now = (devices: PlacedDevice[], key: string): number | null => {
     const values = devices.flatMap((d) => valueOf(d, key) ?? []);
     return values.length === 0 ? null : values.reduce((a, b) => a + b, 0);

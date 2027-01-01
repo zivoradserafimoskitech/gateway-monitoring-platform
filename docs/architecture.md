@@ -16,7 +16,7 @@ flowchart LR
 
     subgraph Platform["VoltTrade Cloud (single node)"]
         BRK[Embedded MQTT broker<br/>aedes :1883 / mqtts :8883<br/>scripts/broker.ts]
-        MQT[MQTT ingest<br/>api/mqtt/* — auto-provision,<br/>G30 JSON + C30 RTU decode]
+        MQT[MQTT ingest<br/>api/mqtt/*, api/ingest/*<br/>G30 JSON + C30 RTU decode]
         POL[Modbus TCP poller<br/>api/poller/* — per-device loop,<br/>read blocks, backoff]
         DEC[Modbus codec<br/>api/modbus.ts + RegisterDef maps<br/>contracts/modbus.ts]
         WAL[Batch writer<br/>files while the database is away<br/>api/telemetry/writer.ts]
@@ -45,22 +45,17 @@ flowchart LR
 
 ## Ingest paths
 
-- **G30 (MQTT JSON):** gateways publish parsed JSON to `{prefix}/{uid}`;
-  unknown gateways are auto-provisioned (disable with
-  `MQTT_AUTO_PROVISION=0`). Decoded samples go to `persistTelemetry`.
-- **C30 (transparent RTU):** raw Modbus RTU frames ride `d2g/{uid}` up and
-  `g2d/{uid}` down. The ingest loop issues reads per the device's register
-  map and decodes with the shared codec (`api/modbus.ts`).
-- **Modbus TCP poller (`api/poller/service.ts`):** for direct-Ethernet
-  devices — one TCP client per host:port, unit-id addressing per device,
-  registers grouped into read blocks (same FC, gap ≤ 8, ≤ 120 words),
-  per-device poll interval with exponential backoff on transport errors.
-- **Register maps** are device profiles (`device_profiles` table; seeded by
-  `scripts/seed-profiles.ts` + `scripts/seed-sunspec.ts`), editable in the
-  UI. Keys are canonical metric names (`activePowerKw`, `socPercent`, …).
+How gateways and devices are read, the JSON format, times and what is not a value:
+`docs/protocols.md`. What they have in common:
 
-All paths converge on `persistTelemetry` → liveness tracking, alarm-rule
-evaluation per sample, and the WAL batch writer.
+- **Nothing waits for the database** (`api/ingest/`): gateways, devices and profiles are
+  kept in memory and read again every half a minute (`fleet.ts`), a sample goes to a file
+  first, and only then the alarm rules look at it (`take-in.ts`).
+- **Who has reported** is remembered and written for many devices at a time
+  (`liveness.ts`), with the time it was heard.
+- **New gateways and devices** are added when they report for the first time
+  (`provision.ts`; `MQTT_AUTO_PROVISION=0` switches it off). In production a gateway needs
+  an account at the broker before that.
 
 ## Storage
 
@@ -102,8 +97,7 @@ verification** on a throwaway connection. C30 bus devices: FC6 frame via
 the `g2d/{uid}` downlink (asynchronous, status "sent", no read-back). G30:
 no downlink — control rejected. The EMS controller
 (`api/ems/controller.ts`, BESS schedules/peak shaving) issues setpoints
-through this same path. Future protocols plug into
-`api/protocols/adapter.ts` (see `docs/protocols.md`).
+through this same path.
 
 ## Observability & resilience
 

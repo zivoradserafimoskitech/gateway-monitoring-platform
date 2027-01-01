@@ -198,16 +198,16 @@ describe.skipIf(!MYSQL_TEST_URL)("ownership", () => {
     });
 
     it("is stored under the new owner at once, not when a cache runs out", async () => {
-      const { ensureMeter } = await import("../api/mqtt/handlers");
+      const { deviceFor } = await import("../api/ingest/provision");
       const gw = await addGateway(db, "json", undefined, null as never);
       await db.update(gateways).set({ orgId: null }).where(eq(gateways.id, gw.id));
       const device = await addMeter(db, { ...gw, orgId: null }, "PEM3000", { modbusAddress: 3 });
-      expect((await ensureMeter({ ...gw, orgId: null }, 3)).orgId).toBeNull();
+      expect(await deviceFor({ ...gw, orgId: null }, 3)).toMatchObject({ orgId: null });
       const own = await as(a.admin);
       // The papers come after the hardware.
       expect(await own.orgs.registerDevice({ uid: gw.uid, siteId: a.site })).toMatchObject({ claimedNow: true });
       expect(await rowOf(gw.id)).toMatchObject({ orgId: a.org, siteId: a.site });
-      expect(await ensureMeter({ ...gw, orgId: a.org }, 3)).toMatchObject({ id: device.id, orgId: a.org });
+      expect(await deviceFor({ ...gw, orgId: a.org }, 3)).toMatchObject({ id: device.id, orgId: a.org });
       await expect((await as(b.admin)).orgs.registerDevice({ uid: gw.uid })).rejects.toThrow(/already belongs/);
       expect((await own.orgs.registrations()).map((r) => [r.uid, r.gatewayId])).toEqual([[gw.uid, gw.id]]);
     });

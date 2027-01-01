@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   parseDefaultOrgId,
   resolveProvisionTarget,
-} from "../api/mqtt/provision-org";
+} from "../api/ingest/provision-org";
 
 describe("parseDefaultOrgId", () => {
   it("accepts a positive integer", () => {

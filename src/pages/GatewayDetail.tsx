@@ -5,6 +5,8 @@ import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
 import { isStillRunning } from "@/lib/errors";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
+import type { Dictionary } from "@/i18n/en";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,8 +22,17 @@ import { Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { DeviceDialog } from "@/components/DeviceDialog";
 import { DeviceManagementCard } from "@/components/DeviceManagementCard";
+import { lasting } from "@contracts/alarm-texts";
 import { modelName } from "@contracts/profiles";
 import NotFound from "./NotFound";
+
+/** Where the time of the measurements is from, and what is corrected. */
+function clockText(aheadSec: number | null, t: Dictionary): string {
+  const g = t.gateways;
+  if (aheadSec === null) return g.byArrival;
+  if (aheadSec === 0) return g.byClock;
+  return (aheadSec > 0 ? g.clockAhead : g.clockBehind).replace("{t}", inLanguageOfPage(lasting(Math.abs(aheadSec))));
+}
 
 export default function GatewayDetail() {
   const { id } = useParams<{ id: string }>();
@@ -48,19 +59,6 @@ export default function GatewayDetail() {
   const gw = detail.data?.gateway;
   const meters = detail.data?.meters ?? [];
   const commands = detail.data?.commands ?? [];
-
-  // Wave 4 / C30 T1: undecodable transparent frames next to the gateway stats —
-  // dropped frames are the visible signal of the "drop over guess" policy doing
-  // its job (or of a misconfigured profile). Read through the API rather than
-  // by scraping /metrics from the browser, which the recommended deployment
-  // restricts to the monitoring system. Counters only: a per-minute rate needs
-  // cross-render memory, and rates belong in the monitoring system that already
-  // scrapes /metrics, not in hand-rolled component state.
-  const c30Query = trpc.diagnostics.c30Undecodable.useQuery(undefined, {
-    enabled: gw?.transport === "transparent",
-    refetchInterval: 15_000,
-  });
-  const c30Stats = c30Query.data ?? null;
 
   if (!gw && detail.error && !serverFailed(detail.error)) {
     return <NotFound hint={t.common.goneHint} back={{ to: "/gateways", label: t.nav.gateways }} />;
@@ -108,29 +106,24 @@ export default function GatewayDetail() {
           </CardHeader>
           <CardContent className="text-sm">{gw.lastSeenAt ? fmtTime(gw.lastSeenAt) : t.common.never}</CardContent>
         </Card>
-        {gw.transport === "transparent" && c30Stats && (
+        {gw.transport === "json" && (
           <Card>
             <CardHeader>
-              <CardTitle className="text-sm">{t.gateways.c30Undecodable}</CardTitle>
+              <CardTitle className="text-sm">{t.gateways.timeOfValues}</CardTitle>
+            </CardHeader>
+            <CardContent className="text-sm">{clockText(gw.clockAheadSec, t)}</CardContent>
+          </Card>
+        )}
+        {gw.lastProblem && (
+          <Card className="md:col-span-2">
+            <CardHeader>
+              <CardTitle className="text-sm text-amber-700 dark:text-amber-400">{t.gateways.unusable}</CardTitle>
             </CardHeader>
             <CardContent className="text-sm">
-              <div>
-                <span className={c30Stats.total > 0 ? "font-semibold text-amber-600" : ""}>{c30Stats.total}</span>
-              </div>
-              <div className="mt-1 text-xs text-muted-foreground" title={t.gateways.c30UndecodableHint}>
-                {(["ambiguous", "no_match", "span_too_wide"] as const)
-                  .filter((r) => (c30Stats.byReason[r] ?? 0) > 0)
-                  .map((r) => {
-                    const label =
-                      r === "ambiguous"
-                        ? t.gateways.c30ReasonAmbiguous
-                        : r === "no_match"
-                          ? t.gateways.c30ReasonNoMatch
-                          : t.gateways.c30ReasonSpanTooWide;
-                    return `${label}: ${c30Stats.byReason[r]}`;
-                  })
-                  .join(" · ") || t.gateways.c30UndecodableHint}
-              </div>
+              <p>{t.gateways.problems[gw.lastProblem.reason].replace("{a}", String(gw.lastProblem.address))}</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {fmtTime(new Date(gw.lastProblem.at))} · {t.gateways.bytes.replace("{n}", String(gw.lastProblem.bytes))}
+              </p>
             </CardContent>
           </Card>
         )}

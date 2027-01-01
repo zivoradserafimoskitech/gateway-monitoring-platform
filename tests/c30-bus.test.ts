@@ -23,11 +23,11 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
   let drop: () => Promise<void>;
   let db: ReturnType<typeof import("../api/queries/connection").getDb>;
   let bus: typeof import("../api/mqtt/c30-bus");
-  let handlers: typeof import("../api/mqtt/handlers");
+  let frames: typeof import("../api/mqtt/c30-frames");
+  let fleet: typeof import("../api/ingest/fleet");
   let loop: typeof import("../api/mqtt/c30-loop");
   let publish: typeof import("../api/mqtt/publish");
   let broker: never;
-  let undecodable: () => Record<string, number | undefined>;
 
   let gateway: Gateway;
   let meter: Meter;
@@ -37,7 +37,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
   let delay: number | null;
   let held: Buffer[];
 
-  const uplink = (frame: Buffer) => handlers.handleC30Frame(gateway, frame);
+  const uplink = (frame: Buffer) => frames.handleC30Frame(gateway, frame);
   const deliver = async () => {
     for (const frame of held.splice(0)) await uplink(frame);
   };
@@ -56,18 +56,17 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
     await addProfile(db, model, { registerMap: map, controllable: { powerKw: { address: 300, min: -50, max: 50, unit: "kW" } } });
     gateway = await addGateway(db, "transparent");
     meter = await addMeter(db, gateway, model, { modbusAddress: 1, ...over });
-    handlers.invalidateProfileCache();
-    handlers.clearMeterCache();
+    fleet.fleetChanged();
   };
 
   beforeAll(async () => {
     ({ drop } = await createTestDatabase("c30"));
     db = (await import("../api/queries/connection")).getDb();
     bus = await import("../api/mqtt/c30-bus");
-    handlers = await import("../api/mqtt/handlers");
+    frames = await import("../api/mqtt/c30-frames");
+    fleet = await import("../api/ingest/fleet");
     loop = await import("../api/mqtt/c30-loop");
     publish = await import("../api/mqtt/publish");
-    undecodable = (await import("../api/lib/observability")).getC30UndecodableCounts;
     broker = {
       connected: true,
       options: { protocolVersion: 5 },
@@ -300,6 +299,17 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
     expect(polls()).toBe(3);
   });
 
+  it("does not take input registers for holding registers at the same addresses", async () => {
+    await plant([u16("socPercent", 0), { ...u16("bmsStatusCode", 0), functionCode: 4 }]);
+    device.registers.set(0, 42);
+    for (const fc of [3, 4] as const) {
+      const { ids } = await bus.enqueue([{ ...read(0, 1), fc }], { batch: true });
+      await bus.pump(gateway.id);
+      await bus.ended(ids);
+    }
+    expect((await stored(2)).map((s) => s.valuesJson)).toEqual([{ socPercent: 42 }, { bmsStatusCode: 42 }]);
+  });
+
   /** An answer to a read that the platform did not send. */
   const unsolicited = (data: Buffer): Buffer => {
     const module = new SimDevice();
@@ -311,7 +321,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
     await plant([f32("voltageL1", 0), f32("voltageL2", 2), f32("voltageL3", 4), u16("statusCode", 100)]);
     const data = Buffer.alloc(12);
     [231.5, 230, 229.5].forEach((v, i) => data.writeFloatBE(v, i * 4));
-    expect(await uplink(unsolicited(data))).toEqual({ decoded: true, exception: undefined });
+    expect(await uplink(unsolicited(data))).toEqual({ decoded: true });
     expect((await stored())[0].valuesJson).toMatchObject({ voltageL1: 231.5, voltageL3: 229.5 });
     const now = Date.now();
     expect(loop.reportsByItself(await loadMeter(db, meter.id), now)).toBe(true);
@@ -320,16 +330,11 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
 
   it("drops a frame that could be two blocks, or none", async () => {
     await plant([u16("statusCode", 0), u16("faultCode", 50)]);
-    let before = undecodable().ambiguous ?? 0;
-    expect((await uplink(unsolicited(Buffer.alloc(2)))).decoded).toBe(false);
-    expect(undecodable().ambiguous).toBe(before + 1);
-    before = undecodable().no_match ?? 0;
-    expect((await uplink(unsolicited(Buffer.alloc(20)))).decoded).toBe(false);
-    expect(undecodable().no_match).toBe(before + 1);
-    await plant([f32("voltageL1", 0), f32("energyTotalKwh", 200)]); // wider than one read may be
-    before = undecodable().span_too_wide ?? 0;
-    expect((await uplink(unsolicited(Buffer.alloc(20)))).decoded).toBe(false);
-    expect(undecodable().span_too_wide).toBe(before + 1);
+    expect(await uplink(unsolicited(Buffer.alloc(2)))).toEqual({ decoded: false, problem: { reason: "ambiguous", address: 1 } });
+    expect(await uplink(unsolicited(Buffer.alloc(20)))).toEqual({ decoded: false, problem: { reason: "noMatch", address: 1 } });
+    const damaged = unsolicited(Buffer.alloc(2));
+    damaged[3] ^= 1;
+    expect(await uplink(damaged)).toEqual({ decoded: false, problem: { reason: "damaged" } });
     expect(await db.select().from(telemetry).where(eq(telemetry.meterId, meter.id))).toEqual([]);
   });
 });

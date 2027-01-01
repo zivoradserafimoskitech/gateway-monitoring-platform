@@ -1,7 +1,7 @@
 // What a batch of samples changes besides adding them: the same for both stores.
 import { quarterOf, QUARTER_MS, type Spread, type Summary } from "./summary";
 import { parseJson } from "../queries/json";
-import type { Bucket, Readings, TelemetryRow } from "./types";
+import type { Bucket, Newest, Reason, TelemetryRow } from "./types";
 
 /** A quarter is summarised some time after it is over (upkeep.ts). What comes
  *  later than this may be too late for that, and is noted. */
@@ -15,10 +15,13 @@ export const CLOCK_SKEW_MS = 5_000;
  *  one of the device: its profile was changed. */
 const GONE_MS = 7 * 86_400_000;
 
+/** Those with something to keep as a sample. */
+export const withValues = (rows: TelemetryRow[]): TelemetryRow[] => rows.filter((r) => Object.keys(r.values).length > 0);
+
 /** The quarters these samples belong to that may be summarised already. */
 export function lateQuarters(rows: TelemetryRow[], now = Date.now()): Array<{ meterId: number; start: number }> {
   const found = new Map<string, { meterId: number; start: number }>();
-  for (const { meterId, ts } of rows) {
+  for (const { meterId, ts } of withValues(rows)) {
     const start = quarterOf(ts.getTime());
     if (start + QUARTER_MS + LATE_MS <= now) found.set(`${meterId}/${start}`, { meterId, start });
   }
@@ -26,31 +29,56 @@ export function lateQuarters(rows: TelemetryRow[], now = Date.now()): Array<{ me
   return [...found.values()].sort((a, b) => a.meterId - b.meterId || a.start - b.start);
 }
 
-/** Readings as they are stored: { metric: [value, epoch ms] }. */
-export type StoredReadings = Record<string, [value: number, at: number]>;
+/** The newest of a device as it is stored: { metric: [value, epoch ms] }, and
+ *  { metric: [epoch ms, why not, value] } for what could not be used. */
+export interface Stored {
+  readings: Record<string, [value: number, at: number]>;
+  rejected: Record<string, [at: number, reason: Reason, value: number | null]>;
+}
 
-export const asReadings = (stored: unknown): Readings =>
-  Object.fromEntries(Object.entries(parseJson<StoredReadings>(stored) ?? {}).map(([key, [value, at]]) => [key, { value, at }]));
+export const asStored = (row: { readings: unknown; rejected: unknown }): Stored => ({
+  readings: parseJson<Stored["readings"]>(row.readings) ?? {},
+  rejected: parseJson<Stored["rejected"]>(row.rejected) ?? {},
+});
 
-/** The readings of each device after these samples, where they change any. */
-export function updatedReadings(stored: Map<number, unknown>, rows: TelemetryRow[], now = Date.now()): Array<{ meterId: number; readings: StoredReadings }> {
-  const changed = new Map<number, StoredReadings>();
-  for (const { meterId, ts, values } of rows) {
+export function asNewest(row: { readings: unknown; rejected: unknown }): Newest {
+  const { readings, rejected } = asStored(row);
+  return {
+    readings: Object.fromEntries(Object.entries(readings).map(([key, [value, at]]) => [key, { value, at }])),
+    rejected: Object.fromEntries(Object.entries(rejected).map(([key, [at, reason, value]]) => [key, { at, reason, value }])),
+  };
+}
+
+const since = <T>(all: Record<string, T>, at: (item: T) => number, from: number): Record<string, T> =>
+  Object.fromEntries(Object.entries(all).filter(([, item]) => at(item) > from));
+
+/** The newest of each device after these samples, where they change any. */
+export function updated(stored: Map<number, Stored>, rows: TelemetryRow[], now = Date.now()): Array<{ meterId: number } & Stored> {
+  const changed = new Map<number, Stored>();
+  for (const { meterId, ts, values, rejected = {} } of rows) {
     const at = ts.getTime();
     if (at > now + CLOCK_SKEW_MS) continue;
-    let readings = changed.get(meterId);
-    if (!readings) changed.set(meterId, (readings = { ...parseJson<StoredReadings>(stored.get(meterId)) }));
+    let device = changed.get(meterId);
+    if (!device) {
+      const before = stored.get(meterId);
+      changed.set(meterId, (device = { readings: { ...before?.readings }, rejected: { ...before?.rejected } }));
+    }
     for (const [key, value] of Object.entries(values)) {
       if (typeof value !== "number" || !Number.isFinite(value)) continue;
-      if (!readings[key] || readings[key][1] <= at) readings[key] = [value, at];
+      if (!device.readings[key] || device.readings[key][1] <= at) device.readings[key] = [value, at];
+      if (device.rejected[key]?.[0] <= at) delete device.rejected[key];
+    }
+    for (const [key, [reason, value]] of Object.entries(rejected)) {
+      const known = Math.max(device.readings[key]?.[1] ?? 0, device.rejected[key]?.[0] ?? 0);
+      if (at >= known) device.rejected[key] = [at, reason, value];
     }
   }
   return [...changed]
-    .filter(([, readings]) => Object.keys(readings).length > 0)
+    .filter(([, d]) => Object.keys(d.readings).length + Object.keys(d.rejected).length > 0)
     .sort(([a], [b]) => a - b)
-    .map(([meterId, readings]) => {
-      const newest = Math.max(...Object.values(readings).map(([, at]) => at));
-      return { meterId, readings: Object.fromEntries(Object.entries(readings).filter(([, [, at]]) => at > newest - GONE_MS)) };
+    .map(([meterId, { readings, rejected }]) => {
+      const from = Math.max(...Object.values(readings).map(([, at]) => at), ...Object.values(rejected).map(([at]) => at)) - GONE_MS;
+      return { meterId, readings: since(readings, ([, at]) => at, from), rejected: since(rejected, ([at]) => at, from) };
     });
 }
 

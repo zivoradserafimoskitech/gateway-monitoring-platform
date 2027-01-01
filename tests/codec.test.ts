@@ -39,8 +39,7 @@ test("decodeRegisters: offset (biased register) applied after scale", () => {
 });
 
 test("decodeRegisters: out-of-bounds values are rejected, not emitted", () => {
-  // Wave 4 / C30 T3: a mis-scaled/misaligned register must land in `rejected`
-  // (counted via telemetry_values_rejected_total) and never in `values`.
+  // A value that cannot be right is shown as such, and never stored as one.
   const defs: RegisterDef[] = [
     { key: "socPercent", label: "SOC", address: 0, functionCode: 4, type: "u16", scale: 1, unit: "%", min: 0, max: 100 },
     { key: "frequencyHz", label: "F", address: 1, functionCode: 4, type: "u16", scale: 0.1, unit: "Hz", min: 40, max: 70 },
@@ -51,7 +50,24 @@ test("decodeRegisters: out-of-bounds values are rejected, not emitted", () => {
   const { values, rejected } = decodeRegisters(defs, buf, 0);
   assert.equal(values.socPercent, undefined);
   assert.equal(values.frequencyHz, 50);
-  assert.deepEqual(rejected, [{ key: "socPercent", value: 3200 }]);
+  assert.deepEqual(rejected, { socPercent: ["range", 3200] });
+});
+
+test("decodeRegisters: what stands for 'no value' is none", () => {
+  const types = { u16: [0xffff], i16: [0x8000], u32: [0xffff, 0xffff], i32: [0x8000, 0x0000], float32: [0x7fc0, 0x0000] } as const;
+  for (const [type, words] of Object.entries(types)) {
+    const read = (registers: readonly number[], wordSwap = false) => {
+      const buf = Buffer.alloc(registers.length * 2);
+      registers.forEach((word, i) => buf.writeUInt16BE(word, i * 2));
+      const def = { key: "activePowerKw", label: "P", address: 0, functionCode: 3, type, scale: 0.001, unit: "kW", wordSwap } as RegisterDef;
+      return decodeRegisters([def], buf, 0);
+    };
+    // An inverter at night: −2,147,483.648 kW otherwise.
+    const nothing = { values: {}, rejected: { activePowerKw: ["none", null] } };
+    assert.deepEqual(read(words), nothing, type);
+    assert.deepEqual(read([...words].reverse(), true), nothing, `${type}, words the other way round`);
+    assert.deepEqual(read(words.map(() => 0)), { values: { activePowerKw: 0 }, rejected: {} }, type);
+  }
 });
 
 test("decodeRegisters: u32 is high-word first", () => {
@@ -75,7 +91,7 @@ test("inPlatformSign: a battery that counts charging as positive is turned as it
     buf.writeInt16BE(raw, 0);
     buf.writeUInt16BE(55, 2);
     const { values, rejected } = decodeRegisters(inPlatformSign(map, dischargePositive), buf, 0);
-    return { ...values, rejected: rejected.length };
+    return { ...values, rejected: Object.keys(rejected).length };
   };
   for (const known of [true, null]) assert.deepEqual(read(-300, known), { batteryPowerKw: -29, socPercent: 55, rejected: 0 });
   assert.deepEqual(read(-300, false), { batteryPowerKw: 29, socPercent: 55, rejected: 0 });

@@ -8,6 +8,7 @@ import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
 import { isStillRunning } from "@/lib/errors";
 import { readWhole } from "@/lib/number";
+import { LEAST_INTERVAL_SEC } from "@contracts/devices";
 import { ConfirmStillRunning } from "@/components/ConfirmButton";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -53,7 +54,8 @@ export function DeviceDialog({
 
   const net = { host: host.trim().toLowerCase(), port: readWhole(port, 1, 65535), unitId: readWhole(unitId, 0, 255) };
   const modbusAddress = readWhole(address, 1, 247);
-  const pollIntervalSec = readWhole(interval, 5, 3600);
+  const least = LEAST_INTERVAL_SEC[conn === "tcp" ? "network" : "gateway"];
+  const pollIntervalSec = readWhole(interval, least, 3600);
   const reachable = conn === "tcp" ? net.host !== "" && net.port !== null && net.unitId !== null : modbusAddress !== null && (device !== undefined || gatewayId !== "");
   const profile = (profiles.data ?? []).find((p) => p.model === model);
 
@@ -171,7 +173,7 @@ export function DeviceDialog({
                   </div>
                 )}
                 <Whole id="device-address" label={t.meters.modbusAddress} value={address} onChange={setAddress} ok={modbusAddress !== null} range="1–247" />
-                <Whole id="device-interval" label={d.pollInterval} value={interval} onChange={setInterval} ok={pollIntervalSec !== null} range="5–3600" />
+                <Whole id="device-interval" label={d.pollInterval} value={interval} onChange={setInterval} ok={pollIntervalSec !== null} range={`${least}–3600`} />
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-3">
@@ -181,7 +183,7 @@ export function DeviceDialog({
                 </div>
                 <Whole id="device-port" label={d.port} value={port} onChange={setPort} ok={net.port !== null} range="1–65535" />
                 <Whole id="device-unit" label={d.unitId} value={unitId} onChange={setUnitId} ok={net.unitId !== null} range="0–255" />
-                <Whole id="device-interval" label={d.pollInterval} value={interval} onChange={setInterval} ok={pollIntervalSec !== null} range="5–3600" />
+                <Whole id="device-interval" label={d.pollInterval} value={interval} onChange={setInterval} ok={pollIntervalSec !== null} range={`${least}–3600`} />
               </div>
             )}
 

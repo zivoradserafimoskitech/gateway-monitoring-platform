@@ -35,6 +35,8 @@ export const things: Record<string, string> = {
 };
 
 export const messages: Record<string, string> = {
+  "Behind a gateway a device can be read every {} seconds at most": "Зад гејтвеј уредот може да се чита најчесто на секои {} секунди",
+
   // ── Whatever it is about ──
   "{} not found": "{} не постои",
   "{} belongs to another organization": "{} припаѓа на друга организација",

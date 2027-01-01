@@ -169,9 +169,12 @@ export function openApiSpec(): Record<string, unknown> {
         get: {
           summary: "Latest telemetry for one device",
           parameters: [deviceIdParam],
-          description: "The newest value of everything it measures. `times` says when each one was measured: not every value comes every time.",
+          description:
+            "The newest value of everything it measures. `times` says when each one was measured: not every value comes every time. " +
+            "`rejected` says what it could not give the last time, and why: `none` (it has no value), `range` (the value is " +
+            "outside the limits of its profile) or `refused` (it does not know the register).",
           responses: {
-            200: jsonObject("`{ deviceId, ts, values, times }`"),
+            200: jsonObject("`{ deviceId, ts, values, times, rejected }`"),
             404: errorResponse("Unknown device, or one outside the key's organization."),
             ...common,
           },

@@ -301,6 +301,7 @@ CREATE TABLE `device_registrations` (
 CREATE TABLE `device_values` (
 	`meter_id` bigint unsigned NOT NULL,
 	`readings` json NOT NULL,
+	`rejected` json,
 	`updated_at` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
 	CONSTRAINT `device_values_meter_id` PRIMARY KEY(`meter_id`)
 );
@@ -399,6 +400,8 @@ CREATE TABLE `gateways` (
 	`firmware` varchar(64),
 	`firmware_version` text,
 	`config_version` int NOT NULL DEFAULT 1,
+	`clock_ahead_sec` int,
+	`last_problem` json,
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `gateways_id` PRIMARY KEY(`id`),

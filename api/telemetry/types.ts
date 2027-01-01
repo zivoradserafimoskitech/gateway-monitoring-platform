@@ -10,12 +10,25 @@
 // is worked out in one place for both, see measured.ts.
 import type { Sample, Spread, Summary } from "./summary";
 
-/** What a device reported at one moment, on its way in. */
+/** Why there is no value of a metric although the device answered: it says
+ *  itself that it has none, the value is outside the limits in its profile, or
+ *  it does not know the register. */
+export type Reason = "none" | "range" | "refused";
+
+/** What a device reported of itself: what can be used, and what cannot, with
+ *  the value if there was one. */
+export interface Decoded {
+  /** Every metric that was decoded, see contracts/devices.ts. */
+  values: Record<string, number>;
+  rejected: Record<string, [reason: Reason, value: number | null]>;
+}
+
+/** It, at one moment, on its way in. */
 export interface TelemetryRow {
   meterId: number;
   ts: Date;
-  /** Every metric that was decoded, see contracts/devices.ts. */
-  values: Record<string, number>;
+  values: Decoded["values"];
+  rejected?: Decoded["rejected"];
   raw?: unknown;
 }
 
@@ -28,6 +41,15 @@ export interface Reading {
 
 /** A device's newest value of each metric. */
 export type Readings = Record<string, Reading>;
+
+/** What it could not say the last time, metric by metric. A value that came
+ *  after that is among the readings, and nothing is here. */
+export type Refusals = Record<string, { at: number; reason: Reason; value: number | null }>;
+
+export interface Newest {
+  readings: Readings;
+  rejected: Refusals;
+}
 
 /** Some metrics over a time, of which there was at least one sample. */
 export interface Bucket {
@@ -111,7 +133,7 @@ export interface TelemetryStore {
   writeBatch(rows: TelemetryRow[]): Promise<void>;
 
   /** The newest value of each metric, however old. */
-  newest(meterIds: number[]): Promise<Map<number, Readings>>;
+  newest(meterIds: number[]): Promise<Map<number, Newest>>;
   /** Count these among them: they are stored, but were not noted. */
   noteNewest(rows: TelemetryRow[]): Promise<void>;
   /** Forget them: the device is another one now. */

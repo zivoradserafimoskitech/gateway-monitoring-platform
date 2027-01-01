@@ -69,12 +69,43 @@ for (const kind of ["mysql", "timescale"] as const) {
       expect(Math.abs(readings.socPercent.at - (now - 60_000))).toBeLessThan(1000);
       // what came with the last ones is how things are; the rest is history
       await store.writeBatch([{ meterId: 7, ts: new Date(now - 20 * MIN), values: { demandKw: 9 } }]);
-      const all = (await measured.newestReadings([7])).get(7);
+      const all = (await measured.newestOf([7])).get(7);
       expect(["activePowerKw", "socPercent", "dcVoltage", "demandKw", "voltageL1"].map((key) => measured.currentValue(all, key))).toEqual([2, 55, 700, null, null]);
       expect(measured.currentValue(undefined, "activePowerKw")).toBeNull();
       const recent = await measured.recentReadings([7, 6], 120_000);
       expect(Object.keys(recent.get(7)!).sort()).toEqual(["activePowerKw", "socPercent"]);
       expect(recent.has(6)).toBe(false);
+    });
+
+    it("knows what a device could not say, and since when", async () => {
+      const now = Math.floor(Date.now() / 1000) * 1000;
+      const at = (seconds: number) => new Date(now + seconds * 1000);
+      const known = async () => {
+        const { readings, rejected } = (await measured.newestOf([14])).get(14)!;
+        return [Object.fromEntries(Object.entries(readings).map(([k, r]) => [k, r.value])), Object.fromEntries(Object.entries(rejected).map(([k, r]) => [k, [(r.at - now) / 1000, r.reason, r.value]]))];
+      };
+      const before = await store.sampleCount([14], new Date(0));
+      // It answers, and has no value at all: that is no sample.
+      await store.writeBatch([{ meterId: 14, ts: at(-50), values: {}, rejected: { activePowerKw: ["none", null] } }]);
+      expect(await known()).toEqual([{}, { activePowerKw: [-50, "none", null] }]);
+      expect(measured.answeredAt((await measured.newestOf([14])).get(14)!)).toBe(now - 50_000);
+      expect(await store.sampleCount([14], new Date(0))).toBe(before);
+      await store.writeBatch([
+        { meterId: 14, ts: at(-40), values: { socPercent: 50 }, rejected: { activePowerKw: ["refused", null] } },
+        { meterId: 14, ts: at(-30), values: { activePowerKw: 5 }, rejected: { socPercent: ["range", 3200] } },
+      ]);
+      expect(await known()).toEqual([{ socPercent: 50, activePowerKw: 5 }, { socPercent: [-30, "range", 3200] }]);
+      // One value that makes no sense stops neither a battery nor a sum: the one
+      // before it counts for as long as it is not too old.
+      expect(measured.currentValue((await measured.newestOf([14])).get(14), "socPercent")).toBe(50);
+      expect((await measured.recentReadings([14], 120_000)).get(14)).toMatchObject({ socPercent: { value: 50 }, activePowerKw: { value: 5 } });
+      expect((await measured.recentReadings([14], 35_000)).get(14)).not.toHaveProperty("socPercent");
+      // What was under way for longer changes nothing of that.
+      await store.writeBatch([{ meterId: 14, ts: at(-35), values: { socPercent: 51 }, rejected: { activePowerKw: ["none", null] } }]);
+      expect(await known()).toEqual([{ socPercent: 51, activePowerKw: 5 }, { socPercent: [-30, "range", 3200] }]);
+      await store.writeBatch([{ meterId: 14, ts: at(-20), values: { socPercent: 52 } }]);
+      expect(await known()).toEqual([{ socPercent: 52, activePowerKw: 5 }, {}]);
+      await store.deleteMeterData([14]);
     });
 
     it("summarises the quarters that are over, and gives the same energy before and after", async () => {
@@ -342,7 +373,7 @@ for (const kind of ["mysql", "timescale"] as const) {
       // There are ten of them. One left behind by every export that was broken
       // off would bring everything to a stop here.
       for (let i = 0; i < 12; i++) for await (const page of store.exportRaw([2], new Date(T - DAY), new Date(T + DAY), 7)) { expect(page).toHaveLength(7); break; }
-      expect(await store.newest([2])).toHaveLength(1);
+      expect((await store.newest([2])).size).toBe(1);
     });
 
     it.skipIf(kind === "mysql")("deletes from compressed chunks as well", async () => {

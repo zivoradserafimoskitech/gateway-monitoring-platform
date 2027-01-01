@@ -41,6 +41,7 @@ import {
 } from "@db/schema";
 import type { Gateway, Meter, Site } from "@db/schema";
 import { underStop, withDevicesAtRest } from "../control/stop";
+import { fleetChanged } from "../ingest/fleet";
 import { getDb } from "../queries/connection";
 import { getTelemetryStore } from "../telemetry";
 
@@ -148,8 +149,7 @@ export async function forgetDevices(ids: number[], { withCommands = false, count
   await db.update(meters).set({ partOfId: null }).where(inArray(meters.partOfId, ids));
   await deleteFrom(counts, "meters", meters, inArray(meters.id, ids));
   await deleteFrom(counts, "emsDeviceState", emsDeviceState, inArray(emsDeviceState.meterId, ids));
-  const { clearMeterCache } = await import("../mqtt/handlers");
-  clearMeterCache(); // or arriving data goes on being stored under these ids
+  fleetChanged(); // or arriving data goes on being stored under these ids
   return counts;
 }
 
@@ -182,8 +182,7 @@ export async function forgetGateways(
     .set({ gatewayId: null, claimedAt: null })
     .where(inArray(deviceRegistrations.gatewayId, ids));
   await deleteFrom(counts, "gateways", gateways, inArray(gateways.id, ids));
-  const { evictGatewayCache } = await import("../mqtt/service");
-  for (const g of rows) evictGatewayCache(g.uid);
+  fleetChanged();
   return counts;
 }
 
@@ -191,7 +190,10 @@ export async function removeGateway(gateway: Gateway, options: RemovalOptions): 
   const devices = await getDb().select().from(meters).where(eq(meters.gatewayId, gateway.id));
   await removeDevices(devices, options);
   await forgetGateways([gateway]);
-  return { removedMeters: devices.length };
+  // It may have reported one more in the meantime. From now on it cannot.
+  const late = await getDb().select({ id: meters.id }).from(meters).where(eq(meters.gatewayId, gateway.id));
+  await forgetDevices(late.map((d) => d.id));
+  return { removedMeters: devices.length + late.length };
 }
 
 // ─── Sites ───────────────────────────────────────────────────────────────────
@@ -235,10 +237,7 @@ export async function removeSite(site: Site): Promise<{ unboundGateways: number;
   await deleteFrom(counts, "gridLimits", gridLimits, eq(gridLimits.siteId, site.id));
   await forgetTariffs(counts, eq(tariffs.siteId, site.id));
   await db.delete(sites).where(eq(sites.id, site.id));
-  const { evictGatewayCache } = await import("../mqtt/service");
-  const { clearMeterCache } = await import("../mqtt/handlers");
-  evictGatewayCache();
-  clearMeterCache();
+  fleetChanged();
   return { unboundGateways: g.affectedRows, unboundMeters: m.affectedRows };
 }
 

@@ -25,7 +25,8 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
   let db: ReturnType<(typeof import("../api/queries/connection"))["getDb"]>;
   let drop: () => Promise<void>;
   let execute: typeof import("../api/control/execute");
-  let handlers: typeof import("../api/mqtt/handlers");
+  let provision: typeof import("../api/ingest/provision");
+  let fleetChanged: () => void;
   let boss: User;
 
   interface Side {
@@ -49,14 +50,14 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
     ({ drop } = await createTestDatabase("profiles"));
     db = (await import("../api/queries/connection")).getDb();
     execute = await import("../api/control/execute");
-    handlers = await import("../api/mqtt/handlers");
+    provision = await import("../api/ingest/provision");
+    ({ fleetChanged } = await import("../api/ingest/fleet"));
     boss = await addUser(db, await addOrg(db, "Platform"), "admin", { isSuperadmin: true });
   }, 60_000);
   afterAll(() => drop?.());
   beforeEach(async () => {
     for (const table of [meters, gateways, deviceProfiles, emsDeviceState]) await db.delete(table);
-    handlers.invalidateProfileCache();
-    handlers.clearMeterCache();
+    fleetChanged();
     await addProfile(db, "PEM3000");
     await addProfile(db, "BESS", {
       deviceType: "bess",
@@ -131,9 +132,9 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
     it("a gateway that names a model gets the organisation's own profile before the shared one", async () => {
       await addProfile(db, `BESS@${a.org}`, { orgId: a.org, deviceType: "bess", brand: "Ours" });
       await addProfile(db, `ONLY-B@${b.org}`, { orgId: b.org });
-      handlers.invalidateProfileCache();
+      fleetChanged();
       const seen = async (s: Side, address: number, guess: string) => {
-        const m = await handlers.ensureMeter(s.gateway, address, guess);
+        const m = (await provision.deviceFor(s.gateway, address, guess))!;
         return [m.model, m.brand, m.deviceType, m.name];
       };
       expect(await seen(a, 1, "BESS")).toEqual([`BESS@${a.org}`, "Ours", "bess", "BESS #1"]);

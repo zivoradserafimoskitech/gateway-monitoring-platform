@@ -6,7 +6,7 @@
 // Used with TELEMETRY_STORE=timescale and TIMESCALE_URL=postgres://…
 import { Pool, types as pgTypes, type PoolClient } from "pg";
 import { isEnergyCounter } from "@contracts/devices";
-import { asBucket, asReadings, asSummary, lateQuarters, updatedReadings } from "./arrived";
+import { asBucket, asNewest, asStored, asSummary, lateQuarters, updated, withValues } from "./arrived";
 import type { Sample, Summary } from "./summary";
 import {
   assertValidMetricKeys,
@@ -15,8 +15,8 @@ import {
   type Bucket,
   type Expired,
   type LateNote,
+  type Newest,
   type Progress,
-  type Readings,
   type TelemetryRow,
   type TelemetryStore,
   type Wanted,
@@ -53,17 +53,17 @@ const asExported = (row: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(row).map(([k, v]) => [k.replace(/_(\w)/g, (_, c: string) => c.toUpperCase()), v]));
 
 async function putNewest(client: PoolClient, rows: TelemetryRow[]): Promise<void> {
-  const stored = await client.query<{ meter_id: number; readings: unknown }>(
-    "select meter_id, readings from device_values where meter_id = any($1::bigint[]) order by meter_id for update",
+  const stored = await client.query<{ meter_id: number; readings: unknown; rejected: unknown }>(
+    "select meter_id, readings, rejected from device_values where meter_id = any($1::bigint[]) order by meter_id for update",
     [[...new Set(rows.map((r) => r.meterId))]],
   );
-  const newest = updatedReadings(new Map(stored.rows.map((r) => [r.meter_id, r.readings])), rows);
+  const newest = updated(new Map(stored.rows.map((r) => [r.meter_id, asStored(r)])), rows);
   if (newest.length === 0) return;
   await client.query(
-    `insert into device_values (meter_id, readings)
-       select * from unnest($1::bigint[], $2::jsonb[])
-     on conflict (meter_id) do update set readings = excluded.readings, updated_at = now()`,
-    [newest.map((n) => n.meterId), newest.map((n) => JSON.stringify(n.readings))],
+    `insert into device_values (meter_id, readings, rejected)
+       select * from unnest($1::bigint[], $2::jsonb[], $3::jsonb[])
+     on conflict (meter_id) do update set readings = excluded.readings, rejected = excluded.rejected, updated_at = now()`,
+    [newest.map((n) => n.meterId), newest.map((n) => JSON.stringify(n.readings)), newest.map((n) => JSON.stringify(n.rejected))],
   );
 }
 
@@ -98,10 +98,11 @@ export class TimescaleTelemetryStore implements TelemetryStore {
 
   async writeBatch(rows: TelemetryRow[]): Promise<void> {
     if (rows.length === 0) return;
+    const samples = withValues(rows);
     await this.inTransaction(async (client) => {
-      for (let i = 0; i < rows.length; i += ROWS_AT_ONCE) {
+      for (let i = 0; i < samples.length; i += ROWS_AT_ONCE) {
         const params: unknown[] = [];
-        const tuples = rows.slice(i, i + ROWS_AT_ONCE).map((r) => {
+        const tuples = samples.slice(i, i + ROWS_AT_ONCE).map((r) => {
           params.push(
             r.ts,
             r.meterId,
@@ -127,13 +128,13 @@ export class TimescaleTelemetryStore implements TelemetryStore {
     });
   }
 
-  async newest(meterIds: number[]): Promise<Map<number, Readings>> {
+  async newest(meterIds: number[]): Promise<Map<number, Newest>> {
     if (meterIds.length === 0) return new Map();
-    const { rows } = await this.pool.query<{ meter_id: number; readings: unknown }>(
-      "select meter_id, readings from device_values where meter_id = any($1::bigint[])",
+    const { rows } = await this.pool.query<{ meter_id: number; readings: unknown; rejected: unknown }>(
+      "select meter_id, readings, rejected from device_values where meter_id = any($1::bigint[])",
       [meterIds],
     );
-    return new Map(rows.map((r) => [r.meter_id, asReadings(r.readings)]));
+    return new Map(rows.map((r) => [r.meter_id, asNewest(r)]));
   }
 
   async noteNewest(rows: TelemetryRow[]): Promise<void> {

@@ -4,20 +4,20 @@
 //
 // One replica does it (lease "c30-bus"). Sending a setpoint does not depend on
 // it: whoever has one puts it in the queue and sends it.
-import { and, desc, eq, isNull } from "drizzle-orm";
-import { c30Requests, gateways, meters } from "@db/schema";
+import { and, desc, eq } from "drizzle-orm";
+import { c30Requests } from "@db/schema";
 import type { Meter } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { hasLease } from "../lib/leader";
 import { guarded } from "../lib/error-reporting";
 import { buildBlocks, busAddress, mapForUnit } from "../modbus";
 import { nextBackoffMs } from "../poller/backoff";
-import { getRegisterMaps, storeC30Sample } from "./handlers";
+import { fleet, profileOf } from "../ingest/fleet";
+import { storeC30Sample } from "./c30-frames";
 import { busyGateways, endedBatches, enqueue, forgetOldRequests, pump, type NewRequest, type RequestKind } from "./c30-bus";
 
 const TICK_MS = 2_000;
 const LEASE_MS = 20_000;
-const REFRESH_MS = 30_000;
 const CLEANUP_MS = 60_000;
 
 interface PollState {
@@ -25,8 +25,6 @@ interface PollState {
   backoffMs: number;
 }
 const states = new Map<number, PollState>();
-let devices: Meter[] = [];
-let refreshedAt = 0;
 let cleanedAt = 0;
 let polledSince: number | null = null;
 
@@ -35,9 +33,9 @@ export const busPolledSince = (): number | null => polledSince;
 
 /** One request per block of the device's register map. */
 export async function readRequests(meter: Meter, kind: RequestKind): Promise<NewRequest[]> {
-  const map = (await getRegisterMaps()).get(meter.model);
-  if (!map) throw new Error(`No register map for model ${meter.model}`);
-  return buildBlocks(mapForUnit(map, meter)).map((b) => ({
+  const profile = await profileOf(meter.model);
+  if (!profile) throw new Error(`No register map for model ${meter.model}`);
+  return buildBlocks(mapForUnit(profile.registers, meter)).map((b) => ({
     gatewayId: meter.gatewayId,
     meterId: meter.id,
     kind,
@@ -55,18 +53,11 @@ export const reportsByItself = (m: Meter, now: number): boolean =>
   m.selfReportedAt !== null && now - m.selfReportedAt.getTime() < 2.5 * intervalMs(m) + 60_000;
 
 async function pollDue(now: number): Promise<void> {
-  if (now - refreshedAt > REFRESH_MS) {
-    const rows = await getDb()
-      .select({ meter: meters })
-      .from(meters)
-      .innerJoin(gateways, eq(meters.gatewayId, gateways.id))
-      .where(and(eq(gateways.transport, "transparent"), isNull(meters.host)));
-    devices = rows.map((r) => r.meter);
-    refreshedAt = now;
-    const ids = new Set(devices.map((d) => d.id));
-    for (const id of states.keys()) if (!ids.has(id)) states.delete(id);
-  }
-  for (const m of devices) {
+  const { gateways, devices } = await fleet();
+  const transparent = new Set([...gateways.values()].filter((g) => g.transport === "transparent").map((g) => g.id));
+  for (const id of states.keys()) if (!devices.has(id)) states.delete(id);
+  for (const m of devices.values()) {
+    if (!transparent.has(m.gatewayId)) continue;
     let state = states.get(m.id);
     if (!state) {
       // Spread the first round, as after a restart everything is due at once.

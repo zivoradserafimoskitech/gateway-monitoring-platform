@@ -32,7 +32,7 @@ import { importPrices, MAX_PRICES, type ImportedPrice } from "../ems/prices";
 import { lookupApiKey } from "../lib/api-keys";
 import { digest, recordAudit } from "../lib/audit";
 import { clientAddress, socketAddress } from "../lib/request";
-import { energyOf, newestReadings, seriesOf } from "../telemetry/measured";
+import { energyOf, newestOf, seriesOf } from "../telemetry/measured";
 import { METRIC_KEY_RE } from "../telemetry/types";
 import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
@@ -225,15 +225,17 @@ restV1.get("/devices/:id/latest", async (c) => {
   const device = await deviceAsked(c);
   if (!device) return c.json({ error: "device not found" }, 404);
   const { id } = device;
-  const readings = Object.entries((await newestReadings([id])).get(id) ?? {});
-  if (readings.length === 0) return c.json({ deviceId: id, ts: null, values: {}, times: {}, latest: null });
+  const newest = (await newestOf([id])).get(id);
   const iso = (ms: number) => new Date(ms).toISOString();
+  const rejected = Object.fromEntries(Object.entries(newest?.rejected ?? {}).map(([key, r]) => [key, { ...r, at: iso(r.at) }]));
+  const readings = Object.entries(newest?.readings ?? {});
+  if (readings.length === 0) return c.json({ deviceId: id, ts: null, values: {}, times: {}, rejected, latest: null });
   const ts = iso(Math.max(...readings.map(([, r]) => r.at)));
   const values = Object.fromEntries(readings.map(([key, r]) => [key, r.value]));
   // Not every metric comes every time: `times` says how old each value is.
   const times = Object.fromEntries(readings.map(([key, r]) => [key, iso(r.at)]));
   // `latest` is from before v8, for whoever still reads it.
-  return c.json({ deviceId: id, ts, values, times, latest: { ts, values } });
+  return c.json({ deviceId: id, ts, values, times, rejected, latest: { ts, values } });
 });
 
 const MAX_RANGE_MS = 31 * 86_400_000;

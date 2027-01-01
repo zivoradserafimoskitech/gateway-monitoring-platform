@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Energies } from "@contracts/energy-report";
 import type { Point } from "../telemetry/measured";
-import type { Reading } from "../telemetry/types";
+import type { Newest, Reading } from "../telemetry/types";
 
 // ─── Shared mock state (hoisted so vi.mock factories can reach it) ──────────
 const state = vi.hoisted(() => ({
@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   points: [] as Point[],
   energies: [] as Energies[],
   newest: {} as Record<string, Reading>,
+  rejected: {} as Newest["rejected"],
   calls: [] as Array<{ meterId: number; keys: string[]; from: number; to: number; bucketSec: number }>,
 }));
 
@@ -49,7 +50,7 @@ vi.mock("../telemetry/measured", () => ({
     return state.points;
   },
   energyOf: async (devices: Array<{ id: number }>) => new Map(devices.map((d) => [d.id, state.energies])),
-  newestReadings: async (ids: number[]) => new Map(ids.map((id) => [id, state.newest])),
+  newestOf: async (ids: number[]) => new Map(ids.map((id) => [id, { readings: state.newest, rejected: state.rejected }])),
 }));
 
 // Imported AFTER the mocks are registered.
@@ -100,6 +101,7 @@ beforeEach(() => {
   state.points = [];
   state.energies = [];
   state.newest = {};
+  state.rejected = {};
   state.calls = [];
 });
 
@@ -303,11 +305,16 @@ describe("GET /devices/:id/latest", () => {
     state.newest = { activePowerKw: { at: T0 + 60_000, value: 12.5 }, energyImportKwh: { at: T0, value: 1000 } };
     const ts = "2026-08-14T10:01:00.000Z";
     const values = { activePowerKw: 12.5, energyImportKwh: 1000 };
-    expect(await latest()).toEqual({ deviceId: 1, ts, values, times: { activePowerKw: ts, energyImportKwh: FROM }, latest: { ts, values } });
+    expect(await latest()).toEqual({ deviceId: 1, ts, values, times: { activePowerKw: ts, energyImportKwh: FROM }, rejected: {}, latest: { ts, values } });
   });
 
   it("is empty for a device that has said nothing yet", async () => {
-    expect(await latest()).toEqual({ deviceId: 1, ts: null, values: {}, times: {}, latest: null });
+    expect(await latest()).toEqual({ deviceId: 1, ts: null, values: {}, times: {}, rejected: {}, latest: null });
+  });
+
+  it("says what the device could not give, and why", async () => {
+    state.rejected = { socPercent: { at: T0, reason: "range", value: 3200 }, faultCode: { at: T0, reason: "none", value: null } };
+    expect(await latest()).toMatchObject({ values: {}, rejected: { socPercent: { at: FROM, reason: "range", value: 3200 }, faultCode: { at: FROM, reason: "none", value: null } } });
   });
 });
 

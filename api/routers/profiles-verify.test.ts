@@ -29,7 +29,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("../queries/connection", () => ({ getDb: () => state.db }));
-vi.mock("../mqtt/handlers", () => ({ invalidateProfileCache: () => undefined }));
+vi.mock("../ingest/fleet", () => ({ fleetChanged: () => undefined }));
 vi.mock("../profile-import/preview", () => ({
   readDeviceRegisters: async () => state.live,
 }));

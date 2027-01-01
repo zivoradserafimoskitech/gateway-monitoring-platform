@@ -57,7 +57,7 @@ import { legacyRole } from "../auth/accounts";
 import { evictUserCacheForUser } from "../lib/auth";
 import { withLease } from "../lib/leader";
 import { bringToRest } from "../control/stop";
-import { invalidateProfileCache } from "../mqtt/handlers";
+import { fleetChanged } from "../ingest/fleet";
 import { planUserRemoval } from "./purge-users";
 import { forgetDevices, forgetGateways, forgetTariffs, type Counts } from "./removal";
 
@@ -182,7 +182,7 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
     ["deviceProfiles", () => db.delete(deviceProfiles).where(eq(deviceProfiles.orgId, orgId))],
   ];
   for (const [name, run] of byOrg) counts[name] = (counts[name] ?? 0) + affected(await run());
-  invalidateProfileCache();
+  fleetChanged();
 
   // Only the accounts that belong nowhere else, and their credentials with
   // them. The audit log is kept on purpose: it is the platform's record, this

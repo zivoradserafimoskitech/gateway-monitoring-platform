@@ -2,6 +2,10 @@
 // A "device" (meters table) has a deviceType; each type has a canonical set of
 // metric keys. Register maps (device_profiles) bind vendor models to these keys.
 
+/** How often a device can be read at the most. Behind a gateway it shares a
+ *  serial bus, and often a mobile network, with the others. */
+export const LEAST_INTERVAL_SEC = { network: 1, gateway: 5 };
+
 export const DEVICE_TYPES = ["meter", "inverter", "bess", "weather"] as const;
 export type DeviceType = (typeof DEVICE_TYPES)[number];
 

@@ -1,6 +1,7 @@
 // Minimal Modbus RTU codec for the C30 transparent channel.
 // Frames travel as raw binary inside MQTT payloads (d2g/{uid} up, g2d/{uid} down).
-import { shiftedAddress, type RegisterDef } from "@contracts/modbus";
+import { shiftedAddress, type RegisterDef, type RegisterType } from "@contracts/modbus";
+import type { Decoded } from "./telemetry/types";
 
 export function crc16(buf: Buffer): number {
   let crc = 0xffff;
@@ -158,13 +159,10 @@ function swapWords(buf: Buffer, offset: number, size: number): Buffer {
   return out;
 }
 
-export interface DecodeResult {
-  values: Record<string, number>;
-  // Values that decoded fine but fell outside the register's declared min/max
-  // plausibility bounds (Wave 4 / C30 T3) — NOT emitted into `values`, so they
-  // never reach persistTelemetry; callers count them (telemetry_values_rejected_total).
-  rejected: Array<{ key: string; value: number }>;
-}
+/** What a register holds when the device has no value for it: the convention of
+ *  SunSpec, which most makers follow. An SMA inverter at night would deliver
+ *  two million kW otherwise. */
+const NO_VALUE: Record<RegisterType, number> = { u16: 0xffff, i16: -0x8000, u32: 0xffffffff, i32: -0x80000000, float32: NaN };
 
 /**
  * Decode the RAW (unscaled) value of one register def out of a read-block
@@ -205,23 +203,20 @@ export function inPlatformSign(map: RegisterDef[], dischargePositive: boolean | 
   );
 }
 
-export function decodeRegisters(
-  map: RegisterDef[],
-  data: Buffer,
-  baseAddress: number,
-): DecodeResult {
-  const out: Record<string, number> = {};
-  const rejected: Array<{ key: string; value: number }> = [];
+/** The values of those registers that are in `data`, which begins at
+ *  `baseAddress`. */
+export function decodeRegisters(map: RegisterDef[], data: Buffer, baseAddress: number): Decoded {
+  const out: Decoded = { values: {}, rejected: {} };
   for (const def of map) {
     const raw = decodeRawValue(def, data, baseAddress);
-    if (raw !== undefined && Number.isFinite(raw)) {
-      const v = Math.round((raw * def.scale + (def.offset ?? 0)) * 10000) / 10000 + 0; // no −0
-      if ((def.min !== undefined && v < def.min) || (def.max !== undefined && v > def.max)) {
-        rejected.push({ key: def.key, value: v });
-        continue;
-      }
-      out[def.key] = v;
+    if (raw === undefined) continue;
+    if (!Number.isFinite(raw) || raw === NO_VALUE[def.type]) {
+      out.rejected[def.key] = ["none", null];
+      continue;
     }
+    const v = Math.round((raw * def.scale + (def.offset ?? 0)) * 10000) / 10000 + 0; // no −0
+    if (v < (def.min ?? -Infinity) || v > (def.max ?? Infinity)) out.rejected[def.key] = ["range", v];
+    else out.values[def.key] = v;
   }
-  return { values: out, rejected };
+  return out;
 }

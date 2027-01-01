@@ -15,7 +15,7 @@ import { env } from "../lib/env";
 import { Amount, energyBetween, flows, telling, type CounterReading, type Flow } from "./energy";
 import { getTelemetryStore } from "./store";
 import { QUARTER_MS, quarterOf, readingsOf, summarise, type Spread, type Summary } from "./summary";
-import type { Bucket, Readings, Wanted } from "./types";
+import type { Bucket, Newest, Readings, Wanted } from "./types";
 
 const DEVICES_AT_ONCE = 50;
 /** What passed at the edge of a time shows from the readings around it. */
@@ -315,7 +315,7 @@ export async function energySince(devices: Array<Device & { since: number }>): P
       }
     }
   }
-  const newest = await getTelemetryStore().newest(devices.map((d) => d.id));
+  const newest = await newestReadings(devices.map((d) => d.id));
   const result = new Map<number, Partial<Record<EnergyFlow, number>>>();
   const without: typeof devices = [];
   for (const d of devices) {
@@ -343,8 +343,16 @@ export async function energySince(devices: Array<Device & { since: number }>): P
 
 // ─── Current values ──────────────────────────────────────────────────────────
 
-/** What each device reported last, metric by metric, however long ago. */
-export const newestReadings = (meterIds: number[]): Promise<Map<number, Readings>> => getTelemetryStore().newest(meterIds);
+/** What each device reported last, metric by metric, however long ago; and what
+ *  it could not say since then. */
+export const newestOf = (meterIds: number[]): Promise<Map<number, Newest>> => getTelemetryStore().newest(meterIds);
+
+export const newestReadings = async (meterIds: number[]): Promise<Map<number, Readings>> =>
+  new Map([...(await newestOf(meterIds))].map(([id, { readings }]) => [id, readings]));
+
+/** When it last answered, epoch ms. */
+export const answeredAt = ({ readings, rejected }: Newest): number =>
+  [...Object.values(readings), ...Object.values(rejected)].reduce((last, { at }) => Math.max(last, at), 0);
 
 /**
  * What control decisions are made from: only readings that are not older than
@@ -360,12 +368,11 @@ export async function recentReadings(meterIds: number[], maxAgeMs = env.controlT
 }
 
 /** The value of a metric, if it came with the last ones of the device: one that
- *  it no longer reports says nothing about now. */
-export function currentValue(readings: Readings | undefined, key: string): number | null {
-  const reading = readings?.[key];
-  if (!reading) return null;
-  const last = Object.values(readings).reduce((at, r) => Math.max(at, r.at), 0);
-  return reading.at >= last - QUARTER_MS ? reading.value : null;
+ *  it no longer reports, or has had no value for a while, says nothing about
+ *  now. */
+export function currentValue(newest: Newest | undefined, key: string): number | null {
+  const reading = newest?.readings[key];
+  return reading && reading.at >= answeredAt(newest!) - QUARTER_MS ? reading.value : null;
 }
 
 // ─── The course of things ────────────────────────────────────────────────────

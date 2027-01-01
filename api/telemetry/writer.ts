@@ -39,6 +39,9 @@ export const settingsFromEnv = (): Partial<WriterSettings> =>
 
 /** While the store does not answer: 1 s, 2 s, 4 s … */
 const LONGEST_WAIT_MS = 15_000;
+/** A write that takes longer is stuck, although it has not failed: a database
+ *  that hangs, or the network to it, does not say so. */
+const HANGS_MS = 30_000;
 /** Of the samples that a database refuses, as many are kept to look at. */
 const REFUSED_BYTES = 10_000_000;
 const PENDING = "pending.jsonl";
@@ -301,8 +304,14 @@ export class BatchWriter {
     for (let again: TelemetryRow | null = null; s.parts.length > 0; ) {
       const rows = s.parts[0];
       const started = Date.now();
+      const hangs = setTimeout(() => {
+        this.stats.stuckSince ??= started;
+        this.stats.lastError = "no answer";
+        console.error("[telemetry] the store does not answer, the samples are kept");
+      }, HANGS_MS);
       try {
         await this.store.writeBatch(rows);
+        this.stats.stuckSince = null;
       } catch (e) {
         // Is it the store, or something in these samples? If anything can be
         // written at all, they are halved until the one in question is found.
@@ -316,6 +325,8 @@ export class BatchWriter {
           again = rows[0];
         }
         continue;
+      } finally {
+        clearTimeout(hangs);
       }
       s.parts.shift();
       this.stats.rowsWritten += rows.length;

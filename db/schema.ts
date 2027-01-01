@@ -66,6 +66,12 @@ export const gateways = mysqlTable(
     // OTA ack) and config revision (bumped on every acked config push).
     firmwareVersion: text("firmware_version"),
     configVersion: int("config_version").notNull().default(1),
+    /** By how much its clock is ahead; null = it sends no time, or it is not
+     *  known yet (api/ingest/clock.ts). */
+    clockAheadSec: int("clock_ahead_sec"),
+    /** The last message of it that could not be used: Problem of
+     *  contracts/uplink.ts. */
+    lastProblem: json("last_problem"),
     // v8/D2: owning org.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
     createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -208,6 +214,8 @@ export const deviceValues = mysqlTable("device_values", {
   meterId: bigint("meter_id", { mode: "number", unsigned: true }).primaryKey(),
   /** { metric: [value, epoch ms] } */
   readings: json("readings").notNull(),
+  /** What it could not say the last time: { metric: [epoch ms, why, value] } */
+  rejected: json("rejected"),
   updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
 });
 
