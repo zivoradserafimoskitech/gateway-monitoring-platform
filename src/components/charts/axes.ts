@@ -1,4 +1,5 @@
-// Where a time axis has its marks: at round times, on this person's clock.
+// Where the axes of a chart have their marks: at round times, on this person's
+// clock, and at round values.
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -39,6 +40,30 @@ export function timeAxis(from: number, to: number): TimeAxis {
     if (at >= from) ticks.push(at);
   }
   return { ticks, by: "month" };
+}
+
+/** Of these, nothing at all is what the rest is seen against; of a voltage or a
+ *  counter only the changes matter. */
+const AGAINST_ZERO = new Set(["kW", "kvar", "kVA", "A", "%", "W/m²", "m/s"]);
+
+/** Round values around all that there is, at most seven of them, and with how
+ *  many decimals they are written. */
+export function valueAxis(unit: string, values: number[]): { ticks: number[]; digits: number } {
+  const all = AGAINST_ZERO.has(unit) || values.length === 0 ? [0, ...values] : values;
+  const lowest = all.reduce((a, b) => Math.min(a, b));
+  const highest = all.reduce((a, b) => Math.max(a, b));
+  const margin = highest > lowest ? 0 : Math.abs(highest) / 100 || 1;
+  const [low, high] = [lowest - margin, highest + margin];
+  const atLeast = (high - low) / 5;
+  const ten = 10 ** Math.floor(Math.log10(atLeast));
+  const step = [1, 2, 2.5, 5, 10].map((n) => n * ten).find((s) => s >= atLeast * 0.999)!;
+  // A hair beside a mark is on it.
+  const first = Math.floor(low / step + 1e-6);
+  const last = Math.ceil(high / step - 1e-6);
+  return {
+    ticks: Array.from({ length: last - first + 1 }, (_, i) => Number(((first + i) * step).toPrecision(12))),
+    digits: (String(Number(step.toPrecision(3))).split(".")[1] ?? "").length,
+  };
 }
 
 /** Between two points that lie further apart than this nothing was measured,

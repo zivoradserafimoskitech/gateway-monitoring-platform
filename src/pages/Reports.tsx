@@ -218,7 +218,7 @@ function Sums({ report }: { report: EnergyReport }) {
   const { lang } = useI18n();
   const figures = keyFigures(report);
   return (
-    <div className="grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 xl:grid-cols-6">
+    <div className="grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-4">
       {figures.map(({ column, cell }, i) => {
         if (column.kind === "moment") return null;
         const next = figures[i + 1];

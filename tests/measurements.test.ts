@@ -67,6 +67,11 @@ for (const kind of ["mysql", "timescale"] as const) {
       const readings = (await measured.newestReadings([7, 6])).get(7)!;
       expect(Object.fromEntries(Object.entries(readings).map(([k, r]) => [k, r.value]))).toEqual({ socPercent: 55, activePowerKw: 2, dcVoltage: 700 });
       expect(Math.abs(readings.socPercent.at - (now - 60_000))).toBeLessThan(1000);
+      // what came with the last ones is how things are; the rest is history
+      await store.writeBatch([{ meterId: 7, ts: new Date(now - 20 * MIN), values: { demandKw: 9 } }]);
+      const all = (await measured.newestReadings([7])).get(7);
+      expect(["activePowerKw", "socPercent", "dcVoltage", "demandKw", "voltageL1"].map((key) => measured.currentValue(all, key))).toEqual([2, 55, 700, null, null]);
+      expect(measured.currentValue(undefined, "activePowerKw")).toBeNull();
       const recent = await measured.recentReadings([7, 6], 120_000);
       expect(Object.keys(recent.get(7)!).sort()).toEqual(["activePowerKw", "socPercent"]);
       expect(recent.has(6)).toBe(false);
@@ -76,7 +81,13 @@ for (const kind of ["mysql", "timescale"] as const) {
       const edges = [T, T + HOUR, T + 2 * HOUR, T + 3 * HOUR];
       const ask = () => taken(1, edges);
       expect(await store.progress()).toBeNull();
+      // From before newest values were kept there are only samples.
+      const seen = new Date(Date.now() - 3 * HOUR);
+      await store.writeBatch([{ meterId: 13, ts: seen, values: { activePowerKw: 13 } }]);
+      await store.forgetNewest([13]);
+      await db.update(meters).set({ lastSeenAt: seen }).where(eq(meters.id, 13));
       expect(await upkeep(T + MIN)).toEqual({ from: null, to: T - 15 * MIN }); // there was nothing before
+      expect((await measured.newestReadings([13])).get(13)?.activePowerKw.value).toBe(13);
       await store.writeBatch(minutes(1, T, 180));
       const before = await ask(); // from the samples
       // As if this ran while they came in: at 1:02, at 1:10 and later.

@@ -59,12 +59,12 @@ function Branch({ state, flow, last, children }: { state: string; flow: "in" | "
   return (
     <li className="relative flex items-center py-2 pl-24">
       <div className={cn("absolute top-0 left-6 w-1.5 -translate-x-1/2 bg-foreground/70", last ? "bottom-1/2" : "bottom-0")} />
-      <div className={cn("absolute top-1/2 left-6 h-0.5 w-18 -translate-y-1/2", WIRE)} />
+      <div className={cn("absolute top-1/2 left-6 h-0.5 w-[4.5rem] -translate-y-1/2", WIRE)} />
       <div className="absolute top-1/2 left-12 -translate-x-1/2 -translate-y-1/2">
         <Breaker state={state} />
       </div>
       {flow && (
-        <div className="absolute top-1/2 left-18 -translate-y-1/2">
+        <div className="absolute top-1/2 left-[3.75rem] -translate-y-1/2">
           <Arrow to={flow === "in" ? "left" : "right"} />
         </div>
       )}
@@ -73,10 +73,14 @@ function Branch({ state, flow, last, children }: { state: string; flow: "in" | "
   );
 }
 
-const Box = ({ state, icon: Icon, children }: { state: string; icon: LucideIcon; children: ReactNode }) => (
+/** What it is, and what it says: beside each other where there is room. */
+const Box = ({ state, icon: Icon, what, says }: { state: string; icon: LucideIcon; what: ReactNode; says: ReactNode }) => (
   <div className={cn("flex w-full min-w-0 items-center gap-3 rounded-lg border-2 bg-card px-3 py-2", state)}>
     <Icon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
-    {children}
+    <div className="flex min-w-0 flex-1 flex-col gap-x-3 gap-y-1 sm:flex-row sm:items-center">
+      <div className="min-w-0 flex-1">{what}</div>
+      <div className="sm:shrink-0 sm:text-right">{says}</div>
+    </div>
   </div>
 );
 
@@ -94,7 +98,7 @@ function State({ of: d }: { of: DiagramDevice }) {
 }
 
 const Name = ({ of: d }: { of: DiagramDevice }) => (
-  <Link to={`/meters/${d.id}`} className="block truncate text-sm font-medium hover:underline">
+  <Link to={`/meters/${d.id}`} className="block text-sm font-medium break-words hover:underline">
     {d.name}
   </Link>
 );
@@ -160,42 +164,57 @@ export function SingleLineDiagram({
       <ul aria-label={d.busbar}>
         {branches.map((b, i) => (
           <Branch key={b.id} state={stateOf(b)} flow={b.deviceType === "meter" ? null : directionOf(b.powerKw)} last={i === branches.length - 1 && !used}>
-            <Box state={stateOf(b)} icon={ICON[b.deviceType] ?? Gauge}>
-              <div className="min-w-0 flex-1">
-                <Name of={b} />
-                <p className="truncate text-xs text-muted-foreground">{b.model}</p>
-                {b.parts.length > 0 && (
+            <Box
+              state={stateOf(b)}
+              icon={ICON[b.deviceType] ?? Gauge}
+              what={
+                <>
+                  <Name of={b} />
+                  <p className="text-xs break-words text-muted-foreground">{b.model}</p>
+                  {b.parts.length > 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {b.parts.map((p, j) => (
+                        <span key={p.id}>
+                          {j > 0 && ", "}
+                          <Link to={`/meters/${p.id}`} className="hover:underline">
+                            {p.name}
+                          </Link>
+                        </span>
+                      ))}
+                    </p>
+                  )}
+                </>
+              }
+              says={
+                <>
+                  <p className="text-base font-semibold">{kw(b.powerKw)}</p>
+                  <p className="text-xs text-muted-foreground">{[wayOf(b), b.more].filter(Boolean).join(" · ")}</p>
                   <p className="text-xs text-muted-foreground">
-                    {b.parts.map((p, j) => (
-                      <span key={p.id}>
-                        {j > 0 && ", "}
-                        <Link to={`/meters/${p.id}`} className="hover:underline">
-                          {p.name}
-                        </Link>
-                      </span>
-                    ))}
+                    <State of={b} />
                   </p>
-                )}
-              </div>
-              <div className="shrink-0 text-right">
-                <p className="text-base font-semibold">{kw(b.powerKw)}</p>
-                <p className="text-xs text-muted-foreground">{[wayOf(b), b.more].filter(Boolean).join(" · ")}</p>
-                <p className="text-xs text-muted-foreground">
-                  <State of={b} />
-                </p>
-              </div>
-            </Box>
+                </>
+              }
+            />
           </Branch>
         ))}
         {used && (
           <Branch state="border-muted-foreground/60" flow={used.kw >= STILL_KW ? "out" : null} last>
-            <Box state="border-muted-foreground/60" icon={Factory}>
-              <p className="min-w-0 flex-1 text-sm font-medium">{t.dashboard.used}</p>
-              <p className="text-base font-semibold">
-                {used.roughly && <span title={d.roughly}>≈ </span>}
-                {fmt(used.kw, 1)} kW
-              </p>
-            </Box>
+            <Box
+              state="border-muted-foreground/60"
+              icon={Factory}
+              what={
+                <>
+                  <p className="text-sm font-medium">{t.dashboard.used}</p>
+                  {used.roughly && <p className="text-xs text-muted-foreground">{t.dashboard.roughly}</p>}
+                </>
+              }
+              says={
+                <p className="text-base font-semibold">
+                  {used.roughly && "≈ "}
+                  {fmt(used.kw, 1)} kW
+                </p>
+              }
+            />
           </Branch>
         )}
       </ul>

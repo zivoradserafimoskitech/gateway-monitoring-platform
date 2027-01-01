@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { trpc } from "@/providers/trpc";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
@@ -8,13 +8,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -32,19 +25,111 @@ import {
 } from "@/components/ui/table";
 import { Pencil, Plus } from "lucide-react";
 import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
+import { FormDialog } from "@/components/FormDialog";
 import { isStillRunning } from "@/lib/errors";
 import { useSortable } from "@/hooks/use-sortable";
 import { SitesCard } from "@/components/SitesCard";
 import { SortHeader } from "@/components/SortHeader";
 import { toast } from "sonner";
 
+type Gateway = Outputs["gateways"]["list"][number];
+const NO_SITE = "none";
+
+/** Adds a gateway, or changes one. Its UID and its model stay what they are. */
+function GatewayDialog({ gateway, onClose }: { gateway?: Gateway; onClose: () => void }) {
+  const { t } = useI18n();
+  const g = t.gateways;
+  const utils = trpc.useUtils();
+  const sites = trpc.sites.list.useQuery();
+  const [uid, setUid] = useState("");
+  const [name, setName] = useState(gateway?.name ?? "");
+  const [model, setModel] = useState<"G30" | "C30">("G30");
+  const [siteId, setSiteId] = useState(gateway?.siteId ? String(gateway.siteId) : NO_SITE);
+  // The devices that the platform reads itself have no topic.
+  const [topicPrefix, setTopicPrefix] = useState(gateway && gateway.transport !== "tcp" ? gateway.topicPrefix : undefined);
+
+  const done = {
+    onSuccess: () => {
+      utils.gateways.list.invalidate();
+      toast.success(t.common.saved);
+      onClose();
+    },
+    onError: (e: { message: string }) => toast.error(e.message),
+  };
+  const create = trpc.gateways.create.useMutation(done);
+  const update = trpc.gateways.update.useMutation(done);
+  const save = () => {
+    const common = { name: name.trim(), siteId: siteId === NO_SITE ? null : Number(siteId) };
+    if (gateway) update.mutate({ id: gateway.id, topicPrefix, ...common });
+    else create.mutate({ uid: uid.trim(), model, ...common });
+  };
+
+  return (
+    <FormDialog
+      title={gateway ? `${t.common.edit}: ${gateway.name}` : g.addGateway}
+      hint={gateway ? undefined : g.addHint}
+      action={gateway ? t.common.save : t.common.add}
+      ready={name.trim() !== "" && (gateway !== undefined || uid.trim() !== "")}
+      pending={create.isPending || update.isPending}
+      onClose={onClose}
+      onConfirm={save}
+    >
+      {!gateway && (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="gateway-uid">{g.uid}</Label>
+            <Input id="gateway-uid" value={uid} onChange={(e) => setUid(e.target.value)} placeholder="867156067806820" className="font-mono" />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="gateway-model">{t.common.model}</Label>
+            <Select value={model} onValueChange={(v) => setModel(v as "G30" | "C30")}>
+              <SelectTrigger id="gateway-model" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="G30">G30 – JSON</SelectItem>
+                <SelectItem value="C30">C30 – Modbus RTU</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+      )}
+      <div className="space-y-1.5">
+        <Label htmlFor="gateway-name">{t.common.name}</Label>
+        <Input id="gateway-name" value={name} onChange={(e) => setName(e.target.value)} />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="gateway-site">{t.common.site}</Label>
+        <Select value={siteId} onValueChange={setSiteId}>
+          <SelectTrigger id="gateway-site" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NO_SITE}>{t.devices.siteNone}</SelectItem>
+            {(sites.data ?? []).map((site) => (
+              <SelectItem key={site.id} value={String(site.id)}>
+                {site.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      {topicPrefix !== undefined && (
+        <div className="space-y-1.5">
+          <Label htmlFor="gateway-topic">{g.topicPrefix}</Label>
+          <Input id="gateway-topic" className="font-mono" value={topicPrefix} onChange={(e) => setTopicPrefix(e.target.value)} />
+          <p className="text-xs text-muted-foreground">{g.topicPrefixHint}</p>
+        </div>
+      )}
+    </FormDialog>
+  );
+}
+
 export default function Gateways() {
   const { t } = useI18n();
   const { canConfigure } = useAccess();
   const utils = trpc.useUtils();
   const gateways = trpc.gateways.list.useQuery(undefined, { refetchInterval: 5000 });
-  // §8: click-to-sort. "Which gateway has been quiet longest" was previously a
-  // question you answered by reading every row.
   const { sort, toggle, sorted } = useSortable();
   const rows = sorted(gateways.data ?? [], {
     status: (g) => g.status,
@@ -55,39 +140,10 @@ export default function Gateways() {
     meters: (g) => g.meterCount,
     lastSeen: (g) => (g.lastSeenAt ? new Date(g.lastSeenAt) : null),
   });
-  const sites = trpc.sites.list.useQuery();
-  const [open, setOpen] = useState(false);
-  const [uid, setUid] = useState("");
-  const [name, setName] = useState("");
-  const [model, setModel] = useState<"G30" | "C30">("G30");
-  const [siteId, setSiteId] = useState<string>("none");
-
-  const create = trpc.gateways.create.useMutation({
-    onSuccess: () => {
-      utils.gateways.list.invalidate();
-      setOpen(false);
-      setUid("");
-      setName("");
-      toast.success(t.common.save);
-    },
-    onError: (e) => toast.error(e.message),
-  });
+  const [open, setOpen] = useState<Gateway | "new" | null>(null);
   const remove = trpc.gateways.remove.useMutation({
     onSuccess: () => utils.gateways.list.invalidate(),
     onError: (e) => !isStillRunning(e) && toast.error(e.message),
-  });
-
-  // §8: gateways.update existed with no screen — a gateway could be created
-  // and deleted but never renamed or moved to another site, so a commissioning
-  // typo was permanent unless the row was deleted with all its history.
-  const [edit, setEdit] = useState<{ id: number; name: string; siteId: string; /** None for the directly read devices. */ topicPrefix?: string } | null>(null);
-  const update = trpc.gateways.update.useMutation({
-    onSuccess: () => {
-      utils.gateways.list.invalidate();
-      setEdit(null);
-      toast.success(t.common.save);
-    },
-    onError: (e) => toast.error(e.message),
   });
 
   return (
@@ -98,7 +154,7 @@ export default function Gateways() {
           <p className="text-sm text-muted-foreground">{t.gateways.subtitle}</p>
         </div>
         {canConfigure ? (
-          <Button onClick={() => setOpen(true)} className="gap-2">
+          <Button onClick={() => setOpen("new")} className="gap-2">
             <Plus className="h-4 w-4" /> {t.gateways.addGateway}
           </Button>
         ) : null}
@@ -138,21 +194,14 @@ export default function Gateways() {
                   </TableCell>
                   <TableCell>{g.siteName ?? "—"}</TableCell>
                   <TableCell>{g.meterCount}</TableCell>
-                  <TableCell className="text-xs">{g.lastSeenAt ? fmtTime(g.lastSeenAt) : t.common.never}</TableCell>
+                  <TableCell className="text-xs">{g.transport === "tcp" ? "—" : g.lastSeenAt ? fmtTime(g.lastSeenAt) : t.common.never}</TableCell>
                   {canConfigure ? (
                     <TableCell className="space-x-1 text-right whitespace-nowrap">
                       <Button
                         variant="ghost"
                         size="icon"
                         aria-label={`${t.common.edit}: ${g.name}`}
-                        onClick={() =>
-                          setEdit({
-                            id: g.id,
-                            name: g.name,
-                            siteId: g.siteId ? String(g.siteId) : "none",
-                            topicPrefix: g.transport === "tcp" ? undefined : g.topicPrefix,
-                          })
-                        }
+                        onClick={() => setOpen(g)}
                       >
                         <Pencil className="h-4 w-4 text-muted-foreground" />
                       </Button>
@@ -181,141 +230,7 @@ export default function Gateways() {
         onConfirm={() => remove.variables && remove.mutate({ ...remove.variables, force: true })}
       />
 
-      <Dialog open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.gateways.editGateway}</DialogTitle>
-          </DialogHeader>
-          {edit && (
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="edit-gw-name">{t.common.name}</Label>
-                <Input
-                  id="edit-gw-name"
-                  value={edit.name}
-                  onChange={(e) => setEdit({ ...edit, name: e.target.value })}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>{t.common.site}</Label>
-                <Select value={edit.siteId} onValueChange={(v) => setEdit({ ...edit, siteId: v })}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">—</SelectItem>
-                    {(sites.data ?? []).map((s2) => (
-                      <SelectItem key={s2.id} value={String(s2.id)}>
-                        {s2.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              {edit.topicPrefix !== undefined && (
-                <div className="space-y-2">
-                  <Label htmlFor="edit-gw-topic">{t.gateways.topicPrefix}</Label>
-                  <Input
-                    id="edit-gw-topic"
-                    className="font-mono"
-                    value={edit.topicPrefix}
-                    onChange={(e) => setEdit({ ...edit, topicPrefix: e.target.value })}
-                  />
-                  <p className="text-xs text-muted-foreground">{t.gateways.topicPrefixHint}</p>
-                </div>
-              )}
-            </div>
-          )}
-          <DialogFooter>
-            <Button
-              disabled={!edit?.name.trim() || update.isPending}
-              onClick={() =>
-                edit &&
-                update.mutate({
-                  id: edit.id,
-                  name: edit.name.trim(),
-                  siteId: edit.siteId === "none" ? null : Number(edit.siteId),
-                  topicPrefix: edit.topicPrefix,
-                })
-              }
-            >
-              {t.common.save}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.gateways.addGateway}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>{t.gateways.uid}</Label>
-              <Input
-                value={uid}
-                onChange={(e) => setUid(e.target.value)}
-                placeholder="867156067806820"
-                className="font-mono"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>{t.common.name}</Label>
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Factory gate 1" />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>{t.common.model}</Label>
-                <Select value={model} onValueChange={(v) => setModel(v as "G30" | "C30")}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="G30">G30 — JSON / Ethernet·4G</SelectItem>
-                    <SelectItem value="C30">C30 — 4G transparent</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label>{t.common.site}</Label>
-                <Select value={siteId} onValueChange={setSiteId}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">—</SelectItem>
-                    {(sites.data ?? []).map((s) => (
-                      <SelectItem key={s.id} value={String(s.id)}>
-                        {s.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-            <p className="text-xs text-muted-foreground">{t.gateways.addHint}</p>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button
-              disabled={!uid || !name || create.isPending}
-              onClick={() =>
-                create.mutate({
-                  uid: uid.trim(),
-                  name: name.trim(),
-                  model,
-                  siteId: siteId === "none" ? null : Number(siteId),
-                })
-              }
-            >
-              {t.common.save}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {open && <GatewayDialog gateway={open === "new" ? undefined : open} onClose={() => setOpen(null)} />}
 
       <SitesCard />
     </div>

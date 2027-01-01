@@ -19,6 +19,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Plus } from "lucide-react";
+import { asDeviceType } from "@contracts/devices";
 import { modelName } from "@contracts/profiles";
 
 const TYPE_FILTERS = ["all", "meter", "inverter", "bess", "weather"] as const;
@@ -47,10 +48,7 @@ export default function Meters() {
     lastSeen: (m) => (m.lastSeenAt ? new Date(m.lastSeenAt) : null),
   });
 
-  const typeLabel = (ty: string) =>
-    ty === "all"
-      ? t.devices.allTypes
-      : (t.devices as Record<string, string>)[ty] ?? ty;
+  const typeLabel = (ty: string) => (ty === "all" ? t.devices.allTypes : t.devices[asDeviceType(ty)]);
 
   return (
     <div className="space-y-6">

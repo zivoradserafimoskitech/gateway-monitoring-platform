@@ -9,7 +9,7 @@ import { EmptyRow, fmt, fmtClock, fmtDay, fmtMonth, fmtTime } from "@/components
 import { useI18n } from "@/i18n";
 import { downloadCsv } from "@/lib/csv";
 import { cn } from "@/lib/utils";
-import { longestStep, timeAxis } from "./time-axis";
+import { longestStep, timeAxis, valueAxis } from "./axes";
 
 export interface ChartLineOf {
   key: string;
@@ -61,7 +61,8 @@ export function TimeChart({ points, lines, unit, from, to, stepMs, waiting = fal
   }, [points, stepMs]);
   const axis = useMemo(() => timeAxis(from, to), [from, to]);
   const shown = { time: fmtClock, day: fmtDay, month: fmtMonth }[axis.by];
-  const below = points.some((p) => lines.some((l) => (p.values[l.key] ?? 0) < 0) || (p.band?.[0] ?? 0) < 0);
+  const scale = valueAxis(unit, points.flatMap((p) => [...lines.flatMap((l) => p.values[l.key] ?? []), ...(p.band ?? [])]));
+  const below = scale.ticks[0] < 0;
 
   const download = () =>
     downloadCsv(
@@ -148,8 +149,10 @@ export function TimeChart({ points, lines, unit, from, to, stepMs, waiting = fal
                 tickLine={false}
                 axisLine={false}
                 tick={{ fill: "hsl(var(--muted-foreground))" }}
-                tickFormatter={(v: number) => fmt(v, 2)}
-                domain={lines.length === 1 && unit !== "kW" ? ["auto", "auto"] : undefined}
+                ticks={scale.ticks}
+                domain={[scale.ticks[0], scale.ticks.at(-1)!]}
+                interval={0}
+                tickFormatter={(v: number) => fmt(v, scale.digits)}
               />
               {below && <ReferenceLine y={0} stroke="hsl(var(--muted-foreground))" strokeOpacity={0.6} />}
               <Tooltip

@@ -166,7 +166,7 @@ function EnergyTiles({ now: { grid, pv, battery, used } }: { now: Overview }) {
           value={`${used.roughly && used.kw !== null ? "≈ " : ""}${kw(used.kw)}`}
           unit="kW"
           icon={Factory}
-          hint={hint(null, kwh(used.roughly ? "≈" : "", used.kwh))}
+          hint={[hint(null, kwh(used.roughly ? "≈" : "", used.kwh)), used.roughly ? `${d.roughly}.` : ""].filter(Boolean).join(". ")}
         />
       )}
     </>
