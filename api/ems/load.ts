@@ -16,7 +16,7 @@ import type { BatteryEconomics, EmsDeviceState, EmsPeakShaving, EmsSchedule, Gri
 import type { ControllableMap } from "../control/encode";
 import { getDb } from "../queries/connection";
 import { parseJson } from "../queries/json";
-import { getTelemetryStore } from "../telemetry";
+import { recentReadings } from "../telemetry/measured";
 import type { Readings } from "../telemetry/types";
 import { loadStates } from "./state";
 
@@ -123,7 +123,7 @@ export async function loadSnapshot(now: number): Promise<Snapshot> {
       .leftJoin(gateways, eq(meters.gatewayId, gateways.id))
       .where(inArray(meters.id, ids)),
     db.select().from(batteryEconomics).where(inArray(batteryEconomics.meterId, ids)),
-    getTelemetryStore().recentForControl(ids),
+    recentReadings(ids),
   ]);
   snapshot.meters = byId(rows.map((r) => r.meter), (m) => m.id);
   snapshot.siteOf = new Map(rows.map((r) => [r.meter.id, r.meter.siteId ?? r.gatewaySite]));

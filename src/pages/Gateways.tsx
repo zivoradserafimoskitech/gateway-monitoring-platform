@@ -4,7 +4,7 @@ import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
 import { EmptyRow, StatusBadge, fmtTime } from "@/components/shared";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -30,10 +30,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Network, Pencil, Plus, Trash2 } from "lucide-react";
+import { Pencil, Plus } from "lucide-react";
 import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
 import { isStillRunning } from "@/lib/errors";
 import { useSortable } from "@/hooks/use-sortable";
+import { SitesCard } from "@/components/SitesCard";
 import { SortHeader } from "@/components/SortHeader";
 import { toast } from "sonner";
 
@@ -316,201 +317,7 @@ export default function Gateways() {
         </DialogContent>
       </Dialog>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t.settings.sites}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <SiteManager />
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-const TIMEZONES = [
-  "UTC",
-  "Europe/Skopje",
-  "Europe/Belgrade",
-  "Europe/Zagreb",
-  "Europe/Sofia",
-  "Europe/Athens",
-  "Europe/Berlin",
-  "Europe/London",
-  "America/New_York",
-  "America/Chicago",
-  "Asia/Dubai",
-  "Asia/Tokyo",
-];
-
-function SiteManager() {
-  const { t } = useI18n();
-  const { canConfigure } = useAccess();
-  const utils = trpc.useUtils();
-  const sites = trpc.sites.list.useQuery();
-  const [name, setName] = useState("");
-  const [timezone, setTimezone] = useState("UTC");
-  const create = trpc.sites.create.useMutation({
-    onSuccess: () => {
-      utils.sites.list.invalidate();
-      setName("");
-      setTimezone("UTC");
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  // §8: sites.update and sites.remove existed with no screen. A site's
-  // timezone decides what a "day" means in every report, so a site created
-  // with the wrong one silently skewed the numbers and could not be corrected.
-  const [edit, setEdit] = useState<{ id: number; name: string; address: string; timezone: string } | null>(null);
-  const update = trpc.sites.update.useMutation({
-    onSuccess: () => {
-      utils.sites.list.invalidate();
-      setEdit(null);
-      toast.success(t.common.save);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  const removeSite = trpc.sites.remove.useMutation({
-    onSuccess: (r) => {
-      utils.sites.list.invalidate();
-      utils.gateways.list.invalidate();
-      utils.meters.list.invalidate();
-      // Deleting a site unbinds rather than deletes its hardware; say so, so
-      // nobody thinks the gateways went with it.
-      toast.success(`${t.settings.siteRemoved} (${r.unboundGateways + r.unboundMeters})`);
-    },
-    onError: (e) => toast.error(e.message),
-  });
-  return (
-    <div className="space-y-3">
-      <div className={canConfigure ? "flex flex-wrap gap-2" : "hidden"}>
-        <Input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={t.settings.addSite}
-          className="max-w-xs"
-        />
-        <Select value={timezone} onValueChange={setTimezone}>
-          <SelectTrigger className="w-44">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {TIMEZONES.map((tz) => (
-              <SelectItem key={tz} value={tz}>
-                {tz}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button
-          variant="outline"
-          disabled={!name.trim() || create.isPending}
-          onClick={() => create.mutate({ name: name.trim(), timezone })}
-        >
-          <Plus className="mr-1 h-4 w-4" /> {t.common.add}
-        </Button>
-      </div>
-      <ul className="flex flex-wrap gap-2">
-        {(sites.data ?? []).map((s) => (
-          <li key={s.id} className="flex items-center gap-1.5 rounded-full bg-muted py-1 pr-1 pl-3 text-sm">
-            {s.name}
-            {s.timezone && s.timezone !== "UTC" && (
-              <span className="text-xs text-muted-foreground">{s.timezone}</span>
-            )}
-            <Link
-              to={`/sites/${s.id}/diagram`}
-              className="inline-flex items-center gap-1 text-xs text-emerald-700 hover:underline"
-            >
-              <Network className="h-3 w-3" /> {t.diagram.openDiagram}
-            </Link>
-            {canConfigure ? (
-              <>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-6 w-6"
-                  aria-label={`${t.common.edit}: ${s.name}`}
-                  onClick={() =>
-                    setEdit({ id: s.id, name: s.name, address: s.address ?? "", timezone: s.timezone || "UTC" })
-                  }
-                >
-                  <Pencil className="h-3 w-3 text-muted-foreground" />
-                </Button>
-                <ConfirmButton
-                  title={`${t.settings.removeSite}: ${s.name}`}
-                  description={t.settings.removeSiteHint}
-                  onConfirm={() => removeSite.mutate({ id: s.id })}
-                >
-                  <Button variant="ghost" size="icon" className="h-6 w-6" aria-label={`${t.common.delete}: ${s.name}`}>
-                    <Trash2 className="h-3 w-3 text-red-500" />
-                  </Button>
-                </ConfirmButton>
-              </>
-            ) : null}
-          </li>
-        ))}
-        {(sites.data ?? []).length === 0 && <li className="text-sm text-muted-foreground">{t.common.noData}</li>}
-      </ul>
-
-      <Dialog open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.settings.editSite}</DialogTitle>
-          </DialogHeader>
-          {edit && (
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="edit-site-name">{t.common.name}</Label>
-                <Input
-                  id="edit-site-name"
-                  value={edit.name}
-                  onChange={(e) => setEdit({ ...edit, name: e.target.value })}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="edit-site-address">{t.common.address}</Label>
-                <Input
-                  id="edit-site-address"
-                  value={edit.address}
-                  onChange={(e) => setEdit({ ...edit, address: e.target.value })}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>{t.settings.timezone}</Label>
-                <Select value={edit.timezone} onValueChange={(v) => setEdit({ ...edit, timezone: v })}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {TIMEZONES.map((tz) => (
-                      <SelectItem key={tz} value={tz}>
-                        {tz}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">{t.settings.timezoneHint}</p>
-              </div>
-            </div>
-          )}
-          <DialogFooter>
-            <Button
-              disabled={!edit?.name.trim() || update.isPending}
-              onClick={() =>
-                edit &&
-                update.mutate({
-                  id: edit.id,
-                  name: edit.name.trim(),
-                  address: edit.address.trim() || null,
-                  timezone: edit.timezone,
-                })
-              }
-            >
-              {t.common.save}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <SitesCard />
     </div>
   );
 }

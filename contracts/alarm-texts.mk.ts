@@ -108,6 +108,8 @@ export const alarmTexts: Record<string, string> = {
     "не прима ништо од уредите, бидејќи MQTT брокерот ја одбива претплатата",
   "it receives nothing from the devices, because the MQTT client is not running": "не прима ништо од уредите, бидејќи MQTT клиентот не работи",
   "{} ({})": "{} ({})",
+  "measurements cannot be written to their database, and are kept in files until they can":
+    "мерењата не можат да се запишат во својата база и се чуваат во датотеки додека не биде можно",
   "background work did not start: {}": "позадинска работа што не тргна: {}",
   "none of the {} directly connected devices has answered in the last 5 minutes": "ниту еден од {} директно поврзани уреди не одговорил последните 5 минути",
 

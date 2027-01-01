@@ -5,10 +5,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import {
-  alarms, batteryEconomics, batteryHealth, commands, curtailmentAssets, deviceProfiles, emsDeviceState, emsPeakShaving, emsPlans, emsSchedules,
+  alarms, batteryEconomics, batteryHealth, commands, curtailmentAssets, deviceProfiles, deviceValues, emsDeviceState, emsPeakShaving, emsPlans, emsSchedules,
   gridLimits, meters, tariffPeriods, tariffs, telemetry,
 } from "@db/schema";
 import type { Gateway, Meter } from "@db/schema";
+import type { TelemetryRow } from "../api/telemetry/types";
 import { createTestDatabase, MYSQL_TEST_URL } from "./helpers/database";
 import { addGateway, addMeter, addProfile, addSite, loadMeter } from "./helpers/plant";
 import { serveTcp, SimDevice, type SimServer } from "./helpers/sim-device";
@@ -24,6 +25,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
   let controller: typeof import("../api/ems/controller");
   let stop: typeof import("../api/control/stop");
   let execute: typeof import("../api/control/execute");
+  let store: ReturnType<(typeof import("../api/telemetry"))["getTelemetryStore"]>;
 
   let server: SimServer;
   let battery: SimDevice;
@@ -43,12 +45,12 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
   /** The devices report, then the controller takes its turn. */
   const round = async (report: { grid?: boolean; soc?: number | null } = {}): Promise<void> => {
     const ts = new Date();
-    const rows = [
-      { meterId: pv.id, ts, valuesJson: { activePowerKw: pvKw() } },
-      { meterId: bess.id, ts, valuesJson: { batteryPowerKw: batteryKw(), ...(report.soc === null ? {} : { socPercent: report.soc ?? 50 }) } },
-      ...(report.grid === false ? [] : [{ meterId: grid.id, ts, valuesJson: { activePowerKw: gridKw() } }]),
+    const rows: TelemetryRow[] = [
+      { meterId: pv.id, ts, values: { activePowerKw: pvKw() } },
+      { meterId: bess.id, ts, values: { batteryPowerKw: batteryKw(), ...(report.soc === null ? {} : { socPercent: report.soc ?? 50 }) } },
+      ...(report.grid === false ? [] : [{ meterId: grid.id, ts, values: { activePowerKw: gridKw() } }]),
     ];
-    await db.insert(telemetry).values(rows);
+    await store.writeBatch(rows);
     vi.setSystemTime(Date.now() + 100);
     await controller.emsTick();
     vi.setSystemTime(Date.now() + TICK_MS);
@@ -68,6 +70,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     controller = await import("../api/ems/controller");
     stop = await import("../api/control/stop");
     execute = await import("../api/control/execute");
+    store = (await import("../api/telemetry")).getTelemetryStore();
     // A battery with a register for each direction, in 0.1 kW, and an inverter
     // that takes a limit in percent.
     await addProfile(db, "SIM-BESS", {
@@ -93,7 +96,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     inverter.registers.set(60, 100);
     server = await serveTcp({ 1: battery, 2: inverter });
     site = { load: 50, sun: 0 };
-    for (const t of [meters, emsSchedules, emsPeakShaving, gridLimits, curtailmentAssets, emsDeviceState, alarms, commands, telemetry]) await db.delete(t);
+    for (const t of [meters, emsSchedules, emsPeakShaving, gridLimits, curtailmentAssets, emsDeviceState, alarms, commands, telemetry, deviceValues]) await db.delete(t);
     const at = { host: "127.0.0.1", port: server.port, siteId };
     bess = await addMeter(db, gateway, "SIM-BESS", { ...at, unitId: 1 });
     pv = await addMeter(db, gateway, "SIM-PV", { ...at, unitId: 2 });
@@ -171,7 +174,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
 
   it("keeps the export inside the limit, and gives the production back", async () => {
     await db.insert(gridLimits).values({ siteId, pccMeterId: grid.id, maxExportKw: 30, deadbandKw: 4, maxStepKw: 50, orgId: 1 });
-    await db.insert(curtailmentAssets).values({ siteId, meterId: pv.id, priority: 1, ratedKw: 100, orgId: 1 });
+    await db.insert(curtailmentAssets).values({ siteId, meterId: pv.id, priority: 1, ratedKw: 100 });
     site = { load: 10, sun: 90 };
     for (let i = 0; i < 4; i++) await round();
     expect(-gridKw()).toBeLessThanOrEqual(30);
@@ -210,7 +213,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
       let bought = 0;
       let earned = 0;
       for (let quarter = 0; quarter < 96; quarter++) {
-        await db.insert(telemetry).values({ meterId: bess.id, ts: new Date(), valuesJson: { socPercent: soc } });
+        await store.writeBatch([{ meterId: bess.id, ts: new Date(), values: { socPercent: soc } }]);
         vi.setSystemTime(Date.now() + 1000);
         expect(await optimizerSweep()).toEqual({ planned: 1, skipped: 0 });
         vi.setSystemTime(Date.now() + 1000);
@@ -235,7 +238,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
       vi.setSystemTime(Date.now() + 20 * 60_000);
       expect((await optimizeBattery(bess.id)).skipped).toBe("no_soc");
       expect(await active()).toEqual(["tariff-optimizer"]);
-      await db.insert(telemetry).values({ meterId: bess.id, ts: new Date(), valuesJson: { socPercent: 50 } });
+      await store.writeBatch([{ meterId: bess.id, ts: new Date(), values: { socPercent: 50 } }]);
       const hour = { validFrom: new Date(), validTo: new Date(Date.now() + 3_600_000) };
       await db.insert(emsPlans).values({ meterId: bess.id, orgId: 1, source: "erp", setpoints: [{ ts: new Date().toISOString(), kw: 5 }], ...hour });
       expect((await optimizeBattery(bess.id)).skipped).toBe("other_plan");
@@ -287,7 +290,7 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
   it("respects an emergency stop, and tidies up when it is released", async () => {
     await schedule();
     await db.insert(gridLimits).values({ siteId, pccMeterId: grid.id, maxExportKw: 30, deadbandKw: 4, maxStepKw: 50, orgId: 1 });
-    await db.insert(curtailmentAssets).values({ siteId, meterId: pv.id, priority: 1, ratedKw: 100, orgId: 1 });
+    await db.insert(curtailmentAssets).values({ siteId, meterId: pv.id, priority: 1, ratedKw: 100 });
     await round();
     expect(batteryKw()).toBe(20);
     expect(await stop.emergencyStop(bess, 7, "smoke")).toMatchObject({ stopped: true, detail: expect.stringContaining("dischargePowerKw → 0") });

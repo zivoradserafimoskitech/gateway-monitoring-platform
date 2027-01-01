@@ -1,96 +1,55 @@
-// Telemetry storage abstraction.
+// Where measurements are kept.
 //
-// Metadata (gateways, meters, sites, rules, alarms) always lives in MySQL.
-// High-volume time-series telemetry goes through this interface, so the store
-// can be swapped without touching routers or the MQTT ingestion path:
+// Everything about devices, sites and people is in MySQL. What the devices
+// measure goes through this interface, into one of two stores:
 //
-//   TELEMETRY_STORE=mysql      → telemetry in the same MySQL DB (small fleets)
-//   TELEMETRY_STORE=timescale  → TimescaleDB hypertables (production, 500+ gateways)
+//   TELEMETRY_STORE=mysql      the same database (small fleets)
+//   TELEMETRY_STORE=timescale  TimescaleDB (production, 500 gateways and more)
+//
+// A store keeps rows and hands them out. What they mean (energy, averages, days)
+// is worked out in one place for both, see measured.ts.
+import type { Sample, Spread, Summary } from "./summary";
+
+/** What a device reported at one moment, on its way in. */
 export interface TelemetryRow {
   meterId: number;
   ts: Date;
-  // Open key space: the 14 meter MetricKeys plus inverter/BESS/weather keys
-  // (contracts/devices.ts). Stores persist the full map.
+  /** Every metric that was decoded, see contracts/devices.ts. */
   values: Record<string, number>;
   raw?: unknown;
 }
 
-export interface HistoryPoint {
-  ts: Date;
-  // Bucket average of the device's PRIMARY_POWER_KEY (#20) — for meters and
-  // inverters this equals activePowerKw; for BESS it's batteryPowerKw from
-  // values_json. Null when no samples carry the key.
-  powerKw: number | null;
-  activePowerKw: number | null;
-  voltageL1: number | null;
-  currentL1: number | null;
-  powerFactor: number | null;
-  frequencyHz: number | null;
-  energyImportKwh: number | null;
+/** One metric: the value and when it was taken. */
+export interface Reading {
+  value: number;
+  /** Epoch ms. */
+  at: number;
+}
+
+/** A device's newest value of each metric. */
+export type Readings = Record<string, Reading>;
+
+/** Some metrics over a time, of which there was at least one sample. */
+export interface Bucket {
+  /** Epoch ms, a multiple of the length asked for. */
+  start: number;
+  /** Null when no sample had the metric. */
+  values: Record<string, Spread | null>;
   samples: number;
 }
 
-export interface TrendPoint {
-  bucketSec: number;
+export interface Average {
   meterId: number;
-  avgKw: number | null;
+  /** Epoch ms, a multiple of the length asked for. */
+  start: number;
+  value: number;
 }
 
-export interface DailyReportOpts {
-  dayBuckets?: { label: string; startUtc: Date; endUtc: Date }[];
-}
-
-export interface DailyReportRow {
-  /** UTC calendar day (YYYY-MM-DD) — single, explicit day definition (#8). */
-  day: string;
-  importKwh: number | null;
-  exportKwh: number | null;
-  maxDemandKw: number | null;
-  /** True when maxDemandKw fell back to active power (no demand register
-   *  samples that day) — the UI must label derived values (#21). */
-  demandDerived: boolean;
-  // v7/C7: a counter decrease (reset/meter swap) was detected inside the day;
-  // energy totals are sums of non-negative deltas, flag tells the UI to mark it.
-  counterReset: boolean;
-  avgPowerFactor: number | null;
-  samples: number;
-}
-
-// v8/D2: one energy interval bucket for the settlement REST endpoint
-// (GET /api/v1/devices/:id/energy). Only NON-EMPTY buckets are returned — the
-// REST layer materializes the full consecutive grid and fills gaps with nulls.
-export interface EnergyIntervalBucket {
-  /** Bucket start, epoch seconds (UTC-aligned multiple of bucketMin×60). */
-  bucketStartSec: number;
-  importKwh: number | null;
-  exportKwh: number | null;
-  avgPowerKw: number | null;
-  samples: number;
-  /** estimated = counter reset detected in the bucket, or the bucket was
-   *  expanded from hourly aggregates at sub-hour resolution. */
-  estimated: boolean;
-}
-
-// audit wave 4 (Task 4): one bucket of a multi-metric series for
-// GET /api/v1/devices/:id/telemetry. Only NON-EMPTY buckets are returned —
-// the REST layer materializes the full consecutive UTC-aligned grid and fills
-// gaps with null values + samples:0 (same contract as EnergyIntervalBucket).
-export interface MetricSeriesBucket {
-  /** Bucket start, epoch seconds (UTC-aligned multiple of bucketSec). */
-  bucketStartSec: number;
-  /** AVG per requested key within the bucket; null when no sample carries the key. */
-  values: Record<string, number | null>;
-  /** Telemetry rows in the bucket (never 0 — empty buckets are omitted). */
-  samples: number;
-}
-
-// Metric keys become SQL identifiers/expressions, so they CANNOT be sent as
-// bind parameters — this whitelist IS the injection defence. The REST layer
-// validates first; both stores re-validate (defence in depth).
+// Metric names become part of a query, where they cannot be parameters. This is
+// what keeps anything else out; whoever takes names from outside checks as well.
 export const METRIC_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
-// Keys backed by a real indexed telemetry column (see writeBatch/HistoryPoint);
-// every other key is averaged out of values_json.
+/** Metrics that have a column of their own beside the map of all. */
 export const COLUMN_BACKED_METRICS: Readonly<Record<string, string>> = {
   voltageL1: "voltage_l1",
   voltageL2: "voltage_l2",
@@ -108,7 +67,7 @@ export const COLUMN_BACKED_METRICS: Readonly<Record<string, string>> = {
   demandKw: "demand_kw",
 };
 
-/** Throw unless every key passes METRIC_KEY_RE (pre-interpolation guard). */
+/** Throw unless every one of them can go into a query. */
 export function assertValidMetricKeys(keys: string[]): void {
   for (const k of keys) {
     if (!METRIC_KEY_RE.test(k)) {
@@ -117,91 +76,88 @@ export function assertValidMetricKeys(keys: string[]): void {
   }
 }
 
-/** One metric as a control decision sees it: the value and when it was taken. */
-export interface Reading {
-  value: number;
-  /** Epoch ms. */
-  at: number;
+/** What is wanted of the summaries: the rest is not read. */
+export interface Wanted {
+  counters?: boolean;
+  stats?: string[];
 }
 
-/** A device's newest value per metric. */
-export type Readings = Record<string, Reading>;
+/** How far the samples are summarised, in epoch ms. */
+export interface Progress {
+  /** Null: everything there is, however old. */
+  from: number | null;
+  to: number;
+}
 
+/** A quarter that got samples after it may have been summarised. */
+export interface LateNote {
+  meterId: number;
+  start: number;
+  /** As it was read: it may have come again since. */
+  times: number;
+}
+
+/** Whose samples may go. */
+export interface Expired {
+  /** These devices keep theirs for shorter, or longer, than the others. */
+  groups: Array<{ meterIds: number[]; before: number }>;
+  /** Everybody else. */
+  before: number;
+}
+
+// Times are epoch ms; `from` is included and `to` is not.
 export interface TelemetryStore {
+  /** Samples, the newest values and the notes about late ones: all, or none. */
   writeBatch(rows: TelemetryRow[]): Promise<void>;
-  latest(meterId: number): Promise<TelemetryRow | null>;
-  /**
-   * What CONTROL decisions are made from: for each device, the newest value of
-   * every metric among the samples of the last `maxAgeMs`
-   * (env.controlTelemetryMaxAgeMs by default). A device that sent nothing in
-   * that time is absent, so a battery is never driven by an old reading. Per
-   * metric, because one device's values may arrive in several rows, one per
-   * read block, and the last row alone would lack the state of charge.
-   * Dashboards use latest(), which has no age limit.
-   */
-  recentForControl(meterIds: number[], maxAgeMs?: number): Promise<Map<number, Readings>>;
-  /** Latest row for EVERY meter in one set-based query (fleet dashboards). */
-  latestAll(): Promise<Map<number, TelemetryRow>>;
-  history(
-    meterId: number,
-    from: Date,
-    to: Date,
-    bucketSec: number,
-    powerKey?: string,
-  ): Promise<HistoryPoint[]>;
-  /** Per-meter average power per bucket — routers aggregate across meters. */
-  powerTrend(from: Date, bucketSec: number): Promise<TrendPoint[]>;
-  /**
-   * §9.7 data quality: timestamp of the most recent sample at/after `since`
-   * whose `key` differs from `value`, or null when every stored sample in that
-   * window holds exactly this value.
-   *
-   * This is what turns a per-replica suspicion into a fact. The in-memory run
-   * that tracks an unchanged value dies with the process, so a restart would
-   * otherwise reset the clock and a register frozen for a week would never
-   * reach its window. Only called once a run has already reached the window,
-   * never on the ingest hot path. `key` MUST pass METRIC_KEY_RE.
-   */
-  lastChangeSince(meterId: number, key: string, value: number, since: Date): Promise<Date | null>;
 
-  /** Energy counter value of the first sample at/after `from` (for "energy today"). */
-  firstEnergySince(meterId: number, from: Date): Promise<number | null>;
-  /** Same, for all meters at once, one set-based query. */
-  firstEnergyAll(since: Date): Promise<Map<number, number>>;
-  // v7/C8: optional local-day buckets (site timezone). When provided, rows are
-  // grouped by these UTC ranges instead of UTC-midnight buckets, and `day`
-  // carries the local-day label.
-  dailyReport(meterId: number, from: Date, to: Date, opts?: DailyReportOpts): Promise<DailyReportRow[]>;
-  // v8/D2: settlement energy intervals — non-negative counter deltas + mean
-  // power per UTC-aligned bucket; split raw/hourly at the retention cutoff.
-  energyIntervals(meterId: number, from: Date, to: Date, bucketMin: number): Promise<EnergyIntervalBucket[]>;
-  // audit wave 4 (Task 4): multi-metric AVG series per UTC-aligned bucket for
-  // the telemetry REST endpoint. Column-backed keys (COLUMN_BACKED_METRICS)
-  // use the real indexed column; all other keys are read from values_json.
-  // keys MUST pass METRIC_KEY_RE — implementations re-validate before any
-  // interpolation (the whitelist is the injection defence; keys are
-  // identifiers, not bind values). Returns only non-empty buckets.
-  metricSeries(
-    meterId: number,
-    from: Date,
-    to: Date,
-    bucketSec: number,
-    keys: string[],
-  ): Promise<MetricSeriesBucket[]>;
-  /**
-   * §9.14: remove every stored sample for these devices — raw rows AND every
-   * rollup built from them, since an aggregate of a deleted tenant's data is
-   * still that tenant's data. Counts are what the purge log reports.
-   */
-  deleteMeterData(meterIds: number[]): Promise<{ raw: number; rollups: number }>;
-  /** Raw samples stored for these devices since `since` — the gateway
-   *  diagnostics' "messages per minute". */
+  /** The newest value of each metric, however old. */
+  newest(meterIds: number[]): Promise<Map<number, Readings>>;
+  /** Count these among them: they are stored, but were not noted. */
+  noteNewest(rows: TelemetryRow[]): Promise<void>;
+  /** Forget them: the device is another one now. */
+  forgetNewest(meterIds: number[]): Promise<void>;
+  /** In order of device and time. */
+  samples(meterIds: number[], from: number, to: number): Promise<Sample[]>;
+  /** Straight from the samples, for times that are not made of quarters. Of a
+   *  counter, the highest value it showed. */
+  buckets(meterId: number, keys: string[], from: number, to: number, bucketSec: number): Promise<Bucket[]>;
+  /** The average of one metric of each device in each bucket of `bucketSec`. */
+  averages(meterIds: number[], key: string, from: number, to: number, bucketSec: number): Promise<Average[]>;
+  /** When, since then, was this metric last something else than `value`? Null
+   *  if it never was; a sample without the metric says nothing about it. */
+  lastChangeSince(meterId: number, key: string, value: number, since: Date): Promise<Date | null>;
+  /** The time of the oldest sample of each device that has any. */
+  oldestSample(meterIds: number[]): Promise<Map<number, number>>;
   sampleCount(meterIds: number[], since: Date): Promise<number>;
-  /**
-   * §9.14: every stored column of the raw rows for these devices in
-   * [from, to], oldest first, a page at a time: an export is the tenant's
-   * data, not a summary of it.
-   */
+
+  /** In order of device and time. */
+  summaries(meterIds: number[], from: number, to: number, want: Wanted): Promise<Summary[]>;
+  /** The averages of all these devices added up, by quarters. */
+  sums(meterIds: number[], key: string, from: number, to: number): Promise<Map<number, number>>;
+  /** For each device the last one before `from` and the first at or after `to`
+   *  that have counters. */
+  neighbours(meterIds: number[], from: number, to: number): Promise<Summary[]>;
+  /** One that is there already is replaced, unless it was made from more
+   *  samples: some of them may have been deleted since. `insteadOf` names
+   *  hours that these take the place of. */
+  saveSummaries(rows: Summary[], insteadOf?: Array<{ meterId: number; start: number }>): Promise<void>;
+  progress(): Promise<Progress | null>;
+  saveProgress(progress: Progress): Promise<void>;
+  /** The oldest of them. */
+  late(limit: number): Promise<LateNote[]>;
+  /** They are done, except those that came again. */
+  settled(notes: LateNote[]): Promise<void>;
+
+  /** Delete samples, for about as long as allowed. Is there nothing left? */
+  purge(expired: Expired, forMs: number): Promise<{ deleted: number; finished: boolean }>;
+  /** Everything there is of these devices. The counts are for the record. */
+  deleteMeterData(meterIds: number[]): Promise<{ raw: number; rollups: number }>;
+  /** Every column of the samples, oldest first, a page at a time. */
   exportRaw(meterIds: number[], from: Date, to: Date, pageSize?: number): AsyncIterable<Record<string, unknown>[]>;
+  /** By device and time. */
+  exportSummaries(meterIds: number[], from: Date, to: Date, pageSize?: number): AsyncIterable<Record<string, unknown>[]>;
+
+  /** Throws unless something can be written: tried, and taken back. */
+  probe(): Promise<void>;
   close(): Promise<void>;
 }

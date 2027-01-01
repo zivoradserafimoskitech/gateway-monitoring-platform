@@ -33,9 +33,7 @@ vi.mock("../queries/connection", () => {
   return { getDb: () => chain };
 });
 vi.mock("../lib/api-keys", () => ({ lookupApiKey: async () => state.apiKey }));
-vi.mock("../telemetry", () => ({
-  getTelemetryStore: () => ({ latest: async () => null, metricSeries: async () => [] }),
-}));
+vi.mock("../telemetry/measured", () => ({ seriesOf: async () => [], energyOf: async () => new Map(), newestReadings: async () => new Map() }));
 vi.mock("./rate-limit-store", () => ({
   consume: async (keyId: number, scope: string) => {
     state.calls.push({ keyId, scope });

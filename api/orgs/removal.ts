@@ -144,6 +144,8 @@ export async function forgetDevices(ids: number[], { withCommands = false, count
   if (withCommands) await deleteFrom(counts, "commands", commands, inArray(commands.meterId, ids));
   // What is under way on a bus is left to end by itself: the bus is taken.
   await deleteFrom(counts, "c30Requests", c30Requests, and(inArray(c30Requests.meterId, ids), ne(c30Requests.status, "sent")));
+  await db.update(sites).set({ gridMeterId: null }).where(inArray(sites.gridMeterId, ids));
+  await db.update(meters).set({ partOfId: null }).where(inArray(meters.partOfId, ids));
   await deleteFrom(counts, "meters", meters, inArray(meters.id, ids));
   await deleteFrom(counts, "emsDeviceState", emsDeviceState, inArray(emsDeviceState.meterId, ids));
   const { clearMeterCache } = await import("../mqtt/handlers");

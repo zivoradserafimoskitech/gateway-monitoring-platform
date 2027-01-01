@@ -29,7 +29,7 @@ import { controllableProblem, encodeSetpoint, setpointType, type ControllableMap
 import { withDevicesAtRest } from "../control/stop";
 import { abilities } from "../ems/abilities";
 import { powerChannel, turnedAround, type RegisterWrite } from "../ems/power";
-import { getTelemetryStore } from "../telemetry";
+import { recentReadings } from "../telemetry/measured";
 
 /** "@" separates an organisation's own profiles (contracts/profiles.ts). */
 const NAME = z.string().trim().min(1).max(100).refine((name) => !name.includes("@"), 'A profile name cannot contain "@"');
@@ -616,7 +616,7 @@ async function batteryPowerByDevice(profile: DeviceProfile, meter: Meter): Promi
   const value = live.values.batteryPowerKw?.value;
   if (value !== undefined) return value;
   // Behind a G30 nothing can be asked; its last report is in the platform's sign.
-  const last = (await getTelemetryStore().recentForControl([meter.id])).get(meter.id)?.batteryPowerKw?.value;
+  const last = (await recentReadings([meter.id])).get(meter.id)?.batteryPowerKw?.value;
   if (last !== undefined) return profile.dischargePositive === false ? 0 - last : last;
   throw new TRPCError({
     code: "BAD_REQUEST",

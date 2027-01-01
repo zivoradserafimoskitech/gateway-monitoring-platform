@@ -37,10 +37,12 @@ export function DeviceDialog({
   const profiles = trpc.profiles.list.useQuery();
   const sites = trpc.sites.list.useQuery();
   const gateways = trpc.gateways.list.useQuery(undefined, { enabled: !device && !gateway });
+  const devices = trpc.meters.list.useQuery();
 
   const [model, setModel] = useState(device?.model ?? "");
   const [name, setName] = useState(device?.name ?? "");
   const [siteId, setSiteId] = useState(device?.siteId ? String(device.siteId) : NONE);
+  const [partOfId, setPartOfId] = useState(device?.partOfId ? String(device.partOfId) : NONE);
   const [conn, setConn] = useState<"bus" | "tcp">((device ? device.host !== null : gateway?.transport === "tcp") ? "tcp" : "bus");
   const [gatewayId, setGatewayId] = useState(gateway && gateway.transport !== "tcp" ? String(gateway.id) : "");
   const [address, setAddress] = useState(String(device?.modbusAddress ?? 1));
@@ -61,6 +63,9 @@ export function DeviceDialog({
   const orgId = device ? device.orgId : conn === "bus" ? behind?.orgId : site?.orgId;
   const choices = (profiles.data ?? []).filter((p) => p.orgId === null || orgId === undefined || p.orgId === orgId);
   const sitesThere = (sites.data ?? []).filter((s) => !(device || (conn === "bus" && behind)) || s.orgId === orgId);
+  // What is a part has no parts of its own.
+  const wholes = (devices.data ?? []).filter((m) => m.orgId === orgId && m.id !== device?.id && m.partOfId === null);
+  const hasParts = (devices.data ?? []).some((m) => m.partOfId !== null && m.partOfId === device?.id);
 
   const saved = (text: string) => {
     void utils.invalidate();
@@ -79,6 +84,7 @@ export function DeviceDialog({
     name: title,
     model,
     siteId: siteId === NONE ? null : Number(siteId),
+    partOfId: partOfId === NONE ? null : Number(partOfId),
     pollIntervalSec: pollIntervalSec ?? undefined,
     ...(conn === "tcp" ? { host: net.host, port: net.port ?? undefined, unitId: net.unitId ?? undefined } : { modbusAddress: modbusAddress ?? undefined }),
   };
@@ -195,6 +201,27 @@ export function DeviceDialog({
                 </SelectContent>
               </Select>
             </div>
+
+            {wholes.length > 0 && !hasParts && (
+              <div className="space-y-1.5">
+                <Label htmlFor="device-whole">{d.partOf}</Label>
+                <Select value={partOfId} onValueChange={setPartOfId}>
+                  <SelectTrigger id="device-whole" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-72">
+                    <SelectItem value={NONE}>{d.partOfNone}</SelectItem>
+                    {wholes.map((m) => (
+                      <SelectItem key={m.id} value={String(m.id)}>
+                        {m.name}
+                        <span className="text-xs text-muted-foreground"> · {m.siteName ?? m.gatewayName}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">{d.partOfHint}</p>
+              </div>
+            )}
 
             <div className="space-y-2">
               <Button variant="outline" className="w-full" disabled={!profile || !reachable || test.isPending} onClick={runTest}>

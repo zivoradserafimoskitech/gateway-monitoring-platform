@@ -1,106 +1,75 @@
-import { useEffect, useMemo, useState } from "react";
+// /sites/:id/diagram: what stands at a site, and what flows where right now.
+import { keepPreviousData } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { ArrowLeft } from "lucide-react";
-import { trpc } from "@/providers/trpc";
+import { serverFailed, trpc, type Outputs } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
+import { fmt } from "@/components/shared";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { SingleLineDiagram, type DiagramDevice } from "@/components/diagram/SingleLineDiagram";
+import { valueNow } from "@/lib/readings";
+import { asDeviceType, PRIMARY_POWER_KEY } from "@contracts/devices";
 import { modelName } from "@contracts/profiles";
+import NotFound from "./NotFound";
 
-// D4: /sites/:id/diagram — live single-line diagram of one site.
-// Reuses the existing routers: sites.list, meters.list, gateways.list,
-// alarms.list and meters.latest (polled every 10 s).
 const POLL_MS = 10_000;
-
-type LatestValues = Record<string, number>;
+type Device = Outputs["sites"]["devices"]["devices"][number];
 
 export default function SiteDiagram() {
   const { id } = useParams<{ id: string }>();
   const siteId = Number(id);
   const { t } = useI18n();
-  const utils = trpc.useUtils();
 
-  const sites = trpc.sites.list.useQuery();
-  const meters = trpc.meters.list.useQuery(undefined, { refetchInterval: POLL_MS });
-  const gateways = trpc.gateways.list.useQuery(undefined, { refetchInterval: POLL_MS });
+  const place = trpc.sites.devices.useQuery({ id: siteId }, { refetchInterval: POLL_MS });
+  const devices = place.data?.devices ?? [];
+  const readings = trpc.meters.readings.useQuery(
+    { meterIds: devices.map((d) => d.id) },
+    { enabled: devices.length > 0, refetchInterval: POLL_MS, placeholderData: keepPreviousData },
+  );
   // One that somebody has acknowledged is still there.
   const active = trpc.alarms.list.useQuery({ status: "active", limit: 200 }, { refetchInterval: POLL_MS });
   const acknowledged = trpc.alarms.list.useQuery({ status: "acknowledged", limit: 200 }, { refetchInterval: POLL_MS });
 
-  const site = (sites.data ?? []).find((s) => s.id === siteId);
+  if (!place.data && place.error && !serverFailed(place.error)) {
+    return <NotFound hint={t.common.goneHint} back={{ to: "/gateways", label: t.nav.gateways }} />;
+  }
 
-  // Effective site binding: meter's own siteId, else its gateway's siteId
-  // (mirrors the coalesce() logic in the meters.list router).
-  const devices = useMemo(() => {
-    const siteGwIds = new Set(
-      (gateways.data ?? []).filter((g) => g.siteId === siteId).map((g) => g.id),
-    );
-    return (meters.data ?? []).filter((m) => m.siteId === siteId || siteGwIds.has(m.gatewayId));
-  }, [meters.data, gateways.data, siteId]);
+  const alarmed = new Set([...(active.data ?? []), ...(acknowledged.data ?? [])].map((a) => a.meterId));
+  const of = new Map((readings.data ?? []).map((r) => [r.meterId, r]));
+  const value = (d: Device, key: string) => valueNow(d, of.get(d.id), key);
+  const powerOf = (d: Device) => value(d, PRIMARY_POWER_KEY[asDeviceType(d.deviceType)]);
 
-  const alarmedIds = useMemo(
-    () => new Set([...(active.data ?? []), ...(acknowledged.data ?? [])].map((a) => a.meterId)),
-    [active.data, acknowledged.data],
-  );
-
-  // Poll latest telemetry for every site device. Done through the tRPC utils
-  // client (not per-device hooks) so the hook count stays constant no matter
-  // how many devices the site has.
-  const [latestById, setLatestById] = useState<Record<number, LatestValues>>({});
-  const idsKey = devices.map((d) => d.id).join(",");
-  useEffect(() => {
-    let cancelled = false;
-    const ids = idsKey === "" ? [] : idsKey.split(",").map(Number);
-    async function poll() {
-      const entries = await Promise.all(
-        ids.map(async (meterId) => {
-          try {
-            const row = await utils.meters.latest.fetch({ meterId });
-            return [meterId, (row?.values ?? {}) as LatestValues] as const;
-          } catch {
-            return [meterId, {}] as const;
-          }
-        }),
-      );
-      if (!cancelled) setLatestById(Object.fromEntries(entries));
-    }
-    void poll();
-    const iv = setInterval(() => void poll(), POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(iv);
+  const shown = (d: Device): DiagramDevice => {
+    const soc = d.deviceType === "bess" ? value(d, "socPercent") : null;
+    const today = d.deviceType === "inverter" ? value(d, "energyTodayKwh") : null;
+    return {
+      id: d.id,
+      name: d.name,
+      model: modelName(d.model),
+      deviceType: d.deviceType,
+      online: d.status === "online",
+      alarm: alarmed.has(d.id),
+      powerKw: powerOf(d),
+      more: soc !== null ? `SoC ${fmt(soc, 0)} %` : today !== null ? `${t.dashboard.today} ${fmt(today, 1)} kWh` : null,
+      parts: devices.filter((p) => p.partOfId === d.id).map(({ id, name }) => ({ id, name })),
     };
-  }, [idsKey, utils]);
+  };
 
-  const toNode = (m: (typeof devices)[number]): DiagramDevice => ({
-    id: m.id,
-    name: m.name,
-    model: modelName(m.model),
-    deviceType: (m.deviceType ?? "meter") as string,
-    status: m.status,
-    alarm: alarmedIds.has(m.id),
-    values: latestById[m.id] ?? {},
-  });
-
-  // The first plain meter on the site acts as the main meter at the PCC;
-  // inverters and BESS devices become busbar branches.
-  const mainMeterRow = devices.find((d) => (d.deviceType ?? "meter") === "meter");
-  const branchRows = devices.filter((d) => d.deviceType === "inverter" || d.deviceType === "bess");
-
-  const loading = meters.isLoading || sites.isLoading;
+  const grid = place.data?.grid ?? null;
+  // Meters behind the grid connection measure something that is there anyway.
+  const meters = devices.filter((d) => d.deviceType === "meter" && d.id !== grid?.id && d.partOfId === null);
+  const sources = [...(place.data?.inverters ?? []), ...(place.data?.batteries ?? [])];
+  const gridKw = grid && powerOf(grid);
+  const used = gridKw === null ? null : { kw: sources.reduce((sum, d) => sum + (powerOf(d) ?? 0), gridKw), roughly: sources.some((d) => powerOf(d) === null) };
+  const weather = devices.filter((d) => d.deviceType === "weather");
 
   return (
     <div className="space-y-6">
       <div>
-        <Link
-          to="/gateways"
-          className="mb-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline"
-        >
+        <Link to="/gateways" className="mb-1 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
           <ArrowLeft className="h-3 w-3" /> {t.gateways.title}
         </Link>
-        <h1 className="text-2xl font-bold tracking-tight">
-          {site ? `${site.name} — ${t.diagram.title}` : t.diagram.title}
-        </h1>
+        <h1 className="text-2xl font-bold tracking-tight">{place.data ? `${place.data.name} — ${t.diagram.title}` : t.diagram.title}</h1>
         <p className="text-sm text-muted-foreground">{t.diagram.subtitle}</p>
       </div>
 
@@ -108,31 +77,38 @@ export default function SiteDiagram() {
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <CardTitle className="text-base">{t.diagram.title}</CardTitle>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            <span className="font-medium text-muted-foreground">{t.diagram.legend}:</span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" /> {t.common.online}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-muted-foreground" /> {t.common.offline}
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-red-600" /> {t.diagram.alarmActive}
-            </span>
+            {(
+              [
+                ["border-emerald-600", t.common.online],
+                ["border-muted-foreground/60", t.common.offline],
+                ["border-red-600", t.diagram.alarmActive],
+              ] as const
+            ).map(([colour, label]) => (
+              <span key={label} className="inline-flex items-center gap-1.5">
+                <span className={`size-3 border-2 bg-card ${colour}`} /> {label}
+              </span>
+            ))}
           </div>
         </CardHeader>
         <CardContent>
-          {loading ? (
+          {!place.data ? (
             <p className="py-10 text-center text-sm text-muted-foreground">{t.common.loading}</p>
-          ) : !site ? (
-            <p className="py-10 text-center text-sm text-muted-foreground">{t.diagram.siteNotFound}</p>
           ) : devices.length === 0 ? (
             <p className="py-10 text-center text-sm text-muted-foreground">{t.diagram.noDevices}</p>
           ) : (
-            <SingleLineDiagram
-              mainMeter={mainMeterRow ? toNode(mainMeterRow) : null}
-              branches={branchRows.map(toNode)}
-            />
+            <SingleLineDiagram grid={grid && shown(grid)} branches={[...sources, ...meters].map(shown)} used={used} />
           )}
+          {weather.map((d) => {
+            const [sun, air] = [value(d, "irradianceWm2"), value(d, "ambientTempC")];
+            return (
+              <p key={d.id} className="mt-4 text-center text-sm text-muted-foreground">
+                <Link to={`/meters/${d.id}`} className="font-medium hover:underline">
+                  {d.name}
+                </Link>
+                : {[sun !== null && `${fmt(sun, 0)} W/m²`, air !== null && `${fmt(air, 1)} °C`].filter(Boolean).join(" · ") || "—"}
+              </p>
+            );
+          })}
         </CardContent>
       </Card>
     </div>

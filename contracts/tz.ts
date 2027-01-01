@@ -84,3 +84,46 @@ export function instantsOf(tz: string, localMs: number): number[] {
     .filter((ms) => ms + tzOffsetMs(tz, new Date(ms)) === localMs)
     .sort((a, b) => a - b);
 }
+
+// ─── Days and months ─────────────────────────────────────────────────────────
+// Dates are written "2026-12-27" and months "2026-12"; which instants they are
+// depends on where.
+const DAY_MS = 86_400_000;
+
+/** One that there is in the calendar. */
+export function isDate(text: string): boolean {
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(text) ? Date.parse(`${text}T00:00:00Z`) : NaN;
+  return !Number.isNaN(at) && new Date(at).toISOString().startsWith(text);
+}
+
+/** The date that the calendar of a zone shows at an instant, in epoch ms. */
+export const localDate = (tz: string, at: number): string => new Date(at + tzOffsetMs(tz, new Date(at))).toISOString().slice(0, 10);
+
+export const addDays = (date: string, days: number): string => new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
+
+/** When a day begins, in epoch ms. Usually at midnight; where the clocks are put
+ *  forward just then, there is none, and it begins an hour later. */
+export function startOfDay(tz: string, date: string): number {
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  return instantsOf(tz, midnight)[0] ?? midnight - tzOffsetMs(tz, new Date(midnight - DAY_MS));
+}
+
+export interface Span {
+  /** "2026-12-27" or "2026-12". */
+  label: string;
+  /** Epoch ms; the end is not included. */
+  start: number;
+  end: number;
+}
+
+/** The days, or months, from one date to another, both included. The first and
+ *  the last month may not be whole. */
+export function calendarSpans(tz: string, from: string, to: string, by: "day" | "month"): Span[] {
+  const spans: Span[] = [];
+  for (let date = from; date <= to; ) {
+    const next = by === "day" ? addDays(date, 1) : addDays(`${date.slice(0, 7)}-28`, 4).slice(0, 8) + "01";
+    spans.push({ label: by === "day" ? date : date.slice(0, 7), start: startOfDay(tz, date), end: startOfDay(tz, next > to ? addDays(to, 1) : next) });
+    date = next;
+  }
+  return spans;
+}

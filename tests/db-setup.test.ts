@@ -132,6 +132,19 @@ describe.skipIf(!URL_)("setting up a real MySQL server", () => {
   const indexes = (c: Connection) =>
     count(c, "select count(distinct table_name, index_name) as n from information_schema.statistics where table_schema = database() and index_name <> 'PRIMARY'");
 
+  /** An installation as it was before this migration; `goOn` runs it and the later ones. */
+  async function databaseBefore(migration: string, tag: string): Promise<{ c: Connection; goOn: () => Promise<void> }> {
+    const c = await database(tag);
+    for (const s of splitMysql(readFileSync("tests/fixtures/schema-0013.sql", "utf8"))) await c.query(s);
+    const all = readMigrations(MIGRATIONS);
+    const at = all.findIndex((f) => f.file.startsWith(migration));
+    const run = async (files: typeof all) => {
+      for (const f of files) for (const s of splitMysql(f.body)) await c.query(s);
+    };
+    await run(all.slice(0, at));
+    return { c, goOn: () => run(all.slice(at)) };
+  }
+
   beforeAll(async () => {
     root = await mysql.createConnection(mysqlOptions(URL_!));
   });
@@ -182,14 +195,7 @@ describe.skipIf(!URL_)("setting up a real MySQL server", () => {
   }, 60_000);
 
   it("0046 gives every account its role, its password back to itself, and every organisation its own direct gateway", async () => {
-    const c = await database("accounts");
-    for (const s of splitMysql(readFileSync("tests/fixtures/schema-0013.sql", "utf8"))) await c.query(s);
-    const all = readMigrations(MIGRATIONS);
-    const run = async (files: typeof all) => {
-      for (const f of files) for (const s of splitMysql(f.body)) await c.query(s);
-    };
-    const at = all.findIndex((f) => f.file.startsWith("0046"));
-    await run(all.slice(0, at));
+    const { c, goOn } = await databaseBefore("0046", "accounts");
     await c.query("INSERT INTO orgs (id, name) VALUES (11, 'A'), (12, 'B')");
     const user = (id: number, role: string, org: number | null) =>
       c.query("INSERT INTO users (id, email, name, password_hash, role, org_id) VALUES (?, ?, 'x', 'x', ?, ?)", [id, `${id}@x.test`, role, org]);
@@ -209,7 +215,7 @@ describe.skipIf(!URL_)("setting up a real MySQL server", () => {
       await c.query("INSERT INTO commands (gateway_id, meter_id, kind, payload_hex, topic) VALUES (?, ?, 'control', '-', '-')", [gateway, id]);
     }
 
-    await run(all.slice(at));
+    await goOn();
 
     const rows = async (sql: string) => (await c.query<RowDataPacket[]>(sql))[0].map((r) => Object.values(r));
     expect(await rows("SELECT user_id, org_id, role FROM org_memberships ORDER BY user_id, org_id")).toEqual([
@@ -230,6 +236,53 @@ describe.skipIf(!URL_)("setting up a real MySQL server", () => {
     for (const table of ["alarms", "commands"]) {
       expect(await rows(`SELECT x.meter_id FROM ${table} x JOIN meters m ON m.id = x.meter_id WHERE x.gateway_id <> m.gateway_id`)).toEqual([]);
     }
+    await c.end();
+  }, 60_000);
+
+  it("0048 takes the hours of the past along, and knows the grid meter and the parts of a battery", async () => {
+    const { c, goOn } = await databaseBefore("0048", "hours");
+    await c.query("INSERT INTO sites (id, name) VALUES (51, 'with a limit'), (52, 'without')");
+    await c.query("INSERT INTO gateways (id, uid, name, model, transport, topic_prefix) VALUES (71, 'direct-tcp', 'Direct', 'TCP', 'tcp', '-'), (72, 'g30', 'G30', 'G30', 'json', 'x')");
+    const device = (id: number, gateway: number, model: string, host: string | null) =>
+      c.query("INSERT INTO meters (id, gateway_id, name, model, modbus_address, host, port) VALUES (?, ?, 'm', ?, ?, ?, ?)", [id, gateway, model, id, host, host && 502]);
+    await device(61, 72, "PEM3000", null);
+    await device(62, 71, "esmu-bams-stack", "10.0.0.5");
+    await device(63, 71, "esmu-bams-string", "10.0.0.5");
+    await device(64, 71, "esmu-bams-string", "10.0.0.6"); // behind another address: of another battery
+    await c.query("INSERT INTO grid_limits (site_id, pcc_meter_id, max_export_kw) VALUES (51, 61, 10)");
+    const hour = (meterId: number, at: string, values: Record<string, number>) => {
+      const all: Record<string, unknown> = { meter_id: meterId, hour_start: at, samples: 60, ...values };
+      return c.query(`INSERT INTO telemetry_hourly (${Object.keys(all).join(", ")}) VALUES (${Object.keys(all).map(() => "?").join(", ")})`, Object.values(all));
+    };
+    await hour(61, "2026-03-29 00:00:00", {
+      avg_power_kw: 12.5, max_power_kw: 20, max_demand_kw: 18, demand_samples: 60, avg_power_factor: 0.97, avg_voltage_l1: 230.1,
+      energy_import_first: 1000.25, energy_import_last: 1012.75, energy_export_first: 3, energy_export_last: 3,
+    });
+    await hour(61, "2026-03-29 01:00:00", { avg_power_kw: 1, max_power_kw: 2, max_demand_kw: 2, demand_samples: 0 });
+    await hour(62, "2026-03-29 00:00:00", { samples: 7, avg_battery_power_kw: -30.5 });
+
+    await goOn();
+
+    const rows = async (sql: string) =>
+      (await c.query<RowDataPacket[]>(sql))[0].map((r) => Object.values(r).map((v) => (typeof v === "string" && v.startsWith("{") ? (JSON.parse(v) as unknown) : v)));
+    const summaries = () => rows("SELECT meter_id, unix_timestamp(start_at) * 1000, minutes, samples, counters, stats FROM telemetry_summaries ORDER BY meter_id, start_at");
+    await c.query("SET time_zone = '+00:00'");
+    const at = Date.parse("2026-03-29T00:00:00Z");
+    const taken = [
+      [61, at, 60, 60, { energyImportKwh: [[0, 1000.25], [3599, 1012.75]], energyExportKwh: [[0, 3], [3599, 3]] },
+        { activePowerKw: [12.5, null, 20], demandKw: [18, null, 18], powerFactor: [0.97, null, null], voltageL1: [230.1, null, null] }],
+      [61, at + 3_600_000, 60, 60, {}, { activePowerKw: [1, null, 2] }],
+      [62, at, 60, 7, {}, { batteryPowerKw: [-30.5, null, null] }],
+    ];
+    expect(await summaries()).toEqual(taken);
+    expect(await rows("SELECT id, grid_meter_id FROM sites ORDER BY id")).toEqual([[51, 61], [52, null]]);
+    expect(await rows("SELECT id, part_of_id FROM meters ORDER BY id")).toEqual([[61, null], [62, null], [63, 62], [64, null]]);
+
+    // Broken off before it was noted as done, it runs again.
+    await c.query("CREATE TABLE schema_migrations (filename varchar(255) NOT NULL PRIMARY KEY, checksum char(64) NOT NULL, applied_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    for (const f of readMigrations(MIGRATIONS)) if (f.file < "0048") await c.query("INSERT INTO schema_migrations (filename, checksum) VALUES (?, ?)", [f.file, f.checksum]);
+    expect((await setupMysqlSchema(c, quiet)).applied[0]).toMatch(/^0048/);
+    expect(await summaries()).toEqual(taken);
     await c.end();
   }, 60_000);
 

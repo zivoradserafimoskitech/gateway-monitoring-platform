@@ -1,5 +1,5 @@
 // Applying db/timescale/*.sql to telemetry stores in the states they are found
-// in. Runs only with TIMESCALE_TEST_URL, like timescale-aggregates.test.ts.
+// in. Runs only with TIMESCALE_TEST_URL.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import pg from "pg";
@@ -73,14 +73,23 @@ describe.skipIf(!URL_)("setting up a real TimescaleDB", () => {
     // 002 and 003 begin by dropping the hourly aggregate. On a store that has
     // them, running them again would lose every hour past the raw retention.
     const c = await database("full");
-    await byHand(c, FILES);
+    await byHand(c, FILES.slice(0, 3));
     await sample(c, 30);
     await c.query("call refresh_continuous_aggregate('telemetry_hourly', null, null)");
     const before = await n(c, "select count(*) as n from telemetry_hourly_energy");
     await c.query("select drop_chunks('telemetry', newer_than => now() - interval '100 days')");
     expect(await n(c, "select count(*) as n from telemetry")).toBe(0);
-    expect(await setupTimescaleSchema(c, quiet)).toEqual([]);
+    expect(await setupTimescaleSchema(c, quiet)).toEqual(FILES.slice(3));
     expect(await n(c, "select count(*) as n from telemetry_hourly_energy")).toBe(before);
     expect(before).toBeGreaterThan(0);
+    // They are what reports are made from now.
+    const { rows } = await c.query("select meter_id, start_at, counters, stats, minutes, samples from telemetry_summaries");
+    expect(rows).toHaveLength(before);
+    expect(rows[0]).toMatchObject({
+      meter_id: "1", minutes: 60, samples: 6,
+      counters: { energyImportKwh: [[0, 0], [3599, 5]] },
+      stats: { activePowerKw: [2, null, 2], batteryPowerKw: [3, null, null] },
+    });
+    expect(Date.now() - rows[0].start_at.getTime()).toBeGreaterThan(29 * 3_600_000);
   }, 60_000);
 });

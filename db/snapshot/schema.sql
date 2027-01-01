@@ -298,6 +298,13 @@ CREATE TABLE `device_registrations` (
 	CONSTRAINT `device_reg_uid_unique` UNIQUE(`uid`)
 );
 
+CREATE TABLE `device_values` (
+	`meter_id` bigint unsigned NOT NULL,
+	`readings` json NOT NULL,
+	`updated_at` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
+	CONSTRAINT `device_values_meter_id` PRIMARY KEY(`meter_id`)
+);
+
 CREATE TABLE `ems_device_state` (
 	`meter_id` bigint unsigned NOT NULL,
 	`channel` varchar(8) NOT NULL,
@@ -445,6 +452,7 @@ CREATE TABLE `meters` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`gateway_id` bigint unsigned NOT NULL,
 	`site_id` bigint unsigned,
+	`part_of_id` bigint unsigned,
 	`name` varchar(255) NOT NULL,
 	`model` varchar(128) NOT NULL,
 	`control_locked_at` timestamp,
@@ -659,6 +667,10 @@ CREATE TABLE `report_schedules` (
 	`created_by` bigint unsigned,
 	`org_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
+	`reported_until` varchar(10),
+	`last_error` varchar(500),
+	`timezone` varchar(64),
+	`language` varchar(5) NOT NULL DEFAULT 'en',
 	CONSTRAINT `report_schedules_id` PRIMARY KEY(`id`)
 );
 
@@ -681,6 +693,7 @@ CREATE TABLE `sites` (
 	`address` varchar(500),
 	`timezone` varchar(64) NOT NULL DEFAULT 'UTC',
 	`org_id` bigint unsigned,
+	`grid_meter_id` bigint unsigned,
 	`created_at` timestamp NOT NULL DEFAULT (now()),
 	CONSTRAINT `sites_id` PRIMARY KEY(`id`)
 );
@@ -769,6 +782,30 @@ CREATE TABLE `telemetry_hourly` (
 	`avg_irradiance_wm2` double,
 	CONSTRAINT `telemetry_hourly_id` PRIMARY KEY(`id`),
 	CONSTRAINT `telemetry_hourly_meter_hour_idx` UNIQUE(`meter_id`,`hour_start`)
+);
+
+CREATE TABLE `telemetry_late` (
+	`meter_id` bigint unsigned NOT NULL,
+	`start_at` timestamp NOT NULL,
+	`times` int NOT NULL DEFAULT 1,
+	CONSTRAINT `telemetry_late_meter_id_start_at_pk` PRIMARY KEY(`meter_id`,`start_at`)
+);
+
+CREATE TABLE `telemetry_progress` (
+	`id` tinyint NOT NULL DEFAULT 1,
+	`done_from` timestamp,
+	`done_to` timestamp NOT NULL,
+	CONSTRAINT `telemetry_progress_id` PRIMARY KEY(`id`)
+);
+
+CREATE TABLE `telemetry_summaries` (
+	`meter_id` bigint unsigned NOT NULL,
+	`start_at` timestamp NOT NULL,
+	`counters` json NOT NULL,
+	`stats` json NOT NULL,
+	`minutes` smallint NOT NULL DEFAULT 15,
+	`samples` int NOT NULL,
+	CONSTRAINT `telemetry_summaries_meter_id_start_at_pk` PRIMARY KEY(`meter_id`,`start_at`)
 );
 
 CREATE TABLE `users` (

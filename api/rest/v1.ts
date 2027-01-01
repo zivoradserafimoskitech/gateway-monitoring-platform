@@ -21,7 +21,7 @@
 // §9.13: every authenticated request is rate limited per (key, scope), and the
 // response carries X-RateLimit-Limit / -Remaining / -Scope. Over the limit is
 // a 429 with Retry-After.
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { parseJson } from "../queries/json";
@@ -32,11 +32,12 @@ import { importPrices, MAX_PRICES, type ImportedPrice } from "../ems/prices";
 import { lookupApiKey } from "../lib/api-keys";
 import { digest, recordAudit } from "../lib/audit";
 import { clientAddress, socketAddress } from "../lib/request";
-import { getTelemetryStore } from "../telemetry";
+import { energyOf, newestReadings, seriesOf } from "../telemetry/measured";
 import { METRIC_KEY_RE } from "../telemetry/types";
 import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
 import { scopesOf, type ApiScope } from "@contracts/api-scopes";
+import { asDeviceType, ENERGY_FLOWS, PRIMARY_POWER_KEY } from "@contracts/devices";
 import { modelName } from "@contracts/profiles";
 
 type Vars = {
@@ -221,130 +222,119 @@ restV1.get("/devices", async (c) => {
 });
 
 restV1.get("/devices/:id/latest", async (c) => {
-  const id = Number(c.req.param("id"));
-  if (!Number.isFinite(id)) return c.json({ error: "invalid device id" }, 400);
-  const db = getDb();
-  const dev = await db.select({ id: meters.id }).from(meters).where(and(eq(meters.id, id), eq(meters.orgId, c.get("apiKey").orgId ?? -1))).limit(1);
-  if (dev.length === 0) return c.json({ error: "device not found" }, 404);
-  const row = await getTelemetryStore().latest(id);
-  // v8/D2 contract shape { deviceId, ts, values }; the legacy `latest` wrapper
-  // is kept for existing consumers (probe-v7-rest-api).
-  if (!row) return c.json({ deviceId: id, ts: null, values: {}, latest: null });
-  return c.json({ deviceId: id, ts: row.ts, values: row.values, latest: { ts: row.ts, values: row.values } });
+  const device = await deviceAsked(c);
+  if (!device) return c.json({ error: "device not found" }, 404);
+  const { id } = device;
+  const readings = Object.entries((await newestReadings([id])).get(id) ?? {});
+  if (readings.length === 0) return c.json({ deviceId: id, ts: null, values: {}, times: {}, latest: null });
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const ts = iso(Math.max(...readings.map(([, r]) => r.at)));
+  const values = Object.fromEntries(readings.map(([key, r]) => [key, r.value]));
+  // Not every metric comes every time: `times` says how old each value is.
+  const times = Object.fromEntries(readings.map(([key, r]) => [key, iso(r.at)]));
+  // `latest` is from before v8, for whoever still reads it.
+  return c.json({ deviceId: id, ts, values, times, latest: { ts, values } });
 });
 
-// v8/D2: settlement-grade energy intervals for ERP/billing integrations.
-// UTC-aligned consecutive buckets; counter-reset-safe non-negative deltas;
-// ranges older than the retention cutoff are served from hourly aggregates.
 const MAX_RANGE_MS = 31 * 86_400_000;
-restV1.get("/devices/:id/energy", async (c) => {
-  const id = Number(c.req.param("id"));
-  if (!Number.isFinite(id)) return c.json({ error: "invalid device id" }, 400);
-  const fromRaw = c.req.query("from");
-  const toRaw = c.req.query("to");
-  if (!fromRaw || !toRaw) return c.json({ error: "from and to query params (ISO8601) are required" }, 400);
-  const fromMs = Date.parse(fromRaw);
-  const toMs = Date.parse(toRaw);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return c.json({ error: "unparsable from/to — use ISO8601" }, 400);
-  if (fromMs >= toMs) return c.json({ error: "from must be before to" }, 400);
-  if (toMs - fromMs > MAX_RANGE_MS) return c.json({ error: "range must not exceed 31 days" }, 400);
-  const bucketRaw = c.req.query("bucketMin");
-  const bucketMin = bucketRaw === undefined ? 60 : Number(bucketRaw);
-  if (!Number.isInteger(bucketMin) || bucketMin < 15 || bucketMin > 1440) {
-    return c.json({ error: "bucketMin must be an integer in 15..1440" }, 400);
-  }
-  const db = getDb();
-  const dev = await db.select({ id: meters.id }).from(meters).where(and(eq(meters.id, id), eq(meters.orgId, c.get("apiKey").orgId ?? -1))).limit(1);
-  if (dev.length === 0) return c.json({ error: "device not found" }, 404);
 
-  const rows = await getTelemetryStore().energyIntervals(id, new Date(fromMs), new Date(toMs), bucketMin);
-  const byStart = new Map(rows.map((r) => [r.bucketStartSec, r]));
-  // Consecutive UTC-aligned grid: floor(from) … ceil(to); gaps → nulls.
-  const bucketSec = bucketMin * 60;
-  const first = Math.floor(fromMs / 1000 / bucketSec);
-  const count = Math.ceil(toMs / 1000 / bucketSec) - first;
-  const buckets = Array.from({ length: count }, (_, i) => {
-    const startSec = (first + i) * bucketSec;
-    const r = byStart.get(startSec);
-    return {
-      ts: new Date(startSec * 1000).toISOString(),
-      importKwh: r?.importKwh ?? null,
-      exportKwh: r?.exportKwh ?? null,
-      avgPowerKw: r?.avgPowerKw ?? null,
-      quality: r?.estimated ? ("estimated" as const) : ("measured" as const),
-    };
-  });
-  return c.json({
-    deviceId: id,
-    from: new Date(fromMs).toISOString(),
-    to: new Date(toMs).toISOString(),
+/** The time that is asked for, in whole buckets from midnight UTC, or what is
+ *  wrong with it. */
+function askedTime(c: Context<Vars>, bucket: { least: number; usual: number }) {
+  const [fromRaw, toRaw, bucketRaw] = ["from", "to", "bucketMin"].map((name) => c.req.query(name));
+  if (!fromRaw || !toRaw) return "from and to query params (ISO8601) are required";
+  const from = Date.parse(fromRaw);
+  const to = Date.parse(toRaw);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return "unparsable from/to — use ISO8601";
+  if (from >= to) return "from must be before to";
+  if (to - from > MAX_RANGE_MS) return "range must not exceed 31 days";
+  const bucketMin = bucketRaw === undefined ? bucket.usual : Number(bucketRaw);
+  if (!Number.isInteger(bucketMin) || bucketMin < bucket.least || bucketMin > 1440) return `bucketMin must be an integer in ${bucket.least}..1440`;
+  const ms = bucketMin * 60_000;
+  const first = Math.floor(from / ms);
+  return {
+    from: new Date(from).toISOString(),
+    to: new Date(to).toISOString(),
     bucketMin,
-    buckets,
+    /** One more than there are buckets. */
+    edges: Array.from({ length: Math.ceil(to / ms) - first + 1 }, (_, i) => (first + i) * ms),
+  };
+}
+
+/** The device with the id of the path, if it belongs to the key's organisation. */
+async function deviceAsked(c: Context<Vars>) {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return null;
+  const [device] = await getDb()
+    .select({ id: meters.id, deviceType: meters.deviceType })
+    .from(meters)
+    .where(and(eq(meters.id, id), eq(meters.orgId, c.get("apiKey").orgId ?? -1)))
+    .limit(1);
+  return device ?? null;
+}
+
+const rounded = (x: number | null | undefined, digits: number): number | null => (x == null ? null : Number(x.toFixed(digits)));
+
+// v8/D2: energy by intervals, for ERP and billing.
+restV1.get("/devices/:id/energy", async (c) => {
+  const time = askedTime(c, { least: 15, usual: 60 });
+  if (typeof time === "string") return c.json({ error: time }, 400);
+  const device = await deviceAsked(c);
+  if (!device) return c.json({ error: "device not found" }, 404);
+  const { edges, ...asked } = time;
+  const power = PRIMARY_POWER_KEY[asDeviceType(device.deviceType)];
+  const [energies, course] = await Promise.all([
+    energyOf([device], edges),
+    seriesOf(device.id, [power], edges[0], edges.at(-1)!, time.bucketMin * 60),
+  ]);
+  const powerAt = new Map(course.map((p) => [p.start, p.values[power]?.[0]]));
+  return c.json({
+    deviceId: device.id,
+    ...asked,
+    buckets: edges.slice(0, -1).map((start, i) => {
+      const e = energies.get(device.id)?.[i] ?? {};
+      const qualities = Object.values(e).map((x) => x.quality);
+      return {
+        ts: new Date(start).toISOString(),
+        ...Object.fromEntries(ENERGY_FLOWS.map((flow) => [flow, rounded(e[flow]?.kwh, 3)])),
+        avgPowerKw: rounded(powerAt.get(start), 3),
+        quality: qualities.length === 0 || qualities.every((q) => q === "missing") ? "missing" : qualities.every((q) => q === "measured") ? "measured" : "estimated",
+      };
+    }),
   });
 });
 
-// audit wave 4 (Task 4): multi-metric bucketed telemetry series — unblocks
-// retiring the ERP-side InfluxDB (neither /latest nor /energy can serve a
-// state-of-charge trend). Requires the telemetry:read scope (see middleware).
-// Full consecutive UTC-aligned grid: empty buckets are PRESENT with all keys
-// null and samples:0 — an omitted bucket and a measured zero must never be
-// indistinguishable ("no data" vs "the battery was idle").
+// audit wave 4 (Task 4): the course of some metrics. Every bucket is there, the
+// empty ones with nulls and samples 0: "no data" and "the battery was idle" must
+// not look the same.
 const TELEMETRY_MAX_KEYS = 16;
 restV1.get("/devices/:id/telemetry", async (c) => {
-  const id = Number(c.req.param("id"));
-  if (!Number.isFinite(id)) return c.json({ error: "invalid device id" }, 400);
-  const fromRaw = c.req.query("from");
-  const toRaw = c.req.query("to");
-  if (!fromRaw || !toRaw) return c.json({ error: "from and to query params (ISO8601) are required" }, 400);
-  const fromMs = Date.parse(fromRaw);
-  const toMs = Date.parse(toRaw);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return c.json({ error: "unparsable from/to — use ISO8601" }, 400);
-  if (fromMs >= toMs) return c.json({ error: "from must be before to" }, 400);
-  if (toMs - fromMs > MAX_RANGE_MS) return c.json({ error: "range must not exceed 31 days" }, 400);
-  const keysRaw = c.req.query("keys");
-  if (!keysRaw) return c.json({ error: "keys query param (comma-separated metric keys) is required" }, 400);
-  const keys = [...new Set(keysRaw.split(",").map((k) => k.trim()))];
+  const time = askedTime(c, { least: 1, usual: 15 });
+  if (typeof time === "string") return c.json({ error: time }, 400);
+  const keys = [...new Set((c.req.query("keys") ?? "").split(",").map((k) => k.trim()).filter(Boolean))];
   if (keys.length < 1 || keys.length > TELEMETRY_MAX_KEYS) {
     return c.json({ error: `keys must contain 1..${TELEMETRY_MAX_KEYS} comma-separated metric keys` }, 400);
   }
-  for (const k of keys) {
-    // Keys are SQL identifiers, not bind values — this whitelist IS the
-    // injection defence. The store re-validates (defence in depth).
-    if (!METRIC_KEY_RE.test(k)) {
-      return c.json({ error: `invalid metric key ${JSON.stringify(k)} — keys must match ${METRIC_KEY_RE}` }, 400);
-    }
-  }
-  const bucketRaw = c.req.query("bucketMin");
-  const bucketMin = bucketRaw === undefined ? 15 : Number(bucketRaw);
-  if (!Number.isInteger(bucketMin) || bucketMin < 1 || bucketMin > 1440) {
-    return c.json({ error: "bucketMin must be an integer in 1..1440" }, 400);
-  }
-  const db = getDb();
-  const dev = await db.select({ id: meters.id }).from(meters).where(and(eq(meters.id, id), eq(meters.orgId, c.get("apiKey").orgId ?? -1))).limit(1);
-  if (dev.length === 0) return c.json({ error: "device not found" }, 404);
-
-  const bucketSec = bucketMin * 60;
-  const rows = await getTelemetryStore().metricSeries(id, new Date(fromMs), new Date(toMs), bucketSec, keys);
-  const byStart = new Map(rows.map((r) => [r.bucketStartSec, r]));
-  // Consecutive UTC-aligned grid: floor(from) … ceil(to); gaps → nulls + samples:0.
-  const first = Math.floor(fromMs / 1000 / bucketSec);
-  const count = Math.ceil(toMs / 1000 / bucketSec) - first;
-  const buckets = Array.from({ length: count }, (_, i) => {
-    const startSec = (first + i) * bucketSec;
-    const r = byStart.get(startSec);
-    return {
-      ts: new Date(startSec * 1000).toISOString(),
-      values: Object.fromEntries(keys.map((k) => [k, r?.values[k] ?? null])),
-      samples: r?.samples ?? 0,
-    };
-  });
+  // Metric names become part of the query: this keeps anything else out.
+  const bad = keys.find((k) => !METRIC_KEY_RE.test(k));
+  if (bad !== undefined) return c.json({ error: `invalid metric key ${JSON.stringify(bad)} — keys must match ${METRIC_KEY_RE}` }, 400);
+  const device = await deviceAsked(c);
+  if (!device) return c.json({ error: "device not found" }, 404);
+  const { edges, ...asked } = time;
+  const course = new Map((await seriesOf(device.id, keys, edges[0], edges.at(-1)!, time.bucketMin * 60)).map((p) => [p.start, p]));
   return c.json({
-    deviceId: id,
-    from: new Date(fromMs).toISOString(),
-    to: new Date(toMs).toISOString(),
-    bucketMin,
+    deviceId: device.id,
+    ...asked,
     keys,
-    buckets,
+    buckets: edges.slice(0, -1).map((start) => {
+      const p = course.get(start);
+      return {
+        ts: new Date(start).toISOString(),
+        values: Object.fromEntries(keys.map((k) => [k, p?.values[k]?.[0] ?? null])),
+        samples: p?.samples ?? 0,
+        ...(p?.estimated ? { estimated: true } : {}),
+      };
+    }),
   });
 });
 

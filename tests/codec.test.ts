@@ -70,7 +70,7 @@ test("inPlatformSign: a battery that counts charging as positive is turned as it
     { key: "batteryPowerKw", label: "P", address: 0, functionCode: 3 as const, type: "i16" as const, scale: 0.1, offset: 1, min: -50, max: 20, unit: "kW" },
     { key: "socPercent", label: "SoC", address: 1, functionCode: 3 as const, type: "u16" as const, scale: 1, unit: "%" },
   ];
-  const read = (raw: number, dischargePositive: boolean | null) => {
+  const read = (raw: number, dischargePositive: boolean | null): Record<string, number> => {
     const buf = Buffer.alloc(4);
     buf.writeInt16BE(raw, 0);
     buf.writeUInt16BE(55, 2);

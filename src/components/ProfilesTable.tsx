@@ -5,7 +5,7 @@
 import { useMemo, useState } from "react";
 import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
-import { downloadFile } from "@/lib/csv";
+import { downloadFile } from "@/lib/download";
 import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -264,7 +264,7 @@ function ProfileTableRow({
   // installations, diff after a vendor firmware revision).
   const exportCsv = trpc.profiles.exportCsv.useMutation({
     onSuccess: (res) => {
-      downloadFile(res.filename, res.csv);
+      downloadFile(res.filename, res.csv, "text/csv;charset=utf-8");
       toast.success(t.settings.csvExported);
     },
     onError: (e) => toast.error(e.message),

@@ -3,7 +3,7 @@
 //
 //   npx tsx scripts/broker.ts
 import net from "node:net";
-import { Aedes } from "aedes";
+import { Aedes, type AuthenticateError } from "aedes";
 
 const port = parseInt(process.env.MQTT_EMBEDDED_PORT || "1883", 10);
 // aedes 1.x: async factory is required — new Aedes() yields a broken broker
@@ -18,7 +18,7 @@ if (authUser) {
   const authPass = process.env.MQTT_PASSWORD ?? "";
   aedes.authenticate = (_client, username, password, callback) => {
     const ok = username === authUser && (password?.toString() ?? "") === authPass;
-    callback(ok ? null : new Error("invalid credentials"), ok);
+    callback(ok ? null : Object.assign(new Error("invalid credentials"), { returnCode: 4 }) as AuthenticateError, ok);
   };
   console.log("[broker] authentication ENABLED (MQTT_USERNAME set)");
 } else {

@@ -13,7 +13,7 @@ import { answerRtu, SimDevice } from "./helpers/sim-device";
 import { buildReadRequest } from "../api/modbus";
 
 process.env.C30_ANSWER_TIMEOUT_MS = "500";
-process.env.TELEMETRY_WAL_DIR = "";
+process.env.TELEMETRY_WAL_DIR = "off";
 process.env.TELEMETRY_FLUSH_MS = "20";
 
 const f32 = (key: string, address: number): RegisterDef => ({ key, label: key, address, functionCode: 3, type: "float32", scale: 1, unit: "" });

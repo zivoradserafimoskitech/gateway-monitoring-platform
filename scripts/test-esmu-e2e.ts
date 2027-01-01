@@ -18,6 +18,7 @@ import { and, eq, inArray, like } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
 import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
+import { valuesOf } from "./lib/latest";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
 import { ruleWatch } from "../api/alarms/rules";
 import { startSimulator, type SimProfile } from "./device-simulator";
@@ -80,11 +81,8 @@ async function main() {
   startPollerService();
   await sleep(25_000); // stagger + first polls + a couple of 5s cycles
 
-  const store = getTelemetryStore();
-
   // ── E2: stack telemetry decoded, offsets/u32/FC3 applied ──────────────────
-  const stack = await store.latest(stackRow.id);
-  const sv = stack?.values ?? {};
+  const sv = await valuesOf(stackRow.id);
   const stackIssues: string[] = [];
   const need = (k: string) => sv[k] === undefined && stackIssues.push(`missing ${k}`);
   ["socPercent", "sohPercent", "batteryVoltageV", "batteryCurrentA", "bmsStatusCode", "stringCount", "heartbeatCounter",
@@ -115,8 +113,8 @@ async function main() {
   // ── E3: per-unit addressStride — strings serve distinct blocks ────────────
   const s1 = stringRows.find((r) => r.unitId === 2)!;
   const s2 = stringRows.find((r) => r.unitId === 3)!;
-  const v1 = (await store.latest(s1.id))?.values ?? {};
-  const v2 = (await store.latest(s2.id))?.values ?? {};
+  const v1 = await valuesOf(s1.id);
+  const v2 = await valuesOf(s2.id);
   const strideIssues: string[] = [];
   for (const [name, vv] of [["string-1", v1], ["string-2", v2]] as const) {
     if (Object.keys(vv).length < 20) strideIssues.push(`${name}: only ${Object.keys(vv).length} keys`);
@@ -201,7 +199,7 @@ async function main() {
 
   console.log(ok ? `\nALL ${results.length} CHECKS PASSED` : `\n${results.length - passed} CHECK(S) FAILED`);
   await sim.stop();
-  await store.close();
+  await getTelemetryStore().close();
   process.exit(ok ? 0 : 1);
 }
 

@@ -6,6 +6,7 @@ import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import type { Role } from "@contracts/roles";
 import { account, admin, createRouter, superadmin } from "../middleware";
+import { env } from "../lib/env";
 import { getDb } from "../queries/connection";
 import {
   dataExports,
@@ -22,7 +23,6 @@ import { INVALID_UID, isGatewayUid } from "@contracts/topics";
 import { ruleWatch } from "../alarms/rules";
 import { DOWNLOAD_TTL_MIN, newDownloadToken } from "../orgs/export";
 import { deletionDueAt, DELETION_GRACE_DAYS } from "../orgs/purge";
-import { TELEMETRY_RAW_DAYS } from "../telemetry/retention";
 import { actInOrg, evictUserCache } from "../lib/auth";
 import { mfaConfigured } from "../lib/totp";
 import { clearMeterCache } from "../mqtt/handlers";
@@ -173,7 +173,7 @@ export const orgsRouter = createRouter({
         .update(orgs)
         .set({ telemetryRawDays: input.telemetryRawDays })
         .where(eq(orgs.id, input.orgId));
-      return { ok: true, defaultDays: TELEMETRY_RAW_DAYS };
+      return { ok: true, defaultDays: env.telemetryRawDays };
     }),
 
   // An admin may export their OWN org; a superadmin may export any. Export is

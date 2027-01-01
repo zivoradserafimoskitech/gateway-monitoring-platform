@@ -19,7 +19,6 @@ import { getDb } from "../queries/connection";
 import { batteryCapacityEstimates, batteryHealth, meters } from "@db/schema";
 import { withLease } from "../lib/leader";
 import { getTelemetryStore } from "../telemetry";
-import { retentionCutoff } from "../telemetry/retention";
 import {
   blendSoh,
   capacityFromWindow,
@@ -36,6 +35,7 @@ import {
 } from "./soh";
 
 const SWEEP_MS = 5 * 60_000;
+const DAY_MS = 86_400_000;
 /** Buckets processed per battery per sweep. Bounded so a long backlog is
  *  worked off over several ticks instead of in one very long query. */
 const PAGE = 5_000;
@@ -60,18 +60,15 @@ interface HealthRow {
 /** Advance one battery's health figures. */
 export async function trackBattery(row: HealthRow): Promise<void> {
   const db = getDb();
+  const store = getTelemetryStore();
   const cursorMs = row.lastTs?.getTime() ?? null;
-  const range = sohReadRange(cursorMs, Date.now(), retentionCutoff().getTime(), { maxBuckets: PAGE });
+  // One that keeps up need not ask where its samples begin.
+  const oldestMs = cursorMs !== null && Date.now() - cursorMs < DAY_MS ? cursorMs : (await store.oldestSample([row.meterId])).get(row.meterId);
+  const range = oldestMs === undefined ? null : sohReadRange(cursorMs, Date.now(), oldestMs, { maxBuckets: PAGE });
   if (!range) return;
-  const buckets = await getTelemetryStore().metricSeries(
-    row.meterId,
-    new Date(range.firstBucketMs),
-    // Up to the start of the next bucket; samplesFromBuckets drops that one.
-    new Date(range.lastBucketMs + SOH_BUCKET_MS),
-    SOH_BUCKET_MS / 1000,
-    ["socPercent", "batteryPowerKw"],
+  const samples = samplesFromBuckets(
+    await store.buckets(row.meterId, ["socPercent", "batteryPowerKw"], range.firstBucketMs, range.lastBucketMs + SOH_BUCKET_MS, SOH_BUCKET_MS / 1000),
   );
-  const samples = samplesFromBuckets(buckets, range);
   if (samples.length === 0) {
     const moveTo = cursorAfterSilence(cursorMs, range);
     if (moveTo === null) return;

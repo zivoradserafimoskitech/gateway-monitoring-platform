@@ -240,7 +240,18 @@ export const messages: Record<string, string> = {
     "За Telegram внеси <токен на ботот>:<број на разговорот>, на пр. 123456789:AA…xyz:-1001234567890",
   "This is not an email address": "Ова не е адреса на е-пошта",
   "A shift on no day of the week would never be on duty": "Избери барем еден ден: инаку смената никогаш нема да биде дежурна",
-  "The report was made, but the mail server did not take it: {}": "Извештајот е изработен, но серверот за пошта не го прими: {}",
+
+  // ── Measurements and reports ──
+  "A device can only be a part of another one that is not a part itself": "Уред може да биде дел само од уред што самиот не е дел од друг",
+  "The meter at the grid connection has to be a meter of this site": "Броилото на приклучокот мора да биде броило на оваа локација",
+  "A date is written like 2026-12-27": "Датумот се пишува вака: 2026-12-27",
+  "The report would begin in the future": "Извештајот би почнал во иднина",
+  "That is too much for one report: ask for a shorter time, or for one site at a time":
+    "Тоа е премногу за еден извештај: избери пократок период или една по една локација",
+  "The report was made, but not sent: {}": "Извештајот е изработен, но не е испратен: {}",
+  "email is not set up on this server": "на овој сервер не е поставена е-пошта",
+  "the mail server did not take it: {}": "серверот за пошта не го прими: {}",
+  "the report could not be made": "извештајот не можеше да се изработи",
 
   // ── Firmware ──
   "No gateways in scope for this rollout": "Нема гејтвеи за оваа дистрибуција",

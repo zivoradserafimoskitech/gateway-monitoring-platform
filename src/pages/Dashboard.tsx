@@ -1,114 +1,81 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { keepPreviousData } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { trpc } from "@/providers/trpc";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
 import { inLanguageOfPage } from "@/i18n/server-messages";
-import { StatCard, SeverityBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
+import { StatCard, SeverityBadge, fmt, fmtTime } from "@/components/shared";
+import { TimeChart, type ChartLineOf } from "@/components/charts/TimeChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Zap, Radio, Gauge, BellRing, Activity, Network } from "lucide-react";
-import {
-  AreaChart,
-  Area,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from "recharts";
+import { browserTimezone } from "@/lib/time";
+import { BatteryCharging, BellRing, Factory, Gauge, Network, Radio, Sun, UtilityPole } from "lucide-react";
 
-type Range = 1 | 24 | 168;
+const HOUR = 3_600_000;
+type Hours = 1 | 24 | 168 | 720;
+type Overview = Outputs["dashboard"]["overview"];
 
 export default function Dashboard() {
   const { t } = useI18n();
-  const [hours, setHours] = useState<Range>(24);
-  const overview = trpc.dashboard.overview.useQuery(undefined, { refetchInterval: 5000 });
-  const trend = trpc.dashboard.powerTrend.useQuery({ hours }, { refetchInterval: 15000 });
+  const d = t.dashboard;
+  const [hours, setHours] = useState<Hours>(24);
+  const overview = trpc.dashboard.overview.useQuery({ timezone: browserTimezone() }, { refetchInterval: 5000 });
+  const trend = trpc.dashboard.powerTrend.useQuery({ hours }, { refetchInterval: 15000, placeholderData: keepPreviousData });
   const recent = trpc.dashboard.recentAlarms.useQuery(undefined, { refetchInterval: 10000 });
   const sites = trpc.sites.list.useQuery();
-
   const o = overview.data;
-  const rangeButtons: { value: Range; label: string }[] = [
-    { value: 1, label: t.dashboard.lastHour },
-    { value: 24, label: t.dashboard.last24h },
-    { value: 168, label: t.dashboard.last7d },
+
+  const points = useMemo(
+    () => (trend.data?.points ?? []).map((p) => ({ at: p.ts.getTime(), values: { grid: p.gridKw, pv: p.pvKw, battery: p.batteryKw } })),
+    [trend.data],
+  );
+  const lines: ChartLineOf[] = [
+    ...(o?.grid ? [{ key: "grid", name: d.grid, color: "--line-1" }] : []),
+    ...(o?.pv ? [{ key: "pv", name: d.pv, color: "--line-2" }] : []),
+    ...(o?.battery ? [{ key: "battery", name: d.battery, color: "--line-3" }] : []),
   ];
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold tracking-tight">{t.dashboard.title}</h1>
+      <h1 className="text-2xl font-bold tracking-tight">{d.title}</h1>
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
-        <StatCard title={t.dashboard.totalPower} value={fmt(o?.totalPowerKw)} unit="kW" icon={Zap} />
-        <StatCard title={t.dashboard.energyToday} value={fmt(o?.energyTodayKwh)} unit="kWh" icon={Activity} />
-        <StatCard
-          title={t.dashboard.gatewaysOnline}
-          value={`${o?.gatewaysOnline ?? 0} / ${o?.gatewaysTotal ?? 0}`}
-          icon={Radio}
-        />
-        <StatCard
-          title={t.dashboard.metersOnline}
-          value={`${o?.metersOnline ?? 0} / ${o?.metersTotal ?? 0}`}
-          icon={Gauge}
-        />
-        <StatCard title={t.dashboard.activeAlarms} value={o?.activeAlarms ?? 0} icon={BellRing} />
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        {o && <EnergyTiles now={o} />}
+        <StatCard title={d.gatewaysOnline} value={`${o?.gatewaysOnline ?? 0} / ${o?.gatewaysTotal ?? 0}`} icon={Radio} />
+        <StatCard title={d.metersOnline} value={`${o?.metersOnline ?? 0} / ${o?.metersTotal ?? 0}`} icon={Gauge} />
+        <StatCard title={d.activeAlarms} value={o?.activeAlarms ?? 0} icon={BellRing} />
       </div>
+      {o && o.sitesWithoutGridMeter.length > 0 && (
+        <p className="text-sm text-muted-foreground">{d.noGridMeter.replace("{sites}", o.sitesWithoutGridMeter.map((s) => s.name).join(", "))}</p>
+      )}
 
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-          <CardTitle>{t.dashboard.powerTrend}</CardTitle>
-          <div className="flex flex-wrap gap-2">
-            {rangeButtons.map((b) => (
-              <Button
-                key={b.value}
-                size="sm"
-                variant={hours === b.value ? "default" : "outline"}
-                onClick={() => setHours(b.value)}
-              >
-                {b.label}
-              </Button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="h-72">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={trend.data ?? []}>
-                <defs>
-                  <linearGradient id="power" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#10b981" stopOpacity={0.35} />
-                    <stop offset="100%" stopColor="#10b981" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-border" />
-                <XAxis
-                  dataKey="ts"
-                  tickFormatter={(v: Date) =>
-                    fmtClock(v)
-                  }
-                  fontSize={12}
-                  stroke="currentColor"
-                  className="text-muted-foreground"
-                />
-                <YAxis fontSize={12} stroke="currentColor"
-                  className="text-muted-foreground" unit=" kW" width={80} />
-                <Tooltip
-                  labelFormatter={(v) => fmtTime(v as Date)}
-                  formatter={(value) => [`${fmt(Number(value))} kW`, t.meters.activePower]}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="powerKw"
-                  stroke="#10b981"
-                  strokeWidth={2}
-                  fill="url(#power)"
-                  connectNulls
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </CardContent>
-      </Card>
+      {lines.length > 0 && (
+        <Card>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <CardTitle>{d.powerTrend}</CardTitle>
+            <div className="flex flex-wrap gap-2">
+              {([[1, d.lastHour], [24, d.last24h], [168, d.last7d], [720, d.last30d]] as const).map(([value, label]) => (
+                <Button key={value} size="sm" variant={hours === value ? "default" : "outline"} onClick={() => setHours(value)}>
+                  {label}
+                </Button>
+              ))}
+            </div>
+          </CardHeader>
+          <CardContent>
+            <TimeChart
+              points={points}
+              lines={lines}
+              unit="kW"
+              from={trend.data?.from.getTime() ?? 0}
+              to={trend.data?.to.getTime() ?? HOUR}
+              stepMs={trend.data?.stepMs ?? 60_000}
+              waiting={trend.isPending || trend.isPlaceholderData}
+              fileName={`power-${hours}h`}
+            />
+            <p className="mt-2 text-xs text-muted-foreground">{d.signs}</p>
+          </CardContent>
+        </Card>
+      )}
 
       {(sites.data ?? []).length > 0 && (
         <Card>
@@ -134,11 +101,11 @@ export default function Dashboard() {
 
       <Card>
         <CardHeader>
-          <CardTitle>{t.dashboard.recentAlarms}</CardTitle>
+          <CardTitle>{d.recentAlarms}</CardTitle>
         </CardHeader>
         <CardContent>
           {(recent.data ?? []).length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted-foreground">{t.dashboard.noAlarms}</p>
+            <p className="py-6 text-center text-sm text-muted-foreground">{d.noAlarms}</p>
           ) : (
             <ul className="divide-y">
               {(recent.data ?? []).map((a) => (
@@ -157,5 +124,51 @@ export default function Dashboard() {
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+/** The power of each kind of device, which way it flows, and today's energy.
+ *  What there is not of any, is not shown. */
+function EnergyTiles({ now: { grid, pv, battery, used } }: { now: Overview }) {
+  const { t } = useI18n();
+  const d = t.dashboard;
+  const kw = (value: number | null) => (value === null ? "—" : fmt(Math.abs(value), 1));
+  const way = (value: number | null, out: string, back: string) => (value === null || Math.abs(value) < 0.05 ? null : value > 0 ? out : back);
+  const kwh = (label: string, value: number | null) => (value === null ? null : `${label} ${fmt(value, 1)} kWh`.trim());
+  const hint = (flow: string | null, ...today: Array<string | null>) => {
+    const sums = today.filter(Boolean).join(", ");
+    return [flow, sums && `${d.today}: ${sums}`].filter(Boolean).join(" · ") || undefined;
+  };
+  return (
+    <>
+      {grid && (
+        <StatCard
+          title={d.grid}
+          value={kw(grid.kw)}
+          unit="kW"
+          icon={UtilityPole}
+          hint={hint(way(grid.kw, d.fromGrid, d.toGrid), kwh(d.taken, grid.importKwh), kwh(d.given, grid.exportKwh))}
+        />
+      )}
+      {pv && <StatCard title={d.pv} value={kw(pv.kw)} unit="kW" icon={Sun} hint={hint(null, kwh(d.produced, pv.producedKwh))} />}
+      {battery && (
+        <StatCard
+          title={d.battery}
+          value={kw(battery.kw)}
+          unit="kW"
+          icon={BatteryCharging}
+          hint={hint(way(battery.kw, d.discharging, d.charging), kwh(d.charged, battery.chargedKwh), kwh(d.discharged, battery.dischargedKwh))}
+        />
+      )}
+      {used && (
+        <StatCard
+          title={d.used}
+          value={`${used.roughly && used.kw !== null ? "≈ " : ""}${kw(used.kw)}`}
+          unit="kW"
+          icon={Factory}
+          hint={hint(null, kwh(used.roughly ? "≈" : "", used.kwh))}
+        />
+      )}
+    </>
   );
 }

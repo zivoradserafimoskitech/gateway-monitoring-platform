@@ -107,6 +107,10 @@ export function fmtClock(d: Date | string | number): string {
   return new Date(d).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
 }
 
+/** A day of the year, and a month: for the marks of a time axis. */
+export const fmtDay = (d: Date | string | number): string => new Date(d).toLocaleDateString(locale(), { day: "2-digit", month: "2-digit" });
+export const fmtMonth = (d: Date | string | number): string => new Date(d).toLocaleDateString(locale(), { month: "2-digit", year: "numeric" });
+
 /** The one row of a table that holds nothing: says so, on as many lines as it
  *  takes. */
 export function EmptyRow({ columns, centred = false, children }: { columns: number; centred?: boolean; children: React.ReactNode }) {

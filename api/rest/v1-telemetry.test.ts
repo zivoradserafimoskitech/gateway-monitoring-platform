@@ -1,19 +1,11 @@
-// audit wave 4 (Task 4): tests for GET /api/v1/devices/:id/telemetry and the
-// NULL-scopes read-only flip. Everything external (API-key lookup, metadata
-// DB, telemetry store) is mocked — no real database is touched.
-//
-// Covered:
-//  - metric-key whitelist rejects (injection attempts, empty, >64 chars)
-//  - full UTC-aligned grid materialization (gap → null values + samples:0;
-//    a measured ZERO is preserved and never confused with "no data")
-//  - scope enforcement: NULL-scopes key → 403 on /telemetry and PUT ems-plan;
-//    read-only key → 403 on PUT ems-plan; control-without-ems:write → 403;
-//    role does not imply scope (admin role without ems:write → 403);
-//    telemetry:read key → 200; ems:write key → not 403 on the scope check
-//  - store-level whitelist defence in depth (MySQL + Timescale), column vs
-//    values_json extraction, non-empty-bucket mapping
+// What the REST API makes of a device's measurements, and who may read them: the
+// parameters that are refused, the shape of the answers, the scopes. Where the
+// numbers come from is replaced here; tests/rest-measurements.test.ts has the
+// real thing.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { MySqlDialect } from "drizzle-orm/mysql-core";
+import type { Energies } from "@contracts/energy-report";
+import type { Point } from "../telemetry/measured";
+import type { Reading } from "../telemetry/types";
 
 // ─── Shared mock state (hoisted so vi.mock factories can reach it) ──────────
 const state = vi.hoisted(() => ({
@@ -26,9 +18,10 @@ const state = vi.hoisted(() => ({
     expiresAt: Date | null;
   } | null,
   db: null as unknown,
-  deviceFound: true,
-  metricRows: [] as Array<{ bucketStartSec: number; values: Record<string, number | null>; samples: number }>,
-  metricCalls: [] as Array<{ meterId: number; from: Date; to: Date; bucketSec: number; keys: string[] }>,
+  points: [] as Point[],
+  energies: [] as Energies[],
+  newest: {} as Record<string, Reading>,
+  calls: [] as Array<{ meterId: number; keys: string[]; from: number; to: number; bucketSec: number }>,
 }));
 
 vi.mock("../queries/connection", () => ({ getDb: () => state.db }));
@@ -50,26 +43,23 @@ vi.mock("./rate-limit-store", () => ({
   }),
 }));
 
-vi.mock("../telemetry", () => ({
-  getTelemetryStore: () => ({
-    metricSeries: async (meterId: number, from: Date, to: Date, bucketSec: number, keys: string[]) => {
-      state.metricCalls.push({ meterId, from, to, bucketSec, keys });
-      return state.metricRows;
-    },
-    latest: async () => null,
-  }),
+vi.mock("../telemetry/measured", () => ({
+  seriesOf: async (meterId: number, keys: string[], from: number, to: number, bucketSec: number) => {
+    state.calls.push({ meterId, keys, from, to, bucketSec });
+    return state.points;
+  },
+  energyOf: async (devices: Array<{ id: number }>) => new Map(devices.map((d) => [d.id, state.energies])),
+  newestReadings: async (ids: number[]) => new Map(ids.map((id) => [id, state.newest])),
 }));
 
 // Imported AFTER the mocks are registered.
 import { restV1, endpointScope, requiredScope } from "./v1";
-import { MySqlTelemetryStore } from "../telemetry/mysql-store";
-import { TimescaleTelemetryStore } from "../telemetry/timescale-store";
 import { METRIC_KEY_RE } from "../telemetry/types";
 
 function deviceDb(found: boolean): unknown {
   // The only metadata query these routes run is the org-scoped device lookup,
   // for a plan with the device's profile next to it.
-  const where = () => ({ limit: async () => (found ? [{ id: 1, controllable: null }] : []) });
+  const where = () => ({ limit: async () => (found ? [{ id: 1, deviceType: "meter", controllable: null }] : []) });
   return { select: () => ({ from: () => ({ where, leftJoin: () => ({ where }) }) }) };
 }
 
@@ -95,20 +85,22 @@ interface TelemetryResponse {
   to: string;
   bucketMin: number;
   keys: string[];
-  buckets: Array<{ ts: string; values: Record<string, number | null>; samples: number }>;
+  buckets: Array<{ ts: string; values: Record<string, number | null>; samples: number; estimated?: boolean }>;
   error?: string;
 }
 
 const FROM = "2026-08-14T10:00:00.000Z";
 const TO = "2026-08-14T10:30:00.000Z";
-const T0 = Math.floor(Date.parse(FROM) / 1000); // 1755172800 area; aligned to 15 min
+const T0 = Date.parse(FROM);
 const Q = `from=${FROM}&to=${TO}&keys=activePowerKw,socPercent&bucketMin=15`;
 
 beforeEach(() => {
   state.apiKey = null;
   state.db = deviceDb(true);
-  state.metricRows = [];
-  state.metricCalls = [];
+  state.points = [];
+  state.energies = [];
+  state.newest = {};
+  state.calls = [];
 });
 
 describe("GET /devices/:id/telemetry — parameter validation", () => {
@@ -129,16 +121,11 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
       expect(b.values).toEqual({ activePowerKw: null, socPercent: null });
       expect(b.samples).toBe(0);
     }
-    // store saw bucketSec (not minutes) and the parsed key list
-    expect(state.metricCalls).toHaveLength(1);
-    expect(state.metricCalls[0].bucketSec).toBe(900);
-    expect(state.metricCalls[0].keys).toEqual(["activePowerKw", "socPercent"]);
+    expect(state.calls).toEqual([{ meterId: 1, keys: ["activePowerKw", "socPercent"], from: T0, to: T0 + 30 * 60_000, bucketSec: 900 }]);
   });
 
   it("grid materialization: data bucket keeps measured values, gap is null+samples:0, measured ZERO is not null", async () => {
-    state.metricRows = [
-      { bucketStartSec: T0, values: { activePowerKw: 0, socPercent: 42.5 }, samples: 3 },
-    ];
+    state.points = [{ start: T0, values: { activePowerKw: [0, -2, 2], socPercent: [42.5, null, null] }, samples: 3, estimated: false }];
     const res = await get(`/devices/1/telemetry?${Q}`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as TelemetryResponse;
@@ -152,6 +139,15 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
       values: { activePowerKw: null, socPercent: null },
       samples: 0,
     });
+  });
+
+  it("says so where a value stands for a longer time than asked for", async () => {
+    state.points = [{ start: T0, values: { activePowerKw: [5, 1, 9] }, samples: 1, estimated: true }];
+    const body = (await (await get(`/devices/1/telemetry?from=${FROM}&to=2026-08-14T10:02:00.000Z&keys=activePowerKw&bucketMin=1`)).json()) as TelemetryResponse;
+    expect(body.buckets).toEqual([
+      { ts: FROM, values: { activePowerKw: 5 }, samples: 1, estimated: true },
+      { ts: "2026-08-14T10:01:00.000Z", values: { activePowerKw: null }, samples: 0 },
+    ]);
   });
 
   it("grid is floored/ceiled to UTC bucket boundaries for unaligned from/to", async () => {
@@ -168,10 +164,10 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
     ]);
   });
 
-  it("bucketMin defaults to 15 and is passed to the store as seconds", async () => {
-    const res = await get(`/devices/1/telemetry?from=${FROM}&to=${TO}&keys=activePowerKw`);
+  it("takes a quarter of an hour when no bucket is asked for, and a key only once", async () => {
+    const res = await get(`/devices/1/telemetry?from=${FROM}&to=${TO}&keys=activePowerKw,%20activePowerKw`);
     expect(res.status).toBe(200);
-    expect(state.metricCalls[0].bucketSec).toBe(900);
+    expect(state.calls[0]).toMatchObject({ bucketSec: 900, keys: ["activePowerKw"] });
   });
 
   it("400 on whitelist violations: injection, semicolon, empty, 65 chars", async () => {
@@ -180,9 +176,9 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
       const res = await get(`/devices/1/telemetry?from=${FROM}&to=${TO}&keys=${encodeURIComponent(k)}&bucketMin=15`);
       expect(res.status, `key ${JSON.stringify(k)}`).toBe(400);
       const body = (await res.json()) as TelemetryResponse;
-      expect(body.error).toMatch(/invalid metric key|keys query param/);
+      expect(body.error).toMatch(/invalid metric key|keys must contain/);
     }
-    expect(state.metricCalls).toHaveLength(0); // store never reached
+    expect(state.calls).toHaveLength(0); // nothing was read
   });
 
   it("400 on >16 keys, missing keys, bad bucketMin, range >31d, from>=to, unparsable dates", async () => {
@@ -201,7 +197,7 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
       const res = await get(p);
       expect(res.status, p).toBe(400);
     }
-    expect(state.metricCalls).toHaveLength(0);
+    expect(state.calls).toHaveLength(0);
   });
 
   it("boundary values pass: 16 keys, bucketMin 1 and 1440", async () => {
@@ -214,7 +210,7 @@ describe("GET /devices/:id/telemetry — parameter validation", () => {
     state.db = deviceDb(false);
     const res = await get(`/devices/1/telemetry?${Q}`);
     expect(res.status).toBe(404);
-    expect(state.metricCalls).toHaveLength(0);
+    expect(state.calls).toHaveLength(0);
   });
 });
 
@@ -232,7 +228,7 @@ describe("scope enforcement (NULL = read-only flip, constraint #3)", () => {
     expect(res.status).toBe(403);
     const body = (await res.json()) as { error?: string };
     expect(body.error).toContain("telemetry:read");
-    expect(state.metricCalls).toHaveLength(0);
+    expect(state.calls).toHaveLength(0);
   });
 
   it("NULL-scopes legacy key → 403 on PUT ems-plan (control)", async () => {
@@ -294,93 +290,51 @@ describe("scope resolution helpers", () => {
   });
 });
 
-describe("store implementations — whitelist defence in depth", () => {
-  const badKeys = ['"; DROP TABLE telemetry;--', "a;b", "", "x".repeat(65)];
+it("names of metrics are names, and nothing else gets into a query", () => {
+  for (const ok of ["activePowerKw", "socPercent", "a", "K_1", "x".repeat(64)]) expect(METRIC_KEY_RE.test(ok), ok).toBe(true);
+  for (const bad of ['"; DROP TABLE telemetry;--', "a;b", "", "x".repeat(65), "1x", "with space", "with.dot"]) expect(METRIC_KEY_RE.test(bad), bad).toBe(false);
+});
 
-  it("METRIC_KEY_RE accepts sane keys and rejects injection", () => {
-    for (const ok of ["activePowerKw", "socPercent", "a", "K_1", "x".repeat(64)]) {
-      expect(METRIC_KEY_RE.test(ok), ok).toBe(true);
-    }
-    for (const bad of [...badKeys, "1x", "with space", "with.dot"]) {
-      expect(METRIC_KEY_RE.test(bad), bad).toBe(false);
-    }
+describe("GET /devices/:id/latest", () => {
+  beforeEach(() => keyWith(["read"]));
+  const latest = async () => (await get("/devices/1/latest")).json();
+
+  it("has the newest value of every metric, and from when it is", async () => {
+    state.newest = { activePowerKw: { at: T0 + 60_000, value: 12.5 }, energyImportKwh: { at: T0, value: 1000 } };
+    const ts = "2026-08-14T10:01:00.000Z";
+    const values = { activePowerKw: 12.5, energyImportKwh: 1000 };
+    expect(await latest()).toEqual({ deviceId: 1, ts, values, times: { activePowerKw: ts, energyImportKwh: FROM }, latest: { ts, values } });
   });
 
-  it("MySQL store rejects bad keys BEFORE touching the db", async () => {
-    const execute = vi.fn();
-    state.db = { execute };
-    const store = new MySqlTelemetryStore();
-    for (const k of badKeys) {
-      await expect(store.metricSeries(1, new Date(FROM), new Date(TO), 900, [k])).rejects.toThrow(/invalid metric key/);
-    }
-    await expect(store.metricSeries(1, new Date(FROM), new Date(TO), 0, ["ok"])).rejects.toThrow(/bucketSec/);
-    expect(execute).not.toHaveBeenCalled();
+  it("is empty for a device that has said nothing yet", async () => {
+    expect(await latest()).toEqual({ deviceId: 1, ts: null, values: {}, times: {}, latest: null });
   });
+});
 
-  it("MySQL store: column keys use real columns, others json_extract; only returned buckets are mapped", async () => {
-    const dialect = new MySqlDialect();
-    let capturedSql = "";
-    let capturedParams: unknown[] = [];
-    state.db = {
-      execute: async (q: unknown) => {
-        const rendered = dialect.sqlToQuery(q as never);
-        capturedSql = rendered.sql;
-        capturedParams = rendered.params;
-        return [[{ b: 19473952, samples: 3, activePowerKw: 1.5, socPercent: "42.5", voltageL1: null }]];
-      },
-    };
-    const store = new MySqlTelemetryStore();
-    const rows = await store.metricSeries(1, new Date(FROM), new Date(TO), 900, ["activePowerKw", "socPercent", "voltageL1"]);
-    expect(capturedSql).toContain("avg(active_power_kw)");
-    expect(capturedSql).toContain("avg(voltage_l1)");
-    expect(capturedSql).toContain("json_extract(values_json, ?)");
-    expect(capturedParams).toContain('$."socPercent"');
-    expect(capturedSql).not.toContain("DROP");
-    expect(rows).toEqual([
-      {
-        bucketStartSec: 19473952 * 900,
-        values: { activePowerKw: 1.5, socPercent: 42.5, voltageL1: null }, // string decimals → numbers; SQL NULL → null
-        samples: 3,
-      },
+describe("GET /devices/:id/energy", () => {
+  beforeEach(() => keyWith(["read"]));
+  const energy = async (query = `from=${FROM}&to=2026-08-14T12:00:00.000Z`) => get(`/devices/1/energy?${query}`);
+
+  it("has every flow, the average power, and how well they are known", async () => {
+    const measured = (kwh: number) => ({ kwh, quality: "measured", restart: false }) as const;
+    state.energies = [{ importKwh: measured(1.23456), exportKwh: { kwh: 0, quality: "estimated", restart: false } }, { importKwh: { kwh: null, quality: "missing", restart: false } }];
+    state.points = [{ start: T0, values: { activePowerKw: [-4.56789, null, null] }, samples: 60, estimated: false }];
+    const body = (await (await energy()).json()) as { bucketMin: number; buckets: unknown[] };
+    const none = { importKwh: null, exportKwh: null, producedKwh: null, chargedKwh: null, dischargedKwh: null };
+    expect(body).toMatchObject({ deviceId: 1, from: FROM, bucketMin: 60 });
+    expect(body.buckets).toEqual([
+      { ts: FROM, ...none, importKwh: 1.235, exportKwh: 0, avgPowerKw: -4.568, quality: "estimated" },
+      { ts: "2026-08-14T11:00:00.000Z", ...none, avgPowerKw: null, quality: "missing" },
     ]);
   });
 
-  it("Timescale store rejects bad keys BEFORE touching the pool", async () => {
-    const store = new TimescaleTelemetryStore("postgres://localhost:1/x");
-    const query = vi.fn();
-    (store as unknown as { pool: { query: unknown } }).pool = { query };
-    for (const k of badKeys) {
-      await expect(store.metricSeries(1, new Date(FROM), new Date(TO), 900, [k])).rejects.toThrow(/invalid metric key/);
-    }
-    await expect(store.metricSeries(1, new Date(FROM), new Date(TO), -5, ["ok"])).rejects.toThrow(/bucketSec/);
-    expect(query).not.toHaveBeenCalled();
+  it("is not given for less than a quarter of an hour", async () => {
+    expect((await energy(`from=${FROM}&to=${TO}&bucketMin=14`)).status).toBe(400);
+    expect((await energy(`from=${FROM}&to=${TO}&bucketMin=15`)).status).toBe(200);
   });
 
-  it("Timescale store: column keys use real columns, others values_json->>; rows map to MetricSeriesBucket", async () => {
-    const store = new TimescaleTelemetryStore("postgres://localhost:1/x");
-    let capturedSql = "";
-    const query = vi.fn(async (text: string) => {
-      capturedSql = text;
-      return { rows: [{ b: "19473952", samples: 2, activePowerKw: 0, socPercent: 42 }] };
-    });
-    (store as unknown as { pool: { query: unknown } }).pool = { query };
-    const rows = await store.metricSeries(1, new Date(FROM), new Date(TO), 900, ["activePowerKw", "socPercent"]);
-    expect(capturedSql).toContain("avg(active_power_kw)");
-    expect(capturedSql).toContain("(values_json->>'socPercent')::double precision");
-    expect(capturedSql).not.toContain("DROP");
-    expect(rows).toEqual([{ bucketStartSec: 19473952 * 900, values: { activePowerKw: 0, socPercent: 42 }, samples: 2 }]);
-  });
-
-  it("both stores return [] for an empty key list without querying", async () => {
-    const execute = vi.fn();
-    state.db = { execute };
-    const my = new MySqlTelemetryStore();
-    expect(await my.metricSeries(1, new Date(FROM), new Date(TO), 900, [])).toEqual([]);
-    expect(execute).not.toHaveBeenCalled();
-    const ts = new TimescaleTelemetryStore("postgres://localhost:1/x");
-    const query = vi.fn();
-    (ts as unknown as { pool: { query: unknown } }).pool = { query };
-    expect(await ts.metricSeries(1, new Date(FROM), new Date(TO), 900, [])).toEqual([]);
-    expect(query).not.toHaveBeenCalled();
+  it("nor for a device of somebody else", async () => {
+    state.db = deviceDb(false);
+    expect((await energy()).status).toBe(404);
   });
 });

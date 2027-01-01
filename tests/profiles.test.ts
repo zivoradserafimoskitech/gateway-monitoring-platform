@@ -45,7 +45,7 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
     (await db.select().from(deviceProfiles).where(eq(deviceProfiles.model, model)))[0];
 
   beforeAll(async () => {
-    process.env.TELEMETRY_WAL_DIR = "";
+    process.env.TELEMETRY_WAL_DIR = "off";
     ({ drop } = await createTestDatabase("profiles"));
     db = (await import("../api/queries/connection")).getDb();
     execute = await import("../api/control/execute");

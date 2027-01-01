@@ -7,7 +7,7 @@ import mqtt from "mqtt";
 import { getDb } from "../api/queries/connection";
 import { gateways, meters } from "../db/schema";
 import { eq, inArray } from "drizzle-orm";
-import { getTelemetryStore } from "../api/telemetry";
+import { valuesOf } from "./lib/latest";
 
 const GW_UID = "gw-mqtt-pv";
 const url = process.env.MQTT_URL ?? "mqtt://localhost:1883";
@@ -85,18 +85,15 @@ async function main() {
   check("unknown model falls back to PEM3000", !!unk && unk.model === "PEM3000" && unk.deviceType === "meter",
     unk && { model: unk.model, deviceType: unk.deviceType });
 
-  const store = getTelemetryStore();
   if (inv) {
-    const latest = await store.latest(inv.id);
-    const v = latest?.values ?? {};
+    const v = await valuesOf(inv.id);
     check("inverter open keys persisted",
       v.dcPowerKw === 42.3 && v.energyTotalKwh === 15234.2 && v.energyTodayKwh === 210.5 &&
       v.internalTempC === 41.2 && v.activePowerKw === 38.7, v);
     check("rogue key dropped", !("rogueKey" in v), Object.keys(v));
   }
   if (bessM) {
-    const latest = await store.latest(bessM.id);
-    const v = latest?.values ?? {};
+    const v = await valuesOf(bessM.id);
     check("bess open keys persisted + W→kW conversion",
       v.socPercent === 87.5 && v.batteryPowerKw === 2.6 && v.chargeEnergyTotalKwh === 987.6 &&
       v.dischargeEnergyTotalKwh === 654.3 && v.batteryVoltageV === 52.1, v);

@@ -36,7 +36,7 @@ vi.mock("./rate-limit-store", () => ({
     limit: 120,
   }),
 }));
-vi.mock("../telemetry", () => ({ getTelemetryStore: () => ({ latest: async () => null }) }));
+vi.mock("../telemetry/measured", () => ({}));
 
 import { restV1 } from "./v1";
 

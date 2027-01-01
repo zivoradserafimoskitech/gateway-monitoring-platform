@@ -32,6 +32,9 @@ export const sites = mysqlTable(
     timezone: varchar("timezone", { length: 64 }).notNull().default("UTC"),
     // v8/D2: owning org.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
+    // The meter at the grid connection. What it counts is what the site takes
+    // and gives; the other meters of the site are behind it.
+    gridMeterId: bigint("grid_meter_id", { mode: "number", unsigned: true }),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("sites_org_idx").on(t.orgId)],
@@ -86,6 +89,9 @@ export const meters = mysqlTable(
     // "direct-tcp-N" gateway (site_id null), so they carry the site themselves.
     // Effective site = coalesce(meters.site_id, gateways.site_id).
     siteId: bigint("site_id", { mode: "number", unsigned: true }),
+    // The device that this one is a part of, like a string of a battery whose
+    // stack is here as well. Sums of a site count the whole, not its parts.
+    partOfId: bigint("part_of_id", { mode: "number", unsigned: true }),
     name: varchar("name", { length: 255 }).notNull(),
     model: varchar("model", { length: 128 }).notNull(),
     // §9.4 emergency stop: while set, EVERY write to this device is refused —
@@ -158,11 +164,56 @@ export const telemetry = mysqlTable(
 export type Telemetry = typeof telemetry.$inferSelect;
 export type InsertTelemetry = typeof telemetry.$inferInsert;
 
-// ─── v7/C5: hourly downsampled telemetry ─────────────────────────────────────
-// Raw rows are purged after TELEMETRY_RAW_DAYS; reports for older days read
-// these hourly aggregates. Energy is stored BOTH as intra-hour non-negative
-// delta sum (counter-reset safe) and as first/last counter values so the
-// report query can add the inter-hour deltas via lag().
+// ─── What is kept of the samples ─────────────────────────────────────────────
+// A quarter of an hour of one device in one row, for good: samples are deleted
+// after TELEMETRY_RAW_DAYS. See api/telemetry/summary.ts for what is in it.
+export const telemetrySummaries = mysqlTable(
+  "telemetry_summaries",
+  {
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
+    startAt: timestamp("start_at").notNull(),
+    counters: json("counters").notNull(),
+    stats: json("stats").notNull(),
+    /** 60 for hours that were summarised before there were quarters. */
+    minutes: smallint("minutes").notNull().default(15),
+    // Last: an upsert compares with it before it changes it.
+    samples: int("samples").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.meterId, t.startAt] })],
+);
+
+/** Quarters that got samples after they may have been summarised. */
+export const telemetryLate = mysqlTable(
+  "telemetry_late",
+  {
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
+    startAt: timestamp("start_at").notNull(),
+    /** How often: a note that came again in the meantime is not done yet. */
+    times: int("times").notNull().default(1),
+  },
+  (t) => [primaryKey({ columns: [t.meterId, t.startAt] })],
+);
+
+/** How far the samples are summarised: one row. */
+export const telemetryProgress = mysqlTable("telemetry_progress", {
+  id: tinyint("id").primaryKey().default(1),
+  /** Null once everything there is has been summarised, however old. */
+  doneFrom: timestamp("done_from"),
+  doneTo: timestamp("done_to").notNull(),
+});
+
+/** What each device reported last, metric by metric: one that sends its
+ *  registers in several messages has them all here, and in no single sample. */
+export const deviceValues = mysqlTable("device_values", {
+  meterId: bigint("meter_id", { mode: "number", unsigned: true }).primaryKey(),
+  /** { metric: [value, epoch ms] } */
+  readings: json("readings").notNull(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+});
+
+// Hours as they were summarised until there were telemetry_summaries, into
+// which migration 0048 copied them. Nothing reads or writes this any more; it
+// is kept for a return to the version before.
 export const telemetryHourly = mysqlTable(
   "telemetry_hourly",
   {
@@ -1024,11 +1075,19 @@ export const reportSchedules = mysqlTable(
     recipients: json("recipients").notNull(), // string[] of email addresses
     hourLocal: int("hour_local").notNull(), // 0..23, delivery hour in the site timezone
     enabled: boolean("enabled").notNull().default(true),
+    /** The last attempt to send one by schedule. */
     lastRunAt: timestamp("last_run_at"),
     createdBy: bigint("created_by", { mode: "number", unsigned: true }),
     // v8/D2: owning org.
     orgId: bigint("org_id", { mode: "number", unsigned: true }),
     createdAt: timestamp("created_at").notNull().defaultNow(),
+    /** The first day, "2026-12-27", that it has not reported on. */
+    reportedUntil: varchar("reported_until", { length: 10 }),
+    /** Why the last attempt failed; null when it did not. */
+    lastError: varchar("last_error", { length: 500 }),
+    /** For all sites, which have none of their own. */
+    timezone: varchar("timezone", { length: 64 }),
+    language: varchar("language", { length: 5 }).$type<Language>().notNull().default("en"),
   },
   (t) => [index("report_sched_site_idx").on(t.siteId), index("report_sched_org_idx").on(t.orgId)],
 );

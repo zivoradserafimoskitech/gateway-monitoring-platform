@@ -40,6 +40,9 @@ function texts(n: ts.Expression): string[] {
   return ["{}"];
 }
 
+/** const bad = (message: string) => new TRPCError({ …, message }); */
+const HELPER = new RegExp(`const (\\w+) = \\(message: string\\) => new (?:${[...FOR_PEOPLE].join("|")})\\(`, "g");
+
 /** Said in the language of the reader wherever it is used: sentence("…", …). */
 const PHRASES = new Set(["sentence", "line"]);
 
@@ -47,6 +50,7 @@ function thrown(): Array<{ at: string; text: string }> {
   const found: Array<{ at: string; text: string }> = [];
   for (const { file, text } of sources) {
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    const helpers = new Set([...text.matchAll(HELPER)].map((m) => m[1]));
     const add = (n: ts.Node, message: ts.Expression | undefined): void => {
       if (!message) return;
       const at = `${file}:${source.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
@@ -62,7 +66,7 @@ function thrown(): Array<{ at: string; text: string }> {
             : arg,
         );
       }
-      if (ts.isCallExpression(n) && PHRASES.has(n.expression.getText())) add(n, n.arguments[0]);
+      if (ts.isCallExpression(n) && (PHRASES.has(n.expression.getText()) || helpers.has(n.expression.getText()))) add(n, n.arguments[0]);
       // The rules for an input: z.string().regex(…, "what is wrong with it").
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && /^(refine|regex)$/.test(n.expression.name.text)) {
         add(n, n.arguments[1]);
@@ -93,6 +97,8 @@ const alarmsSay: Record<string, string> = {
   [gatewayOfflineText("Хала", "8671", 1)]: "Гејтвејот Хала (8671) престана да праќа податоци, а со него и неговиот уред",
   [gatewayOfflineText("Хала", "8671", 3)]: "Гејтвејот Хала (8671) престана да праќа податоци, а со него и неговите 3 уреди",
   "Planned work: Changing the transformer": "Планирана работа: Changing the transformer",
+  "Platform: measurements cannot be written to their database, and are kept in files until they can":
+    "Платформа: мерењата не можат да се запишат во својата база и се чуваат во датотеки додека не биде можно",
 };
 
 /** Is this what one of the texts above was made from? */
@@ -152,6 +158,9 @@ describe("messages of the server in Macedonian", () => {
     ).toBe('Ова сè уште не може да се избрише: ограничувањето на приклучокот на „Хала 1“ се мери со „Влез“; "BESS" е во итно запирање. Прво промени го или исклучи го тоа.');
     expect(serverMessage("activePowerSetpointKw = 5: register 40 = 5000, verified by read-back", "mk")).toBe(
       "activePowerSetpointKw = 5: регистар 40 = 5000, потврдено со читање назад",
+    );
+    expect(serverMessage("The report was made, but not sent: the mail server did not take it: 550 No such user", "mk")).toBe(
+      "Извештајот е изработен, но не е испратен: серверот за пошта не го прими: 550 No such user",
     );
     // The input it is about, and what the check of inputs says by itself.
     const input = z.object({ host: z.string().refine(() => false, "Unknown time zone"), name: z.string().min(1), to: z.array(z.string().email()) });

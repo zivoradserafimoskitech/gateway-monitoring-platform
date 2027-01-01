@@ -32,6 +32,17 @@
     --sidebar-accent-foreground: 240 5.9% 10%;
     --sidebar-border: 220 13% 91%;
     --sidebar-ring: 217.2 91.2% 59.8%;
+
+    /* Lines of a chart, in this order: chosen so that neighbours can be told
+       apart also by people who see colours differently. */
+    --line-1: #257de0;
+    --line-2: #f47230;
+    --line-3: #00b894;
+    --line-4: #f2a600;
+    --line-5: #ee7fac;
+    --line-6: #008a17;
+    --line-7: #6a4ce2;
+    --line-8: #ec4647;
   }
 
   .dark {
@@ -62,6 +73,15 @@
     --sidebar-accent-foreground: 240 4.8% 95.9%;
     --sidebar-border: 240 3.7% 15.9%;
     --sidebar-ring: 217.2 91.2% 59.8%;
+
+    --line-1: #338ced;
+    --line-2: #e76624;
+    --line-3: #00a888;
+    --line-4: #d28e05;
+    --line-5: #e24d8b;
+    --line-6: #0aac23;
+    --line-7: #9887ef;
+    --line-8: #eb6263;
   }
 }
 

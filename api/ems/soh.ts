@@ -10,6 +10,7 @@
 // Everything in this file is pure and works from ordinary telemetry — SoC
 // percentage and battery power — because that is all these devices report. No
 // special instrumentation, no manufacturer API.
+import type { Bucket } from "../telemetry/types";
 
 /** One telemetry sample: the two fields every BESS profile carries. */
 export interface SocSample {
@@ -227,7 +228,7 @@ export interface ReadRange {
  * past it; `graceMs` holds the boundary back further still, for telemetry
  * that reaches the store a little after its own timestamp.
  *
- * Nothing older than `oldestMs` — the raw-retention cutoff — is read. A new
+ * Nothing older than `oldestMs`, the oldest sample there is, is read. A new
  * battery starts there, and one whose cursor has fallen behind it skips to it
  * rather than paging through months of history that has already been purged.
  */
@@ -248,29 +249,13 @@ export function sohReadRange(
   return { firstBucketMs: first, lastBucketMs: Math.min(lastClosed, first + (maxBuckets - 1) * B) };
 }
 
-/**
- * The store's buckets as samples, limited to the range that was asked for.
- *
- * The store's time range is inclusive at both ends, so the tracker asks up to
- * the START of the bucket after its last one and drops anything that lands in
- * it here. A bucket is read whole or left for the next sweep, never half, and
- * that holds whatever precision the store keeps its timestamps at.
- */
-export function samplesFromBuckets(
-  buckets: ReadonlyArray<{ bucketStartSec: number; values: Record<string, number | null> }>,
-  range: ReadRange,
-): SocSample[] {
-  const reading = (v: number | null | undefined): number | null => (v != null && Number.isFinite(v) ? v : null);
-  return buckets
-    .map((b) => ({ ms: b.bucketStartSec * 1000, values: b.values }))
-    .filter((b) => b.ms >= range.firstBucketMs && b.ms <= range.lastBucketMs)
-    .sort((a, b) => a.ms - b.ms)
-    .map((b) => ({
-      ts: new Date(b.ms),
-      socPercent: reading(b.values.socPercent),
-      batteryPowerKw: reading(b.values.batteryPowerKw),
-    }));
-}
+/** The averages of the store's buckets, as samples. */
+export const samplesFromBuckets = (buckets: Bucket[]): SocSample[] =>
+  buckets.map(({ start, values }) => ({
+    ts: new Date(start),
+    socPercent: values.socPercent?.[0] ?? null,
+    batteryPowerKw: values.batteryPowerKw?.[0] ?? null,
+  }));
 
 /**
  * Where the cursor goes when a read came back empty, or null to stay put.

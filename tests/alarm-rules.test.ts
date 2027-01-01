@@ -2,7 +2,7 @@
 // over — with measurements balanced over two replicas, as in production.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { asc, eq } from "drizzle-orm";
-import { alarmBreachState, alarmNotifications, alarmRules, alarms, maintenanceWindows, meters, telemetry } from "@db/schema";
+import { alarmBreachState, alarmNotifications, alarmRules, alarms, deviceValues, maintenanceWindows, meters, telemetry } from "@db/schema";
 import type { InsertAlarmRule, Meter } from "@db/schema";
 import { createTestDatabase, MYSQL_TEST_URL } from "./helpers/database";
 import { addGateway, addMeter, addSite, loadMeter } from "./helpers/plant";
@@ -39,7 +39,7 @@ describe.skipIf(!MYSQL_TEST_URL)("alarm rules", () => {
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(T0);
-    for (const table of [alarms, alarmRules, alarmBreachState, alarmNotifications, maintenanceWindows, telemetry]) await db.delete(table);
+    for (const table of [alarms, alarmRules, alarmBreachState, alarmNotifications, maintenanceWindows, telemetry, deviceValues]) await db.delete(table);
     forgetMaintenance();
     watch = new RuleWatch();
   });
@@ -222,7 +222,7 @@ describe.skipIf(!MYSQL_TEST_URL)("alarm rules", () => {
   describe("about a value that does not change", () => {
     /** As the writer would have stored it, too. */
     const report = async (value: number, on = watch) => {
-      await db.insert(telemetry).values({ meterId: meter.id, metric: "voltageL1", value, ts: new Date() } as never);
+      await store.writeBatch([{ meterId: meter.id, ts: new Date(), values: { voltageL1: value } }]);
       await sample(value, on);
     };
 

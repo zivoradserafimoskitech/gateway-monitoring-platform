@@ -14,6 +14,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
 import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
+import { latestOf, valuesOf } from "./lib/latest";
 import { startPollerService, getPollerStatus } from "../api/poller/service";
 import { ruleWatch } from "../api/alarms/rules";
 import { startSimulator, type SimProfile } from "./device-simulator";
@@ -75,7 +76,6 @@ async function main() {
   startPollerService();
   await sleep(25_000); // stagger (≤5s) + first polls + a couple of 5s cycles
 
-  const store = getTelemetryStore();
   const inverterRows = devRows.filter((r) => r.deviceType === "inverter");
   const bessRows = devRows.filter((r) => r.deviceType === "bess");
 
@@ -86,13 +86,12 @@ async function main() {
   let withData = 0;
   const keyIssues: string[] = [];
   for (const row of devRows) {
-    const latest = await store.latest(row.id);
-    if (!latest || Object.keys(latest.values).length === 0) {
+    const v = await valuesOf(row.id);
+    if (Object.keys(v).length === 0) {
       keyIssues.push(`${row.name}: no values`);
       continue;
     }
     withData++;
-    const v = latest.values;
     const mapKeys = new Set((profileMeta.get(row.model)?.registerMap ?? []).map((r) => r.key));
     const decoded = Object.keys(v).length;
     if (decoded < 3) keyIssues.push(`${row.name}: only ${decoded} keys decoded`);
@@ -115,8 +114,7 @@ async function main() {
   // wordSwap spot check: SolarEdge row must decode float CDAB correctly
   const se = devRows.find((r) => r.model === "solaredge-sunspec");
   if (se) {
-    const latest = await store.latest(se.id);
-    const hz = latest?.values.frequencyHz;
+    const hz = (await valuesOf(se.id)).frequencyHz;
     record(
       "C5 wordSwap decode (SolarEdge float CDAB)",
       hz !== undefined && hz > 45 && hz < 55,
@@ -162,9 +160,9 @@ async function main() {
 
   // ── C7: fleet query latency ────────────────────────────────────────────────
   const t0 = performance.now();
-  const all = await store.latestAll();
+  const all = await latestOf();
   const ms = Math.round(performance.now() - t0);
-  record("C7 latestAll latency", ms < 2000, `${ms} ms over ${all.size} devices`);
+  record("C7 latest values of the fleet", ms < 2000, `${ms} ms over ${all.size} devices`);
 
   const pollerStatus = getPollerStatus();
   console.log("poller:", JSON.stringify(pollerStatus.devices.map((d) => ({ name: d.name, polls: d.polls, failures: d.failures, err: d.lastError }))));
@@ -190,7 +188,7 @@ async function main() {
 
   console.log(ok ? `\nALL ${results.length} CHECKS PASSED` : `\n${results.length - passed} CHECK(S) FAILED`);
   await sim.stop();
-  await store.close();
+  await getTelemetryStore().close();
   process.exit(ok ? 0 : 1);
 }
 

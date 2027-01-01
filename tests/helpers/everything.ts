@@ -14,6 +14,8 @@ const REFERS_TO: Record<string, keyof Refs> = {
   source_meter_id: "meter",
   bess_meter_id: "meter",
   pcc_meter_id: "meter",
+  grid_meter_id: "meter",
+  part_of_id: "meter",
   gateway_id: "gateway",
   site_id: "site",
   org_id: "org",

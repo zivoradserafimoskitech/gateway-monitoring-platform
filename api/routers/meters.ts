@@ -1,7 +1,7 @@
 import { z } from "zod";
 import net from "node:net";
 import { TRPCError } from "@trpc/server";
-import { eq, desc, sql } from "drizzle-orm";
+import { and, eq, desc, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { authed, createRouter, engineer } from "../middleware";
 import { getDb } from "../queries/connection";
@@ -9,7 +9,7 @@ import { isDuplicateKey } from "../queries/errors";
 import { meters, gateways, sites } from "@db/schema";
 import type { DeviceProfile, Meter } from "@db/schema";
 import { DEFAULT_METER_PHASES } from "@contracts/modbus";
-import { DEVICE_TYPES, PRIMARY_POWER_KEY } from "@contracts/devices";
+import { DEVICE_TYPES } from "@contracts/devices";
 import type { DeviceType } from "@contracts/devices";
 import { modelName } from "@contracts/profiles";
 import { controllableForModel } from "../control/execute";
@@ -18,6 +18,8 @@ import { limitChannel, powerChannel } from "../ems/power";
 import { forgetState } from "../ems/state";
 import { deviceAddress, DeviceHostError, devicesAt } from "../lib/device-host";
 import { getTelemetryStore } from "../telemetry";
+import { newestReadings, seriesOf } from "../telemetry/measured";
+import { METRIC_KEY_RE } from "../telemetry/types";
 import { clearMeterCache } from "../mqtt/handlers";
 import { atDirectPlace, type Place } from "../poller/direct-gateway";
 import { testDevice } from "../poller/test-connection";
@@ -84,6 +86,22 @@ async function assertAddressFree(user: Caller | null, orgId: number | null, at: 
   if (!isSuper(user) && others.some((d) => d.orgId !== orgId)) throw portTaken();
 }
 
+/** A device can be a part of another one that stands on its own, like a string
+ *  of a battery. */
+async function assertPartOf(user: Caller | null, wholeId: number | null | undefined, orgId: number | null, self?: number): Promise<void> {
+  if (wholeId == null) return;
+  const db = getDb();
+  const [whole] = await db.select().from(meters).where(eq(meters.id, wholeId)).limit(1);
+  assertOrgWrite(user, whole?.orgId, "Device");
+  const [part] = self === undefined ? [] : await db.select({ id: meters.id }).from(meters).where(eq(meters.partOfId, self)).limit(1);
+  if (whole.orgId !== orgId || whole.id === self || whole.partOfId !== null || part) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "A device can only be a part of another one that is not a part itself" });
+  }
+}
+
+/** Steps of a trend. From a quarter of an hour on, they are made of quarters. */
+const STEPS_SEC = [10, 30, 60, 300, 900, 3600, 21_600, 86_400];
+
 const addressTaken = () => new TRPCError({ code: "CONFLICT", message: "This gateway already has a device with that Modbus address" });
 
 export const metersRouter = createRouter({
@@ -131,6 +149,7 @@ export const metersRouter = createRouter({
       z.object({
         gatewayId: z.number().optional(), // omitted for direct-TCP devices
         siteId: z.number().optional().nullable(), // v6/R7: plant binding for direct-TCP devices
+        partOfId: z.number().nullable().optional(),
         name: z.string().min(1).max(255),
         model: z.string().min(1).max(128),
         deviceType: z.enum(DEVICE_TYPES).optional(), // that of the profile
@@ -154,6 +173,7 @@ export const metersRouter = createRouter({
             ...place,
             orgId,
             siteId: input.siteId ?? null,
+            partOfId: input.partOfId ?? null,
             name: input.name,
             model: input.model,
             deviceType: input.deviceType ?? kind.deviceType,
@@ -171,6 +191,7 @@ export const metersRouter = createRouter({
       // reached over the network, and of its gateway otherwise.
       if (host !== undefined) {
         const orgId = await orgForNew(ctx.user, { siteId: input.siteId });
+        await assertPartOf(ctx.user, input.partOfId, orgId);
         const profile = await profileFor(input.model, orgId);
         await assertAddressFree(ctx.user, orgId, { host, port, unitId });
         const device = await atDirectPlace(orgId, (place) => add(orgId, place, profile));
@@ -190,6 +211,7 @@ export const metersRouter = createRouter({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Choose a gateway, or give the network address of the device" });
       }
       await assertSiteOf(ctx.user, input.siteId, gw.orgId);
+      await assertPartOf(ctx.user, input.partOfId, gw.orgId);
       try {
         return await add(gw.orgId, { gatewayId: gw.id, modbusAddress: input.modbusAddress }, await profileFor(input.model, gw.orgId));
       } catch (err) {
@@ -240,6 +262,7 @@ export const metersRouter = createRouter({
         deviceType: z.enum(DEVICE_TYPES).optional(),
         brand: z.string().max(64).nullable().optional(),
         siteId: z.number().nullable().optional(), // v6/R7
+        partOfId: z.number().nullable().optional(),
         modbusAddress: z.number().int().min(1).max(247).optional(),
         channel: z.number().int().min(1).max(2).optional(),
         host: HOST.optional(),
@@ -255,6 +278,7 @@ export const metersRouter = createRouter({
       const [meter] = await db.select().from(meters).where(eq(meters.id, id)).limit(1);
       assertOrgWrite(ctx.user, meter?.orgId, "Device");
       await assertSiteOf(ctx.user, patch.siteId, meter.orgId);
+      await assertPartOf(ctx.user, patch.partOfId, meter.orgId, id);
 
       const next: Partial<Meter> = { ...patch };
       const anotherModel = model !== undefined && model !== meter.model;
@@ -299,6 +323,8 @@ export const metersRouter = createRouter({
           if (!powerChannel(map)) await forgetState(id, "power");
           if (!limitChannel(map)) await forgetState(id, "limit");
         }
+        // What was read until now is not what the device there says.
+        if (anotherModel || moved) await getTelemetryStore().forgetNewest([id]);
         clearMeterCache();
       };
       if (moved || anotherModel) {
@@ -321,56 +347,48 @@ export const metersRouter = createRouter({
     return { ok: true };
   }),
 
-  latest: authed.input(z.object({ meterId: z.number() })).query(async ({ input, ctx }) => {
-    assertOrgRead(ctx.user, await meterOrg(input.meterId), "Device"); // v8/D2
-    const row = await getTelemetryStore().latest(input.meterId);
-    if (!row) return null;
-    // Shape-compatible with the old telemetry table row the frontend expects,
-    // plus the full open values map for device-specific rendering.
-    return {
-      meterId: row.meterId,
-      ts: row.ts,
-      values: row.values,
-      voltageL1: row.values.voltageL1 ?? null,
-      voltageL2: row.values.voltageL2 ?? null,
-      voltageL3: row.values.voltageL3 ?? null,
-      currentL1: row.values.currentL1 ?? null,
-      currentL2: row.values.currentL2 ?? null,
-      currentL3: row.values.currentL3 ?? null,
-      activePowerKw: row.values.activePowerKw ?? null,
-      reactivePowerKvar: row.values.reactivePowerKvar ?? null,
-      apparentPowerKva: row.values.apparentPowerKva ?? null,
-      powerFactor: row.values.powerFactor ?? null,
-      frequencyHz: row.values.frequencyHz ?? null,
-      energyImportKwh: row.values.energyImportKwh ?? null,
-      energyExportKwh: row.values.energyExportKwh ?? null,
-      demandKw: row.values.demandKw ?? null,
-    };
+  /** What these devices reported last. Those that are not there, or not of
+   *  one's own organisation, are left out. */
+  readings: authed.input(z.object({ meterIds: z.array(z.number()).max(500) })).query(async ({ input, ctx }) => {
+    if (input.meterIds.length === 0) return [];
+    const own = await getDb()
+      .select({ id: meters.id })
+      .from(meters)
+      .where(and(inArray(meters.id, input.meterIds), orgWhere(ctx.user, meters.orgId)));
+    const readings = await newestReadings(own.map((m) => m.id));
+    return own.map(({ id }) => {
+      const all = Object.entries(readings.get(id) ?? {});
+      return {
+        meterId: id,
+        /** Of the newest of them. */
+        ts: all.length === 0 ? null : new Date(Math.max(...all.map(([, r]) => r.at))),
+        values: Object.fromEntries(all.map(([key, r]) => [key, r.value])),
+        /** When each was taken, epoch ms. */
+        times: Object.fromEntries(all.map(([key, r]) => [key, r.at])),
+      };
+    });
   }),
 
-  history: authed
+  /** The course of some metrics: averages, with the lowest and the highest. */
+  series: authed
     .input(
-      z.object({
-        meterId: z.number(),
-        from: z.date(),
-        to: z.date(),
-        buckets: z.number().int().min(10).max(500).default(120),
-      }),
+      z
+        .object({
+          meterId: z.number(),
+          keys: z.array(z.string().regex(METRIC_KEY_RE)).min(1).max(8),
+          from: z.date(),
+          to: z.date(),
+          /** About how many steps. */
+          steps: z.number().int().min(10).max(2000).default(300),
+        })
+        .refine((v) => v.from < v.to, "The end must be after the beginning"),
     )
     .query(async ({ input, ctx }) => {
       assertOrgRead(ctx.user, await meterOrg(input.meterId), "Device"); // v8/D2
-      const spanSec = Math.max(60, Math.floor((input.to.getTime() - input.from.getTime()) / 1000));
-      const bucketSec = Math.max(10, Math.floor(spanSec / input.buckets));
-      // #20: chart series follows the device's PRIMARY_POWER_KEY contract
-      // (BESS → batteryPowerKw), not a hardcoded activePowerKw.
-      const db = getDb();
-      const m = await db
-        .select({ deviceType: meters.deviceType })
-        .from(meters)
-        .where(eq(meters.id, input.meterId))
-        .limit(1);
-      const dt = (m[0]?.deviceType ?? "meter") as DeviceType;
-      const powerKey = PRIMARY_POWER_KEY[dt] ?? "activePowerKw";
-      return getTelemetryStore().history(input.meterId, input.from, input.to, bucketSec, powerKey);
+      const wanted = (input.to.getTime() - input.from.getTime()) / 1000 / input.steps;
+      const stepSec = STEPS_SEC.find((s) => s >= wanted) ?? STEPS_SEC.at(-1)!;
+      const edge = (ms: number, round: (x: number) => number) => round(ms / 1000 / stepSec) * stepSec * 1000;
+      const points = await seriesOf(input.meterId, input.keys, edge(input.from.getTime(), Math.floor), edge(input.to.getTime(), Math.ceil), stepSec);
+      return { stepSec, points: points.map(({ start, ...p }) => ({ ts: new Date(start), ...p })) };
     }),
 });

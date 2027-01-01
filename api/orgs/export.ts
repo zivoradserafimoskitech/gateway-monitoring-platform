@@ -178,6 +178,9 @@ async function sectionsOf(job: DataExport): Promise<Section[]> {
     // Every column, not our idea of the interesting ones, and through the
     // store: that is where the measurements really are.
     list.push({ name: "telemetry", rows: getTelemetryStore().exportRaw(deviceIds, job.rangeFrom, job.rangeTo, PAGE) });
+    // The quarters of an hour they are summarised in, for the time before the
+    // oldest sample there still is.
+    list.push({ name: "telemetrySummaries", rows: getTelemetryStore().exportSummaries(deviceIds, job.rangeFrom, job.rangeTo, PAGE) });
   }
   return list;
 }

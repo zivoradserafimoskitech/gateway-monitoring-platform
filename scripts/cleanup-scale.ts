@@ -1,41 +1,31 @@
-// Remove load-test fleet (UIDs 170XXXXXXXXXXXX / 860XXXXXXXXXXXX) + its data.
+// Remove the load-test fleet (UIDs 170XXXXXXXXXXXX / 860XXXXXXXXXXXX) with
+// everything stored about it.
 import "dotenv/config";
-import { assertDestructiveOk } from "./lib/db-guard";
+import { inArray, like, or } from "drizzle-orm";
+import { forgetDevices, forgetGateways } from "../api/orgs/removal";
 import { getDb } from "../api/queries/connection";
-import { gateways, meters, telemetry, alarms } from "../db/schema";
-import { like, or, inArray } from "drizzle-orm";
+import { gateways, meters } from "../db/schema";
+import { assertDestructiveOk } from "./lib/db-guard";
 
 async function main() {
   assertDestructiveOk("cleanup-scale");
   const db = getDb();
-  const gws = await db
-    .select({ id: gateways.id })
+  const fleet = await db
+    .select({ id: gateways.id, uid: gateways.uid })
     .from(gateways)
     .where(or(like(gateways.uid, "170%"), like(gateways.uid, "860%")));
-  const ids = gws.map((g) => g.id);
-  console.log(`scale gateways to remove: ${ids.length}`);
-  if (ids.length > 0) {
-    const mts = await db.select({ id: meters.id }).from(meters).where(inArray(meters.gatewayId, ids));
-    const mIds = mts.map((m) => m.id);
-    console.log(`scale meters to remove: ${mIds.length}`);
-    if (mIds.length > 0) {
-      // chunked deletes
-      for (let i = 0; i < mIds.length; i += 500) {
-        const chunk = mIds.slice(i, i + 500);
-        await db.delete(telemetry).where(inArray(telemetry.meterId, chunk));
-        await db.delete(alarms).where(inArray(alarms.meterId, chunk));
-      }
-      for (let i = 0; i < mIds.length; i += 500) {
-        await db.delete(meters).where(inArray(meters.id, mIds.slice(i, i + 500)));
-      }
-    }
-    for (let i = 0; i < ids.length; i += 500) {
-      const chunk = ids.slice(i, i + 500);
-      await db.delete(alarms).where(inArray(alarms.gatewayId, chunk));
-      await db.delete(gateways).where(inArray(gateways.id, chunk));
-    }
+  let devices = 0;
+  for (let i = 0; i < fleet.length; i += 100) {
+    const some = fleet.slice(i, i + 100);
+    const ids = (await db.select({ id: meters.id }).from(meters).where(inArray(meters.gatewayId, some.map((g) => g.id)))).map((m) => m.id);
+    await forgetDevices(ids);
+    await forgetGateways(some);
+    devices += ids.length;
   }
-  console.log("cleanup done");
+  console.log(`removed ${fleet.length} gateways with ${devices} devices`);
   process.exit(0);
 }
-main();
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

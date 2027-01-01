@@ -120,71 +120,61 @@ function buildC30Response(slave: number, start: number, quantity: number, readin
   return frame;
 }
 
-// ─── Backfill: 7 days of hourly history straight into the DB (demo gateways) ─
+// ─── Backfill: 7 days of history for the demo gateways ──────────────────────
+// Through the store, not through its tables: it also notes which quarters of an
+// hour have to be made of it.
 async function backfill() {
   const { getDb } = await import("../api/queries/connection");
-  const { gateways, meters, telemetry } = await import("../db/schema");
-  const { eq, and, sql } = await import("drizzle-orm");
-  const db = getDb();
+  const { getTelemetryStore } = await import("../api/telemetry");
+  const { gateways, meters } = await import("../db/schema");
+  const { eq, and } = await import("drizzle-orm");
+  const STEP_MIN = 5;
+  const now = Date.now();
+  const since = new Date(now - 7 * 24 * 3600_000);
 
-  const pairs: Array<{ uid: string; model: "G30" | "C30"; slaves: Array<{ addr: number; model: "SEM2250" | "SEM3250" | "PEM3000"; baseKw: number }> }> = [
-    {
-      uid: G30_UID,
-      model: "G30",
-      slaves: [
-        { addr: 1, model: "PEM3000", baseKw: 60 },
-        { addr: 2, model: "SEM3250", baseKw: 25 },
-      ],
-    },
-    { uid: C30_UID, model: "C30", slaves: [{ addr: 1, model: "PEM3000", baseKw: 40 }] },
+  const known = [
+    { uid: G30_UID, addr: 1, baseKw: 60 },
+    { uid: G30_UID, addr: 2, baseKw: 25 },
+    { uid: C30_UID, addr: 1, baseKw: 40 },
   ];
-
-  for (const p of pairs) {
-    const gwRows = await db.select().from(gateways).where(eq(gateways.uid, p.uid)).limit(1);
-    const gw = gwRows[0];
-    if (!gw) {
-      console.log(`[sim] backfill: gateway ${p.uid} not yet provisioned — run live first`);
+  for (const { uid, addr, baseKw } of known) {
+    const [meter] = await getDb()
+      .select({ id: meters.id })
+      .from(meters)
+      .innerJoin(gateways, eq(meters.gatewayId, gateways.id))
+      .where(and(eq(gateways.uid, uid), eq(meters.modbusAddress, addr)))
+      .limit(1);
+    if (!meter) {
+      console.log(`[sim] backfill: ${uid}/${addr} has not reported yet: run the simulator first`);
       continue;
     }
-    for (const s of p.slaves) {
-      const mRows = await db
-        .select()
-        .from(meters)
-        .where(and(eq(meters.gatewayId, gw.id), eq(meters.modbusAddress, s.addr)))
-        .limit(1);
-      const meter = mRows[0];
-      if (!meter) continue;
-      const count = await db
-        .select({ n: sql<number>`count(*)` })
-        .from(telemetry)
-        .where(eq(telemetry.meterId, meter.id));
-      if (Number(count[0].n) > 500) {
-        console.log(`[sim] backfill: meter ${meter.id} already has history, skipping`);
-        continue;
-      }
-      const key = `${p.uid}:${s.addr}`;
-      const liveBase = counters.get(key) ?? 10000;
-      counters.set(key, liveBase - 7 * 24 * s.baseKw * 0.5);
-      const rows = [];
-      for (let i = 7 * 24; i >= 1; i--) {
-        const at = new Date(Date.now() - i * 3600_000);
-        const r = genReading(key, s.baseKw, 1, at);
-        rows.push({
-          meterId: meter.id,
-          ts: at,
-          voltageL1: r2(r.U1), voltageL2: r2(r.U2), voltageL3: r2(r.U3),
-          currentL1: r2(r.I1), currentL2: r2(r.I2), currentL3: r2(r.I3),
-          activePowerKw: r2(r.P), reactivePowerKvar: r2(r.Q), apparentPowerKva: r2(r.S),
-          powerFactor: Math.round(r.PF * 1000) / 1000,
-          frequencyHz: r2(r.F),
-          energyImportKwh: r2(r.Ep), energyExportKwh: 0, demandKw: r2(r.Dmd),
-        });
-      }
-      const shift = liveBase - rows[rows.length - 1].energyImportKwh;
-      for (const row of rows) row.energyImportKwh = r2(row.energyImportKwh + shift);
-      await db.insert(telemetry).values(rows);
-      console.log(`[sim] backfill: inserted ${rows.length} rows for meter ${meter.id}`);
+    if ((await getTelemetryStore().sampleCount([meter.id], since)) > 500) {
+      console.log(`[sim] backfill: device ${meter.id} already has history, skipping`);
+      continue;
     }
+    const key = `${uid}:${addr}`;
+    const live = counters.get(key) ?? 10000;
+    const course: Array<{ at: number; r: LiveReading }> = [];
+    for (let at = since.getTime(); at < now - 60_000; at += STEP_MIN * 60_000) {
+      course.push({ at, r: genReading(key, baseKw, STEP_MIN / 60, new Date(at)) });
+    }
+    // So that the counter goes on from there when the simulator does.
+    const ahead = course[course.length - 1].r.Ep - live;
+    counters.set(key, live);
+    const rows = course.map(({ at, r }) => ({
+      meterId: meter.id,
+      ts: new Date(at),
+      values: {
+        voltageL1: r2(r.U1), voltageL2: r2(r.U2), voltageL3: r2(r.U3),
+        currentL1: r2(r.I1), currentL2: r2(r.I2), currentL3: r2(r.I3),
+        activePowerKw: r2(r.P), reactivePowerKvar: r2(r.Q), apparentPowerKva: r2(r.S),
+        powerFactor: Math.round(r.PF * 1000) / 1000,
+        frequencyHz: r2(r.F),
+        energyImportKwh: r2(r.Ep - ahead), energyExportKwh: 0, demandKw: r2(r.Dmd),
+      },
+    }));
+    for (let i = 0; i < rows.length; i += 500) await getTelemetryStore().writeBatch(rows.slice(i, i + 500));
+    console.log(`[sim] backfill: ${rows.length} samples for device ${meter.id}`);
   }
 }
 

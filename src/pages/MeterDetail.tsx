@@ -1,42 +1,31 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { serverFailed, trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
 import { useI18n } from "@/i18n";
-import { StatusBadge, DeviceTypeBadge, fmt, fmtClock, fmtTime } from "@/components/shared";
+import { StatusBadge, DeviceTypeBadge, fmt, fmtTime } from "@/components/shared";
 import { ConfirmButton, ConfirmStillRunning } from "@/components/ConfirmButton";
 import { DeviceDialog } from "@/components/DeviceDialog";
 import { isStillRunning } from "@/lib/errors";
+import { isOld } from "@/lib/readings";
 import { ControlPanel } from "@/components/ControlPanel";
 import { EmsPanel } from "@/components/ems/EmsPanel";
 import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
-import { METRIC_UNITS } from "@contracts/modbus";
-import { EXTENDED_METRIC_UNITS, PRIMARY_POWER_KEY } from "@contracts/devices";
-import type { DeviceType } from "@contracts/devices";
+import { DeviceTrends } from "@/components/DeviceTrends";
+import { inLanguageOfPage } from "@/i18n/server-messages";
+import { asDeviceType, PRIMARY_POWER_KEY } from "@contracts/devices";
+import { metricName, metricUnit } from "@contracts/metric-names";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-} from "recharts";
 import { ArrowLeft, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { modelName } from "@contracts/profiles";
 import NotFound from "./NotFound";
 
-type RangeKey = "1h" | "24h" | "7d";
-const RANGE_HOURS: Record<RangeKey, number> = { "1h": 1, "24h": 24, "7d": 168 };
-
 export default function MeterDetail() {
   const { id } = useParams<{ id: string }>();
   const meterId = Number(id);
   const { t } = useI18n();
-  const [range, setRange] = useState<RangeKey>("24h");
 
   const { canConfigure } = useAccess();
   const navigate = useNavigate();
@@ -51,7 +40,7 @@ export default function MeterDetail() {
     },
     onError: (e) => !isStillRunning(e) && toast.error(e.message),
   });
-  const latest = trpc.meters.latest.useQuery({ meterId }, { refetchInterval: 5000 });
+  const readings = trpc.meters.readings.useQuery({ meterIds: [meterId] }, { refetchInterval: 5000 });
 
   // Wave 4 / C30 T3: values dropped by the profile's plausibility bounds — a
   // wrong scale shows up here as a spike instead of silently stored bad data.
@@ -71,51 +60,35 @@ export default function MeterDetail() {
       }
     : null;
 
-  // Stable query window: tick every 15 s, otherwise `new Date()` per render
-  // would change the query key on every render and the chart would never settle.
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const i = setInterval(() => setTick((n) => n + 1), 15000);
-    return () => clearInterval(i);
-  }, []);
-  const { from, to } = useMemo(() => {
-    const to = new Date();
-    return { from: new Date(to.getTime() - RANGE_HOURS[range] * 3600_000), to };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range, tick]);
-  const history = trpc.meters.history.useQuery(
-    { meterId, from, to, buckets: 120 },
-    { placeholderData: (prev) => prev },
-  );
-
   if (!meter && detail.error && !serverFailed(detail.error)) {
     return <NotFound hint={t.common.goneHint} back={{ to: "/meters", label: t.nav.meters }} />;
   }
   if (!meter) return <p className="text-sm text-muted-foreground">{t.common.loading}</p>;
-  const v = latest.data;
-  const vals = (v?.values ?? {}) as Record<string, number>;
-  const deviceType = (meter.deviceType ?? "meter") as string;
+  const last = readings.data?.[0];
+  const vals: Record<string, number> = last?.values ?? {};
+  const deviceType = asDeviceType(meter.deviceType);
   const is3ph = meter.phases === "three";
-  const g = (k: string) => (vals[k] !== undefined ? vals[k] : undefined);
+  const g = (k: string): number | undefined => vals[k];
+  const phases = (key: string) => [1, 2, 3].map((n) => fmt(g(`${key}L${n}`), 1)).join(" / ");
 
   const meterTiles: { label: string; value: string; unit: string }[] = [
     ...(is3ph
       ? [
-          { label: `${t.meters.voltage} L1/L2/L3`, value: v ? `${fmt(v.voltageL1, 1)} / ${fmt(v.voltageL2, 1)} / ${fmt(v.voltageL3, 1)}` : "—", unit: "V" },
-          { label: `${t.meters.current} L1/L2/L3`, value: v ? `${fmt(v.currentL1, 1)} / ${fmt(v.currentL2, 1)} / ${fmt(v.currentL3, 1)}` : "—", unit: "A" },
+          { label: `${t.meters.voltage} L1/L2/L3`, value: phases("voltage"), unit: "V" },
+          { label: `${t.meters.current} L1/L2/L3`, value: phases("current"), unit: "A" },
         ]
       : [
-          { label: t.meters.voltage, value: fmt(v?.voltageL1, 1), unit: "V" },
-          { label: t.meters.current, value: fmt(v?.currentL1, 1), unit: "A" },
+          { label: t.meters.voltage, value: fmt(g("voltageL1"), 1), unit: "V" },
+          { label: t.meters.current, value: fmt(g("currentL1"), 1), unit: "A" },
         ]),
-    { label: t.meters.activePower, value: fmt(v?.activePowerKw), unit: "kW" },
-    { label: t.meters.reactivePower, value: fmt(v?.reactivePowerKvar), unit: "kvar" },
-    { label: t.meters.apparentPower, value: fmt(v?.apparentPowerKva), unit: "kVA" },
-    { label: t.meters.powerFactor, value: fmt(v?.powerFactor, 3), unit: "" },
-    { label: t.meters.frequency, value: fmt(v?.frequencyHz, 2), unit: "Hz" },
-    { label: t.meters.energyImport, value: fmt(v?.energyImportKwh, 1), unit: "kWh" },
-    { label: t.meters.energyExport, value: fmt(v?.energyExportKwh, 1), unit: "kWh" },
-    { label: t.meters.demand, value: fmt(v?.demandKw), unit: "kW" },
+    { label: t.meters.activePower, value: fmt(g("activePowerKw")), unit: "kW" },
+    { label: t.meters.reactivePower, value: fmt(g("reactivePowerKvar")), unit: "kvar" },
+    { label: t.meters.apparentPower, value: fmt(g("apparentPowerKva")), unit: "kVA" },
+    { label: t.meters.powerFactor, value: fmt(g("powerFactor"), 3), unit: "" },
+    { label: t.meters.frequency, value: fmt(g("frequencyHz"), 2), unit: "Hz" },
+    { label: t.meters.energyImport, value: fmt(g("energyImportKwh"), 1), unit: "kWh" },
+    { label: t.meters.energyExport, value: fmt(g("energyExportKwh"), 1), unit: "kWh" },
+    { label: t.meters.demand, value: fmt(g("demandKw")), unit: "kW" },
   ];
 
   const inverterTiles = [
@@ -145,24 +118,17 @@ export default function MeterDetail() {
     { label: t.devices.fault, value: fmt(g("faultCode"), 0), unit: "" },
   ];
 
-  const tiles = deviceType === "inverter" ? inverterTiles : deviceType === "bess" ? bessTiles : meterTiles;
+  const weatherTiles = ["irradianceWm2", "ambientTempC", "moduleTempC", "windSpeedMs"].map((key) => ({
+    label: inLanguageOfPage(metricName(key)),
+    value: fmt(g(key), 1),
+    unit: metricUnit(key),
+  }));
+  const tiles = { meter: meterTiles, inverter: inverterTiles, bess: bessTiles, weather: weatherTiles }[deviceType];
 
-  // #20: which key powers the history chart for this device type.
-  const primaryKey = PRIMARY_POWER_KEY[deviceType as DeviceType] ?? "activePowerKw";
-  const primaryUnit =
-    (EXTENDED_METRIC_UNITS as Record<string, string>)[primaryKey] ??
-    (METRIC_UNITS as Record<string, string>)[primaryKey] ??
-    "kW";
-  const primaryKeyLabel =
-    primaryKey === "batteryPowerKw"
-      ? t.devices.batteryPower
-      : primaryKey === "irradianceWm2"
-        ? "Irradiance"
-        : t.meters.activePower;
-
-  // Generic fallback table — every decoded register, for any device type.
-  const allUnits: Record<string, string> = { ...METRIC_UNITS, ...EXTENDED_METRIC_UNITS };
-  const allRows = Object.entries(vals).sort(([a], [b]) => a.localeCompare(b));
+  // Everything that it reports, whatever its kind.
+  const allRows = Object.keys(vals)
+    .map((key) => ({ key, name: inLanguageOfPage(metricName(key)) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   return (
     <div className="space-y-6">
@@ -181,7 +147,7 @@ export default function MeterDetail() {
               ? `${meter.host}:${meter.port ?? 502} · unit ${meter.unitId ?? 1}`
               : `${meter.gatewayName} · ${t.meters.modbusAddress} ${meter.modbusAddress}`}
             {meter.siteName ? ` · ${meter.siteName}` : ""}
-            {v ? ` · ${t.meters.updatedAt} ${fmtTime(v.ts)}` : ""}
+            {last?.ts ? ` · ${t.meters.updatedAt} ${fmtTime(last.ts)}` : ""}
           </p>
         </div>
         {canConfigure && (
@@ -241,74 +207,33 @@ export default function MeterDetail() {
       {/* v9.1: optimizer-pushed EMS plan (Contract A) — visible for BESS devices */}
       {deviceType === "bess" && <EmsPlanCard meterId={meterId} />}
 
-      {deviceType !== "meter" && allRows.length > 0 && (
+      {allRows.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle>{t.devices.allValues}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="grid gap-x-8 gap-y-1 text-sm sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
-              {allRows.map(([k, val]) => (
-                <div key={k} className="flex justify-between gap-2 border-b border-border py-1">
-                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={k}>{k}</span>
-                  <span className="font-medium">
-                    {fmt(val)} <span className="text-xs font-normal text-muted-foreground">{allUnits[k] ?? ""}</span>
-                  </span>
-                </div>
-              ))}
+              {allRows.map(({ key, name }) => {
+                const old = isOld(last!, key); // then it is shown with its time
+                return (
+                  <div key={key} className="flex justify-between gap-2 border-b border-border py-1">
+                    <span className="min-w-0 truncate text-muted-foreground" title={`${name} (${key})`}>
+                      {name}
+                    </span>
+                    <span className={old ? "text-right text-muted-foreground" : "text-right font-medium"}>
+                      {fmt(vals[key])} <span className="text-xs font-normal text-muted-foreground">{metricUnit(key)}</span>
+                      {old && <span className="block text-xs">{fmtTime(new Date(last!.times[key]))}</span>}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </CardContent>
         </Card>
       )}
 
-      {/* #20: the series follows the device's PRIMARY_POWER_KEY (BESS →
-          batteryPowerKw), surfaced by the API as `powerKw`. */}
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-          <CardTitle>
-            {t.meters.history} — {primaryKeyLabel}
-          </CardTitle>
-          <div className="flex flex-wrap gap-2">
-            {(["1h", "24h", "7d"] as RangeKey[]).map((r) => (
-              <Button key={r} size="sm" variant={range === r ? "default" : "outline"} onClick={() => setRange(r)}>
-                {r === "1h" ? t.dashboard.lastHour : r === "24h" ? t.dashboard.last24h : t.dashboard.last7d}
-              </Button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="h-80">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={history.data ?? []}>
-                <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-border" />
-                <XAxis
-                  dataKey="ts"
-                  tickFormatter={(val: Date) =>
-                    fmtClock(val)
-                  }
-                  fontSize={12}
-                  stroke="currentColor"
-                  className="text-muted-foreground"
-                />
-                <YAxis fontSize={12} stroke="currentColor"
-                  className="text-muted-foreground" unit={` ${primaryUnit}`} width={80} />
-                <Tooltip
-                  labelFormatter={(val) => fmtTime(val as Date)}
-                  formatter={(value) => [`${value} ${primaryUnit}`, primaryKeyLabel]}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="powerKw"
-                  stroke="#10b981"
-                  strokeWidth={2}
-                  dot={false}
-                  connectNulls
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </CardContent>
-      </Card>
+      <DeviceTrends key={meterId} meterId={meterId} name={meter.name} primary={PRIMARY_POWER_KEY[deviceType]} metrics={Object.keys(vals)} />
 
       {editing && <DeviceDialog device={meter} onClose={() => setEditing(false)} />}
       <ConfirmStillRunning

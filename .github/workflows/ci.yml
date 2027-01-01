@@ -12,10 +12,9 @@
 #      (--omit=dev): hard fails on any high/critical that actually ships. A
 #      second, non-blocking step reports dev-only advisories.
 #
-# Databases job: brings up a real MySQL and a real TimescaleDB, creates both
-# schemas the way production does (scripts/db-setup.ts), and checks that a new
-# database equals a migrated one and that reports answered from the continuous
-# aggregate match the ones answered from raw rows.
+# Databases job: brings up a real MySQL and a real TimescaleDB and runs every
+# suite that needs one (tests/): the schemas, new and migrated, measurements in
+# both stores, control, alarms, accounts, reports.
 #
 # Images job: builds the production image and validates the compose stack.
 #
@@ -152,13 +151,13 @@ jobs:
       # ---------------------------------------------------------------------
 
   databases:
-    name: Real databases (schema setup, aggregates)
+    name: Real databases
     # Nothing in the quality job talks to a database, so nothing there can tell
     # whether the SQL files are valid, whether a database created from the
-    # snapshot equals one that went through every migration, or whether the
-    # Timescale aggregate agrees with the window-function math over raw rows.
+    # snapshot equals one that went through every migration, or whether both
+    # telemetry stores give the same answers.
     #
-    # Cheap enough to run on every push: two containers, small fixtures.
+    # Cheap enough to run on every push: two containers, about a minute.
     runs-on: ubuntu-latest
 
     services:
@@ -207,20 +206,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: MySQL schema (new, migrated, interrupted)
-        run: npx vitest run tests/db-setup.test.ts --reporter=verbose
-
-      - name: Telemetry schema
-        run: npx vitest run tests/timescale-setup.test.ts --reporter=verbose
-
-      - name: Timescale aggregates
-        run: npx vitest run tests/timescale-aggregates.test.ts --reporter=verbose
-
-      - name: Devices behind a C30 (simulated bus)
-        run: npx vitest run tests/c30-bus.test.ts --reporter=verbose
-
-      - name: Energy management on a simulated site, and who may set it up
-        run: npx vitest run tests/ems-live.test.ts tests/ems-settings.test.ts --reporter=verbose
+      - name: Every suite that needs a database
+        run: npx vitest run tests/ --reporter=verbose
 
   images:
     name: Production image and compose stack

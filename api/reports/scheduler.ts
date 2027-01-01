@@ -1,238 +1,156 @@
-// v8/D3: scheduled-report loop.
+// Reports that come by themselves, by mail: every day, week or month.
 //
-// Due rule (site-local time, IANA tz via Intl — UTC for fleet schedules):
-//   daily   → local hour == hourLocal (runs once per day)
-//   weekly  → local hour == hourLocal AND local weekday == Monday
-//   monthly → local hour == hourLocal AND local day-of-month == 1
-// and lastRunAt is not already inside the current period. A due schedule
-// generates the PREVIOUS COMPLETED period (yesterday / last ISO week / last
-// calendar month); runNow generates the CURRENT period to date so operators
-// can test with live data.
-//
-// The tick and every schedule run are individually try/caught — the loop
-// never dies. Files land in data/reports/; delivery via api/lib/mailer.
-import fs from "node:fs";
-import { eq, sql } from "drizzle-orm";
+// A period is reported on once, at the chosen hour after it has ended, by the
+// clocks of the site. When the platform was not running at that hour, or the
+// mail server did not take the report, it comes as soon as it can, until the
+// next period is over and its report is due instead.
+import { TRPCError } from "@trpc/server";
+import { eq } from "drizzle-orm";
 import { getDb } from "../queries/connection";
-import { reportSchedules, sites } from "@db/schema";
-import type { ReportSchedule } from "@db/schema";
-import { localDayRanges, tzOffsetMs } from "../lib/tz";
-import { queryEnergyReport } from "./energy-query";
-import { generateReportFile } from "./generate";
-import { MailNotConfiguredError, sendMail } from "../lib/mailer";
+import { reportSchedules, sites, type ReportSchedule } from "@db/schema";
+import { cellText, keyFigures, markOf, UNIT, type EnergyReport } from "@contracts/energy-report";
+import { reportText } from "@contracts/report-texts";
+import type { Language } from "@contracts/server-texts";
+import { addDays, localClock, localDate } from "@contracts/tz";
+import { energyReport } from "./energy";
+import { aboutText, periodText, reportFile } from "./files";
 import { captureError, guarded } from "../lib/error-reporting";
+import { withLease } from "../lib/leader";
+import { MailFailedError, MailNotConfiguredError, sendMail, type MailResult } from "../lib/mailer";
 
-const TICK_MIN = parseInt(process.env.REPORT_TICK_MIN || "5", 10);
+const TICK_MIN = Number(process.env.REPORT_TICK_MIN || 5);
+const TRY_AGAIN_MS = 30 * 60_000;
+
 let timer: NodeJS.Timeout | null = null;
 
 export function startReportLoop(): void {
   if (timer) return;
-  if (TICK_MIN <= 0) {
-    console.log("[reports] disabled via REPORT_TICK_MIN<=0"); // v8/D6: probe/secondary-replica switch
+  if (!(TICK_MIN > 0)) {
+    console.log("[reports] no reports are sent by schedule: REPORT_TICK_MIN is 0");
     return;
   }
-  // Audit wave 4: guarded() reports a tick failure (Sentry/log) and never
-  // rethrows — same loop-survives behavior as the previous .catch(console).
-  const tick = guarded("report-scheduler", reportTick);
-  timer = setInterval(() => {
-    void tick();
-  }, TICK_MIN * 60_000);
-  timer.unref?.();
+  const tick = guarded("report-scheduler", () => withLease("report-scheduler", () => reportTick(), { holdForMs: 30 * 60_000 }));
+  timer = setInterval(() => void tick(), TICK_MIN * 60_000);
+  timer.unref();
   void tick();
-  console.log(`[reports] scheduler started (tick ${TICK_MIN} min)`);
 }
 
-// ─── Local clock helpers ─────────────────────────────────────────────────────
-interface LocalParts {
-  year: number;
-  month: number; // 1..12
-  day: number; // 1..31
-  isoDow: number; // 0=Monday..6=Sunday
-  hour: number;
-  dateLabel: string; // YYYY-MM-DD
+// ─── Which period ────────────────────────────────────────────────────────────
+
+type Frequency = ReportSchedule["frequency"];
+
+export interface Period {
+  from: string;
+  to: string;
+  /** The first day after it. */
+  next: string;
 }
 
-function localParts(tz: string, now: Date): LocalParts {
-  const local = new Date(now.getTime() + tzOffsetMs(tz, now));
-  const year = local.getUTCFullYear();
-  const month = local.getUTCMonth() + 1;
-  const day = local.getUTCDate();
-  return {
-    year,
-    month,
-    day,
-    isoDow: (local.getUTCDay() + 6) % 7,
-    hour: local.getUTCHours(),
-    dateLabel: `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
-  };
-}
-
-/** Key identifying "the period now belongs to" — dedupes runs within it. */
-function periodKey(p: LocalParts, freq: "daily" | "weekly" | "monthly"): string {
-  if (freq === "daily") return p.dateLabel;
-  if (freq === "monthly") return `${p.year}-${String(p.month).padStart(2, "0")}`;
-  // Week = its Monday's local date (dedup only needs per-week uniqueness).
-  return shiftLabel(p.dateLabel, -p.isoDow);
-}
-
-export interface ReportPeriod {
-  from: Date;
-  to: Date;
-  label: string;
-  key: string;
-}
-
-/** UTC bounds of a local date range via localDayRanges (DST-exact). */
-function boundsOfDays(tz: string, fromLabel: string, toLabel: string): { from: Date; to: Date } {
-  const ranges = localDayRanges(tz, new Date(`${fromLabel}T00:00:00Z`), new Date(`${toLabel}T00:00:00Z`));
-  return { from: ranges[0].startUtc, to: ranges[ranges.length - 1].endUtc };
-}
-
-function shiftLabel(label: string, days: number): string {
-  return new Date(new Date(`${label}T00:00:00Z`).getTime() + days * 86_400_000).toISOString().slice(0, 10);
-}
-
-/**
- * The reporting period: current period to date (runNow) or the previous
- * completed period (scheduled delivery).
- */
-export function reportPeriod(freq: "daily" | "weekly" | "monthly", now: Date, tz: string, current: boolean): ReportPeriod {
-  const p = localParts(tz, now);
-  if (freq === "daily") {
-    const startLabel = current ? p.dateLabel : shiftLabel(p.dateLabel, -1);
-    const endLabel = current ? p.dateLabel : shiftLabel(p.dateLabel, -1);
-    const { from } = boundsOfDays(tz, startLabel, endLabel);
-    const to = current ? now : boundsOfDays(tz, p.dateLabel, p.dateLabel).from;
-    return { from, to, label: `${startLabel}${current ? " (to date)" : ""}`, key: startLabel };
+/** The day, the week from Monday to Sunday, or the month that a date is in. */
+export function periodOf(frequency: Frequency, date: string): Period {
+  if (frequency === "daily") return { from: date, to: date, next: addDays(date, 1) };
+  if (frequency === "weekly") {
+    const monday = addDays(date, -((new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7));
+    return { from: monday, to: addDays(monday, 6), next: addDays(monday, 7) };
   }
-  if (freq === "weekly") {
-    const monday = shiftLabel(p.dateLabel, -p.isoDow);
-    const startLabel = current ? monday : shiftLabel(monday, -7);
-    const endLabel = current ? p.dateLabel : shiftLabel(monday, -1);
-    const { from } = boundsOfDays(tz, startLabel, startLabel);
-    const to = current ? now : boundsOfDays(tz, monday, monday).from;
-    return { from, to, label: `${startLabel} → ${endLabel}${current ? " (to date)" : ""}`, key: `week-${startLabel}` };
-  }
-  // monthly
-  const first = `${p.year}-${String(p.month).padStart(2, "0")}-01`;
-  const prevFirst = new Date(Date.UTC(p.year, p.month - 2, 1)).toISOString().slice(0, 10);
-  const startLabel = current ? first : prevFirst;
-  const endLabel = current ? p.dateLabel : shiftLabel(first, -1);
-  const { from } = boundsOfDays(tz, startLabel, startLabel);
-  const to = current ? now : boundsOfDays(tz, first, first).from;
-  return { from, to, label: `${startLabel} → ${endLabel}${current ? " (to date)" : ""}`, key: startLabel.slice(0, 7) };
+  const from = `${date.slice(0, 7)}-01`;
+  const next = `${addDays(from, 31).slice(0, 7)}-01`;
+  return { from, to: addDays(next, -1), next };
 }
 
-function isDue(s: ReportSchedule, now: Date, tz: string): boolean {
-  const p = localParts(tz, now);
-  if (p.hour !== s.hourLocal) return false;
-  if (s.frequency === "weekly" && p.isoDow !== 0) return false;
-  if (s.frequency === "monthly" && p.day !== 1) return false;
-  if (!s.lastRunAt) return true;
-  return periodKey(localParts(tz, s.lastRunAt), s.frequency) !== periodKey(p, s.frequency);
+/** The last period whose report should be out by now. */
+export function duePeriod({ frequency, hourLocal }: Pick<ReportSchedule, "frequency" | "hourLocal">, timezone: string, now = Date.now()): Period {
+  const today = localDate(timezone, now);
+  const day = localClock(timezone, new Date(now)).min >= hourLocal * 60 ? today : addDays(today, -1);
+  return periodOf(frequency, addDays(periodOf(frequency, day).from, -1));
 }
 
-// ─── Generation + delivery ───────────────────────────────────────────────────
-export interface RunResult {
-  scheduleId: number;
-  path: string;
-  filename: string;
-  bytes: number;
-  transport: string;
-  period: string;
+/** A schedule that begins now, or begins anew, does not catch up on the past. */
+export const nothingBefore = (s: Pick<ReportSchedule, "frequency" | "hourLocal">, timezone: string): string => duePeriod(s, timezone).next;
+
+/** Where its days begin and end: at its site, or where it says itself. */
+export async function zoneOf(s: Pick<ReportSchedule, "siteId" | "timezone">): Promise<string> {
+  if (s.siteId === null) return s.timezone ?? "UTC";
+  const [site] = await getDb().select({ timezone: sites.timezone }).from(sites).where(eq(sites.id, s.siteId)).limit(1);
+  return site?.timezone ?? s.timezone ?? "UTC";
+}
+
+/** The period that this schedule still has to report on, if there is one. */
+function owed(s: ReportSchedule, timezone: string, now: number): Period | null {
+  // Schedules from before this was kept have only the time of their last run.
+  const until = s.reportedUntil ?? localDate(timezone, (s.lastRunAt ?? s.createdAt).getTime());
+  const due = duePeriod(s, timezone, now);
+  return due.next > until ? due : null;
+}
+
+// ─── Sending ─────────────────────────────────────────────────────────────────
+
+/** The mail itself says the most important, the file everything. */
+function mailText(report: EnergyReport, name: string, lang: Language): string {
+  const figures = keyFigures(report).map(
+    ({ column: { name: what, kind }, cell }) => `${reportText(what, lang)}: ${markOf(cell)}${cellText(cell, kind, lang)}${UNIT[kind] ? ` ${UNIT[kind]}` : ""}`,
+  );
+  return [name, `${aboutText(report, lang)}, ${periodText(report, lang)}`, "", ...figures, "", reportText("The details are in the attached file.", lang)].join("\n");
+}
+
+export interface SentReport {
+  file: string;
+  from: string;
+  to: string;
   recipients: number;
+  /** "log": this installation only writes its mails to the log. */
+  transport: MailResult["transport"];
 }
 
-export async function runSchedule(s: ReportSchedule, opts: { current: boolean }): Promise<RunResult> {
-  const db = getDb();
-  let tz = "UTC";
-  if (s.siteId != null) {
-    const rows = await db.select({ timezone: sites.timezone }).from(sites).where(eq(sites.id, s.siteId)).limit(1);
-    tz = rows[0]?.timezone ?? "UTC";
-  }
-  const now = new Date();
-  const period = reportPeriod(s.frequency, now, tz, opts.current);
-  const report = await queryEnergyReport({
-    scope: "site",
-    siteId: s.siteId ?? undefined,
-    from: period.from,
-    to: period.to,
+/** Make the report about these days and mail it to whom the schedule names. */
+export async function sendReport(s: ReportSchedule, { from, to }: Pick<Period, "from" | "to">, timezone: string): Promise<SentReport> {
+  const report = await energyReport({
+    about: s.siteId === null ? "all" : { siteId: s.siteId },
+    from,
+    to,
+    by: "day",
+    timezone,
     // "All sites" are those of its organisation; a schedule of the platform
-    // itself (no organisation) reports on every one.
+    // itself, which has none, reports on every one.
     orgId: s.orgId ?? undefined,
   });
-  const safeName = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "report";
-  const file = await generateReportFile(report, {
-    title: `VoltTrade energy report — ${s.name}`,
-    periodLabel: period.label,
-    format: s.format,
-    fileBase: `${safeName}-${s.id}-${period.key}${opts.current ? "-adhoc" : ""}`,
+  const file = await reportFile(report, s.format, { lang: s.language, timezone, title: s.name });
+  const recipients = (s.recipients as unknown[]).filter((r): r is string => typeof r === "string");
+  const { transport } = await sendMail({
+    to: recipients,
+    subject: `${s.name} – ${periodText(report, s.language)}`,
+    text: mailText(report, s.name, s.language),
+    attachments: [{ filename: file.name, content: file.content }],
   });
-  const recipients = Array.isArray(s.recipients) ? (s.recipients as string[]).filter((r) => typeof r === "string" && r.includes("@")) : [];
-  let transport = "none (no recipients)";
-  if (recipients.length > 0) {
-    // The report exists either way; without a mail server it is a file to be
-    // downloaded, and the result says so instead of claiming a delivery.
-    const res = await sendMail({
-      to: recipients,
-      subject: `[VoltTrade] ${s.name} — energy report ${period.label}`,
-      text:
-        `Scheduled report "${s.name}" (${s.frequency}, site: ${report.scopeLabel})\n` +
-        `Period: ${period.label}\n` +
-        `Totals: import ${report.totalImportKwh} kWh, export ${report.totalExportKwh} kWh across ${report.meters.length} device(s).\n` +
-        `File: ${file.path}`,
-      attachments: [{ filename: file.filename, content: fs.readFileSync(file.path) }],
-    }).catch((e: unknown) => {
-      if (e instanceof MailNotConfiguredError) return { transport: "not sent (email is not configured)" };
-      throw e;
-    });
-    transport = res.transport;
-  }
-  await db.update(reportSchedules).set({ lastRunAt: new Date() }).where(eq(reportSchedules.id, s.id));
-  return { scheduleId: s.id, path: file.path, filename: file.filename, bytes: file.bytes, transport, period: period.label, recipients: recipients.length };
+  return { file: file.name, from: report.from, to: report.to, recipients: recipients.length, transport };
 }
 
-export async function reportTick(): Promise<void> {
-  try {
-    const db = getDb();
-    const schedules = await db.select().from(reportSchedules).where(eq(reportSchedules.enabled, true));
-    if (schedules.length === 0) return;
-    const tzCache = new Map<number | null, string>();
-    const now = new Date();
-    for (const s of schedules) {
-      try {
-        let tz = tzCache.get(s.siteId);
-        if (tz === undefined) {
-          if (s.siteId != null) {
-            const rows = await db.select({ timezone: sites.timezone }).from(sites).where(eq(sites.id, s.siteId)).limit(1);
-            tz = rows[0]?.timezone ?? "UTC";
-          } else {
-            tz = "UTC";
-          }
-          tzCache.set(s.siteId, tz);
-        }
-        if (!isDue(s, now, tz)) continue;
-        // v8/D6: multi-replica at-most-once claim. Two replicas both pass
-        // isDue in the same minute — atomically stamp last_run_at with a
-        // conditional UPDATE guarded on the period start; exactly one replica
-        // wins the row lock in TiDB and proceeds. The loser sees 0 affected
-        // rows and skips. Trade-off (documented in docs/ha.md): if the winner
-        // then crashes mid-send, that period's email is lost rather than
-        // double-sent — acceptable for report mail.
-        const period = reportPeriod(s.frequency, now, tz, false);
-        const utc = (d: Date) => d.toISOString().slice(0, 19).replace("T", " ");
-        const claimed = await db.execute(sql`UPDATE report_schedules SET last_run_at = ${utc(now)} WHERE id = ${s.id} AND (last_run_at IS NULL OR last_run_at < ${utc(period.from)})`);
-        if (Number((claimed[0] as { affectedRows?: number }).affectedRows ?? 0) === 0) continue;
-        const res = await runSchedule(s, { current: false });
-        console.log(`[reports] schedule ${s.id} "${s.name}" → ${res.path} (${res.bytes} B, ${res.transport})`);
-      } catch (err) {
-        console.error(`[reports] schedule ${s.id} failed:`, err instanceof Error ? err.message : err);
-        // Audit wave 4: a failed scheduled report must alert a human, not
-        // just a log line (60s dedupe keeps a broken schedule from spamming).
-        captureError(err, { task: "report-schedule", scheduleId: s.id });
-      }
+/** What went wrong, for whoever has the schedule. */
+export const reasonOf = (e: unknown): string =>
+  e instanceof MailNotConfiguredError
+    ? "email is not set up on this server"
+    : e instanceof MailFailedError
+      ? `the mail server did not take it: ${e.message}`
+      : e instanceof TRPCError
+        ? e.message
+        : "the report could not be made";
+
+export async function reportTick(now = Date.now()): Promise<void> {
+  const db = getDb();
+  for (const s of await db.select().from(reportSchedules).where(eq(reportSchedules.enabled, true)).orderBy(reportSchedules.id)) {
+    if (s.lastError !== null && s.lastRunAt && now - s.lastRunAt.getTime() < TRY_AGAIN_MS) continue;
+    const done = (set: Partial<ReportSchedule>) => db.update(reportSchedules).set({ lastRunAt: new Date(now), ...set }).where(eq(reportSchedules.id, s.id));
+    // What goes wrong with one is no reason not to send the others.
+    try {
+      const timezone = await zoneOf(s);
+      const due = owed(s, timezone, now);
+      if (!due) continue;
+      const sent = await sendReport(s, due, timezone);
+      await done({ reportedUntil: due.next, lastError: null });
+      console.log(`[reports] schedule ${s.id}: ${sent.from} to ${sent.to} sent to ${sent.recipients} (${sent.transport})`);
+    } catch (err) {
+      await done({ lastError: reasonOf(err) });
+      captureError(err, { task: "report-schedule", scheduleId: s.id });
     }
-  } catch (err) {
-    console.error("[reports] tick error:", err instanceof Error ? err.message : err);
   }
 }

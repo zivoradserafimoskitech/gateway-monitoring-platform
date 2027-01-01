@@ -286,32 +286,18 @@ describe("sohReadRange", () => {
 });
 
 describe("samplesFromBuckets", () => {
-  const range = { firstBucketMs: T0.getTime(), lastBucketMs: T0.getTime() + 2 * SOH_BUCKET_MS };
-  const bucket = (min: number, values: Record<string, number | null>) => ({
-    bucketStartSec: (T0.getTime() + min * 60_000) / 1000,
-    values,
-  });
-
-  it("keeps the range and drops the bucket after it", () => {
-    // The store is asked up to the start of the next bucket; whatever lands in
-    // it is left for the next sweep rather than read half-full now.
-    const out = samplesFromBuckets(
-      [bucket(0, { socPercent: 90, batteryPowerKw: 5 }), bucket(2, { socPercent: 88, batteryPowerKw: 5 }), bucket(3, { socPercent: 87, batteryPowerKw: 5 })],
-      range,
-    );
-    expect(out.map((s) => s.ts.getTime())).toEqual([T0.getTime(), T0.getTime() + 2 * 60_000]);
-  });
-
-  it("orders by time", () => {
-    const out = samplesFromBuckets([bucket(2, { socPercent: 88, batteryPowerKw: 5 }), bucket(0, { socPercent: 90, batteryPowerKw: 5 })], range);
-    expect(out.map((s) => s.socPercent)).toEqual([90, 88]);
-  });
-
-  it("turns missing and non-finite readings into null", () => {
-    const out = samplesFromBuckets([bucket(0, { socPercent: Number.NaN }), bucket(1, { batteryPowerKw: null })], range);
-    expect(out).toEqual([
-      { ts: new Date(T0.getTime()), socPercent: null, batteryPowerKw: null },
-      { ts: new Date(T0.getTime() + 60_000), socPercent: null, batteryPowerKw: null },
+  it("takes the averages, and nothing for what was not reported", () => {
+    const at = (min: number) => T0.getTime() + min * 60_000;
+    expect(
+      samplesFromBuckets([
+        { start: at(0), values: { socPercent: [90, 89, 91], batteryPowerKw: [5, 4, 6] }, samples: 3 },
+        { start: at(1), values: { socPercent: null, batteryPowerKw: [5, null, null] }, samples: 1 },
+        { start: at(2), values: {}, samples: 1 },
+      ]),
+    ).toEqual([
+      { ts: new Date(at(0)), socPercent: 90, batteryPowerKw: 5 },
+      { ts: new Date(at(1)), socPercent: null, batteryPowerKw: 5 },
+      { ts: new Date(at(2)), socPercent: null, batteryPowerKw: null },
     ]);
   });
 });

@@ -58,11 +58,8 @@ await startLoop("poller", startPollerService);
 await startLoop("offline-devices", startOfflineLoop);
 await startLoop("alarm-sweep", startAlarmSweep);
 await startLoop("lost-commands", async () => (await import("./control/execute")).startLostCommandLoop());
-// v7/C5: retention + downsampling (MySQL store only — TimescaleDB uses native
-// continuous aggregates + retention policies).
-if ((process.env.TELEMETRY_STORE || (process.env.TIMESCALE_URL ? "timescale" : "mysql")) !== "timescale") {
-  await startLoop("retention", async () => (await import("./telemetry/rollup")).startRetentionLoop());
-}
+// Summaries of the samples, and the deletion of old ones.
+await startLoop("telemetry-upkeep", async () => (await import("./telemetry/upkeep")).startUpkeepLoop());
 await startLoop("watchdog", startWatchdogLoop); // v7/C9
 // Messages to people and events for other systems: every replica works on both
 // queues, and claims what it sends (api/lib/outbox.ts).
@@ -289,8 +286,8 @@ if (env.isProduction) {
   });
 
   // Stop accepting new requests as soon as the orchestrator asks us to stop.
-  // The telemetry write-ahead log already drains its queue on these signals
-  // and then exits (api/telemetry/index.ts); closing the listener first means
+  // The writer of measurements writes what it still has on these signals and
+  // ends the process then (api/telemetry/index.ts); closing the listener means
   // in-flight requests finish while no new ones are admitted, instead of the
   // process exiting underneath a request that is still being served.
   // close() only stops the listener — established connections finish normally.

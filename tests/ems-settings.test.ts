@@ -45,7 +45,7 @@ describe.skipIf(!MYSQL_TEST_URL)("energy management of two organisations", () =>
   };
 
   beforeAll(async () => {
-    process.env.TELEMETRY_WAL_DIR = "";
+    process.env.TELEMETRY_WAL_DIR = "off";
     ({ drop } = await createTestDatabase("emsapi"));
     db = (await import("../api/queries/connection")).getDb();
     await addProfile(db, "SIM-BESS", { controllable: { chargeDischargePowerKw: { address: 1, min: -40, max: 40, unit: "kW" } } });

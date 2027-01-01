@@ -9,6 +9,7 @@ import { isTimeZone } from "@contracts/tz";
 import { siteChecklist, FRESHNESS_MS } from "../commissioning/evaluate";
 import { assertOrgRead, assertOrgWrite, orgForNew, orgWhere, siteOrg } from "../lib/org-scope";
 import { removeSite } from "../orgs/removal";
+import { atSite, placesOf, type Place } from "../sites/places";
 
 const TIMEZONE = z.string().trim().max(64).refine(isTimeZone, "Unknown time zone");
 
@@ -45,14 +46,30 @@ export const sitesRouter = createRouter({
         name: z.string().min(1).max(255).optional(),
         address: z.string().max(500).nullable().optional(),
         timezone: TIMEZONE.optional(),
+        gridMeterId: z.number().nullable().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const { id, ...patch } = input;
       assertOrgWrite(ctx.user, await siteOrg(id), "Site");
+      if (patch.gridMeterId != null) {
+        const there = (await placesOf(atSite(id))).flatMap((p) => p.devices);
+        if (!there.some((d) => d.id === patch.gridMeterId && d.deviceType === "meter" && d.partOfId === null)) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "The meter at the grid connection has to be a meter of this site" });
+        }
+      }
       await getDb().update(sites).set(patch).where(eq(sites.id, id));
       return { ok: true };
     }),
+
+  /** What stands there, and which of its devices count: see sites/places.ts. */
+  devices: authed.input(z.object({ id: z.number() })).query(async ({ input, ctx }) => {
+    const [site] = await getDb().select().from(sites).where(eq(sites.id, input.id)).limit(1);
+    assertOrgRead(ctx.user, site?.orgId, "Site");
+    const [place] = await placesOf(atSite(site.id));
+    const nothing: Omit<Place, "site" | "name"> = { grid: null, inverters: [], batteries: [], devices: [] };
+    return { ...nothing, ...place, name: site.name };
+  }),
 
   remove: engineer.input(z.object({ id: z.number() })).mutation(async ({ input, ctx }) => {
     const [site] = await getDb().select().from(sites).where(eq(sites.id, input.id)).limit(1);

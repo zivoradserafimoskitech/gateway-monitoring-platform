@@ -16,8 +16,10 @@ function intWithDefault(name: string, def: number): number {
 export const env = {
   isProduction: process.env.NODE_ENV === "production",
   databaseUrl: required("DATABASE_URL"),
-  // audit wave 6: max telemetry age accepted for EMS CONTROL decisions
-  // (TelemetryStore.recentForControl default). Read ONCE here at boot — never
-  // per call. Dashboards/reads keep using latest() with no age bound.
+  // How old a reading may be for a control decision. What people look at has
+  // no such limit: it says how old it is.
   controlTelemetryMaxAgeMs: intWithDefault("CONTROL_TELEMETRY_MAX_AGE_MS", 120_000),
+  // How long samples are kept, unless an organisation says otherwise. Quarters
+  // of an hour are kept for good.
+  telemetryRawDays: intWithDefault("TELEMETRY_RAW_DAYS", 90),
 };

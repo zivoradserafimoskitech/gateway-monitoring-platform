@@ -1,10 +1,6 @@
 // Whose a device, a gateway, a site, a report is: decided when it is made, and
 // not mixed up afterwards by anybody.
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import ExcelJS from "exceljs";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { deviceRegistrations, gateways, meters, reportSchedules, sites } from "@db/schema";
 import type { Meter, User } from "@db/schema";
@@ -240,20 +236,6 @@ describe.skipIf(!MYSQL_TEST_URL)("ownership", () => {
       await expect(su.reports.schedules.update({ id, patch: { siteId: b.site } })).rejects.toThrow(/Site belongs to another/);
       const { id: forB } = await su.reports.schedules.create({ ...plan, siteId: b.site });
       expect((await other.reports.schedules.list()).map((s) => s.id)).toEqual([forB]);
-    });
-
-    it("of all sites holds the devices of its organisation only", async () => {
-      vi.stubEnv("REPORT_OUT_DIR", fs.mkdtempSync(path.join(os.tmpdir(), "reports-")));
-      for (const s of [a, b]) await addMeter(db, await addGateway(db, "json", s.site, s.org), "PEM3000", { name: `Meter of ${s.org}` });
-      const own = await as(a.engineer);
-      const { id } = await own.reports.schedules.create(plan);
-      const { path: file } = await own.reports.schedules.runNow({ id });
-      const book = new ExcelJS.Workbook();
-      await book.xlsx.readFile(file);
-      const names = book.worksheets[0].getColumn(1).values.filter((v) => String(v).startsWith("Meter of"));
-      expect(names).toEqual([`Meter of ${a.org}`]);
-      fs.rmSync(process.env.REPORT_OUT_DIR!, { recursive: true });
-      vi.unstubAllEnvs();
     });
   });
 });

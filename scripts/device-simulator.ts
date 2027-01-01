@@ -12,13 +12,16 @@
 //
 // Used by scripts/test-pv-e2e.ts in-process, and standalone:
 //   npx tsx scripts/device-simulator.ts --port 5021 --inverters 6 --bess 2
-import ModbusRTU from "modbus-serial";
+import modbusSerial from "modbus-serial";
 import type { RegisterDef } from "@contracts/modbus";
 import { shiftedAddress } from "@contracts/modbus";
 
+// The package is CommonJS: at run time its server is a property of the default export.
+const { ServerTCP } = modbusSerial as unknown as typeof import("modbus-serial");
+
 export interface SimProfile {
   model: string;
-  deviceType: "inverter" | "bess";
+  deviceType: string;
   registerMap: RegisterDef[];
 }
 
@@ -372,7 +375,7 @@ export async function startSimulator(opts: {
     setCoil: () => Promise.resolve(),
   };
 
-  const server = new ModbusRTU.ServerTCP(vector, {
+  const server = new ServerTCP(vector, {
     host: opts.host ?? "0.0.0.0",
     port,
     debug: false,
@@ -397,7 +400,6 @@ export async function startSimulator(opts: {
       clearInterval(ticker);
       return new Promise((resolve) => {
         try {
-          // @ts-expect-error server close typing
           server.close(() => resolve());
         } catch {
           resolve();
@@ -422,7 +424,7 @@ if (process.argv[1] && process.argv[1].endsWith("device-simulator.ts")) {
     //   npx tsx scripts/device-simulator.ts --esmu --port 5022 --strings 2
     const strings = arg("strings", 2);
     const esmuProfiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.model.startsWith("esmu-")).map(
-      (p) => ({ model: p.model, deviceType: p.deviceType as "bess", registerMap: p.registerMap }),
+      (p) => ({ model: p.model, deviceType: p.deviceType, registerMap: p.registerMap }),
     );
     if (esmuProfiles.length !== 2) throw new Error("esmu profiles missing from library");
     const explicit = [

@@ -196,15 +196,21 @@ export async function metricsText(): Promise<string> {
     "# HELP enertrek_telemetry_rows_written_total Telemetry rows persisted",
     "# TYPE enertrek_telemetry_rows_written_total counter",
     `enertrek_telemetry_rows_written_total ${tel.rowsWritten}`,
-    "# HELP enertrek_telemetry_rows_failed_total Telemetry rows that exhausted retries (kept in WAL)",
+    "# HELP enertrek_telemetry_rows_failed_total Telemetry rows the database refuses (kept in refused.jsonl)",
     "# TYPE enertrek_telemetry_rows_failed_total counter",
-    `enertrek_telemetry_rows_failed_total ${tel.failed}`,
-    "# HELP enertrek_telemetry_rows_dropped_total Telemetry rows dropped by queue backpressure",
+    `enertrek_telemetry_rows_failed_total ${tel.refused}`,
+    "# HELP enertrek_telemetry_rows_dropped_total Telemetry rows given up because there was no room for them any more",
     "# TYPE enertrek_telemetry_rows_dropped_total counter",
     `enertrek_telemetry_rows_dropped_total ${tel.dropped}`,
     "# HELP enertrek_telemetry_queue_length In-memory ingestion queue length",
     "# TYPE enertrek_telemetry_queue_length gauge",
     `enertrek_telemetry_queue_length ${tel.queueLength}`,
+    "# HELP enertrek_telemetry_wal_bytes Telemetry in files, waiting to be written",
+    "# TYPE enertrek_telemetry_wal_bytes gauge",
+    `enertrek_telemetry_wal_bytes ${tel.onDiskBytes}`,
+    "# HELP enertrek_telemetry_stuck_seconds For how long nothing could be written (0 = it can)",
+    "# TYPE enertrek_telemetry_stuck_seconds gauge",
+    `enertrek_telemetry_stuck_seconds ${tel.stuckSince === null ? 0 : Math.round((Date.now() - tel.stuckSince) / 1000)}`,
     "# HELP enertrek_telemetry_retries_total Batch write retries",
     "# TYPE enertrek_telemetry_retries_total counter",
     `enertrek_telemetry_retries_total ${tel.retries}`,
@@ -275,10 +281,12 @@ export async function metricsText(): Promise<string> {
 const WATCHDOG_MS = 60_000;
 const STARTUP_GRACE_MS = 2 * 60_000;
 const POLLER_STALL_MS = 5 * 60_000;
+const STORAGE_STUCK_MS = 2 * 60_000;
 
 const WATCHDOG_METRICS = {
   mqtt: "platformWatchdogMqtt",
   poller: "platformWatchdogPoller",
+  storage: "platformWatchdogStorage",
   loops: "platformWatchdogLoops",
 } as const;
 type Component = keyof typeof WATCHDOG_METRICS;
@@ -292,11 +300,13 @@ export interface Heartbeat {
 /**
  * Is a component down for the INSTALLATION? Only when every replica that
  * reported it says so. Ingestion is shared, so one healthy replica carries it;
- * and a component nobody reports (no polled devices) is not a failure.
+ * and a component nobody reports (no polled devices) is not a failure. What a
+ * replica cannot store nobody stores for it: there, one is enough.
  */
 export function componentDown(beats: Heartbeat[], component: string): Heartbeat | null {
   const mine = beats.filter((b) => b.component === component);
-  return mine.length > 0 && mine.every((b) => !b.ok) ? mine[0] : null;
+  const failing = mine.filter((b) => !b.ok);
+  return failing.length > 0 && (component === "storage" || failing.length === mine.length) ? failing[0] : null;
 }
 
 const DEAF = {
@@ -317,6 +327,13 @@ function ownBeats(): Heartbeat[] {
       detail: receiving ? null : mqtt.running && mqtt.lastError ? `${deaf} (${mqtt.lastError})` : deaf,
     },
   ];
+  const { stuckSince } = getTelemetryStats();
+  const stuck = stuckSince !== null && Date.now() - stuckSince > STORAGE_STUCK_MS;
+  beats.push({
+    component: "storage",
+    ok: !stuck,
+    detail: stuck ? "measurements cannot be written to their database, and are kept in files until they can" : null,
+  });
   const failed = loopStates().filter((l) => !l.started);
   beats.push({
     component: "loops",

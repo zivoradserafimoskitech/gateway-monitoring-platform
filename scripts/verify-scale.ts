@@ -8,6 +8,7 @@ import { and, count, eq, gt, inArray, like, or } from "drizzle-orm";
 import { getDb } from "../api/queries/connection";
 import { meters, gateways, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
+import { latestOf } from "./lib/latest";
 
 const FRESH_SEC = 120; // liveness is coalesced to ~60 s/device by design + flush slack
 const results: Array<{ check: string; pass: boolean; detail: string }> = [];
@@ -18,21 +19,20 @@ const record = (check: string, pass: boolean, detail: string) => {
 
 async function main() {
   const db = getDb();
-  const store = getTelemetryStore();
   const freshSince = new Date(Date.now() - FRESH_SEC * 1000);
 
-  // ── S3: fleet latestAll latency at full scale (3 samples) ────────────────
+  // ── S3: latest values of the fleet at full scale (3 samples) ────────────────
   const lat: number[] = [];
   let fleetSize = 0;
   for (let i = 0; i < 3; i++) {
     const t0 = performance.now();
-    const all = await store.latestAll();
+    const all = await latestOf();
     lat.push(Math.round(performance.now() - t0));
     fleetSize = all.size;
     await new Promise((r) => setTimeout(r, 800));
   }
   const latMax = Math.max(...lat);
-  record("S3 latestAll latency at scale", latMax < 3000, `${lat.join("/")} ms over ${fleetSize} devices (limit 3000 ms)`);
+  record("S3 latest values of the fleet", latMax < 3000, `${lat.join("/")} ms over ${fleetSize} devices (limit 3000 ms)`);
 
   // ── S1: MQTT path — scale gateways with fresh liveness ───────────────────
   const scaleGw = await db
@@ -137,7 +137,7 @@ async function main() {
     ),
   );
   console.log(ok ? `\nALL ${results.length} CHECKS PASSED` : `\n${results.length - passed} CHECK(S) FAILED`);
-  await store.close();
+  await getTelemetryStore().close();
   process.exit(ok ? 0 : 1);
 }
 main().catch((e) => {

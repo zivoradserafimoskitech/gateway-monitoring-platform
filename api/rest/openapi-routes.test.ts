@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../queries/connection", () => ({ getDb: () => ({}) }));
 vi.mock("../lib/api-keys", () => ({ lookupApiKey: async () => null }));
-vi.mock("../telemetry", () => ({ getTelemetryStore: () => ({}) }));
+vi.mock("../telemetry/measured", () => ({}));
 
 import { restV1 } from "./v1";
 import { openApiSpec } from "./openapi";

@@ -119,18 +119,15 @@ services:
   app-1:
     <<: *app
     volumes: &app-volumes
-      # The write-ahead log is append/offset based per process: two replicas on
-      # one volume corrupt it. Reports and exports are write-once files, and a
-      # download may be answered by the replica that did not create them.
+      # Measurements that are not in the database yet: of this replica alone.
+      # An export may be downloaded from the replica that did not make it.
       - wal-1:/app/data/wal
-      - reports:/app/data/reports
       - exports:/app/data/exports
 
   app-2:
     <<: *app
     volumes:
       - wal-2:/app/data/wal
-      - reports:/app/data/reports
       - exports:/app/data/exports
 
   migrate:
@@ -243,7 +240,6 @@ services:
 volumes:
   wal-1:
   wal-2:
-  reports:
   exports:
   emqx1-data:
   emqx2-data:

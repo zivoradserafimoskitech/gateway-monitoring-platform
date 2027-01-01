@@ -18,14 +18,16 @@ FROM node:22-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn* \
-  && mkdir -p data/wal data/reports data/exports && chown -R node:node data
+  && mkdir -p data/wal data/exports && chown -R node:node data
 COPY --from=build /app/package.json ./
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/db/snapshot ./db/snapshot
 COPY --from=build /app/db/migrations ./db/migrations
 COPY --from=build /app/db/timescale ./db/timescale
-# /app/data/wal must be a volume of this replica alone; reports and exports are
-# write-once files and must be shared by all of them (see docker-compose.prod.yml).
+# The fonts of the reports.
+COPY --from=build /app/assets ./assets
+# /app/data/wal must be a volume of this replica alone; /app/data/exports is
+# shared by all of them (see docker-compose.prod.yml).
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=4 \

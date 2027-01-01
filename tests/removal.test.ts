@@ -58,7 +58,7 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
   const peak = (s: Side) => ({ sourceMeterId: s.grid.id, bessMeterId: s.bess.id, thresholdKw: 100, maxDischargeKw: 40, orgId: s.org });
 
   beforeAll(async () => {
-    process.env.TELEMETRY_WAL_DIR = "";
+    process.env.TELEMETRY_WAL_DIR = "off";
     process.env.EXPORT_OUT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "exports-"));
     ({ drop } = await createTestDatabase("removal"));
     db = (await import("../api/queries/connection")).getDb();
@@ -90,6 +90,10 @@ describe.skipIf(!MYSQL_TEST_URL)("deleting", () => {
       { ...silence, scope: "rule", refId: rule.id },
       { ...silence, scope: "meter", refId: s.grid.id },
     ]);
+
+    // What other rows say about it: the site's meter at the grid, and its parts.
+    await db.update(sites).set({ gridMeterId: s.bess.id }).where(eq(sites.id, s.site));
+    await db.update(meters).set({ partOfId: s.bess.id }).where(eq(meters.id, s.grid.id));
 
     await (await as(s.engineer)).meters.remove({ id: s.bess.id });
     expect(await referencesTo(db, { meter: s.bess.id })).toEqual({ "commands.meter_id": 1 });

@@ -24,6 +24,9 @@ export function toLocalInput(at: Date): string {
   return new Date(at.getTime() - at.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
+/** The date on this person's calendar, the way a `date` input has it. */
+export const localDay = (at = new Date()): string => toLocalInput(at).slice(0, 10);
+
 /** And back; null as long as it is not a full date and time. */
 export function fromLocalInput(text: string): Date | null {
   const at = new Date(text);

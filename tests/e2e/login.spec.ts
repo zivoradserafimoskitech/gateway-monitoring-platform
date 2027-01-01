@@ -34,14 +34,14 @@ test("viewer reaches the dashboard but mutations are forbidden (RBAC)", async ({
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ "0": { json: { name: "pw-e2e" } } }),
     });
-    return res.json();
+    return (await res.json()) as Array<{ error?: { json: { code: number; data: { code: string; httpStatus: number } } } }>;
   });
 
   const error = result?.[0]?.error?.json;
   expect(error, `expected tRPC error, got: ${JSON.stringify(result)}`).toBeTruthy();
-  expect(error.code).toBe(-32003); // FORBIDDEN
-  expect(error.data.code).toBe("FORBIDDEN");
-  expect(error.data.httpStatus).toBe(403);
+  expect(error?.code).toBe(-32003); // FORBIDDEN
+  expect(error?.data.code).toBe("FORBIDDEN");
+  expect(error?.data.httpStatus).toBe(403);
 });
 
 test("wrong password shows an error and stays on the login page", async ({ page }) => {

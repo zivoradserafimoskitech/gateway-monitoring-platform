@@ -21,7 +21,7 @@ import {
   tariffs,
 } from "@db/schema";
 import { withLease } from "../lib/leader";
-import { getTelemetryStore } from "../telemetry";
+import { recentReadings } from "../telemetry/measured";
 import { abilities, abilityColumns } from "./abilities";
 import { planBattery, type PlanReason, type PlanResult } from "./planner";
 import { pickTariff, priceCurve } from "./tariff";
@@ -157,7 +157,7 @@ export async function optimizeBattery(meterId: number, dryRun = false, now = new
     tariff.timezone,
   );
 
-  socPct = (await getTelemetryStore().recentForControl([meterId])).get(meterId)?.socPercent?.value ?? null;
+  socPct = (await recentReadings([meterId])).get(meterId)?.socPercent?.value ?? null;
   // The plan of a quarter of an hour ago knew it; that one stays in force.
   if (socPct === null && !dryRun) return skip("no_soc", { keep: true });
 
