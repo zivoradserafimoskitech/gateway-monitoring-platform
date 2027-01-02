@@ -60,6 +60,7 @@ await startLoop("alarm-sweep", startAlarmSweep);
 await startLoop("lost-commands", async () => (await import("./control/execute")).startLostCommandLoop());
 // Summaries of the samples, and the deletion of old ones.
 await startLoop("telemetry-upkeep", async () => (await import("./telemetry/upkeep")).startUpkeepLoop());
+await startLoop("old-records", async () => (await import("./events/expire")).startExpireLoop());
 await startLoop("watchdog", startWatchdogLoop); // v7/C9
 // Messages to people and events for other systems: every replica works on both
 // queues, and claims what it sends (api/lib/outbox.ts).

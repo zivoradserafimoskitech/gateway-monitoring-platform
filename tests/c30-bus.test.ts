@@ -224,8 +224,8 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
     const { closeLostCommands, executeAndLog } = await import("../api/control/execute");
     const { emergencyStop, releaseStop } = await import("../api/control/stop");
     await plant([]);
-    const log = async () =>
-      (await db.select().from(commands).where(eq(commands.meterId, meter.id)).orderBy(commands.id)).map((c) => [c.controlValue, c.status, c.origin, c.userId]);
+    const rows = () => db.select().from(commands).where(eq(commands.meterId, meter.id)).orderBy(commands.id);
+    const log = async () => (await rows()).map((c) => [c.controlValue ?? c.kind, c.status, c.origin, c.userId]);
 
     expect(await executeAndLog(meter, "powerKw", 12, 7)).toMatchObject({ status: "ok" });
     expect(device.registers.get(300)).toBe(12);
@@ -238,9 +238,11 @@ describe.skipIf(!MYSQL_TEST_URL)("the bus behind a C30", () => {
     expect(await emergencyStop(meter, 8, "smoke")).toEqual({ stopped: true, detail: "powerKw → 0" });
     expect(device.registers.get(300)).toBe(0);
     await expect(executeAndLog(meter, "powerKw", 5, 7)).rejects.toThrow("emergency stop");
-    await releaseStop(meter.id);
+    await releaseStop(meter, 9);
+    await releaseStop(meter, 9); // there is nothing to release any more
     expect((await executeAndLog(meter, "powerKw", 5, 7)).status).toBe("ok");
-    expect((await log()).slice(3)).toEqual([[0, "ok", "stop", 8], [5, "failed", null, 7], [5, "ok", null, 7]]);
+    expect((await log()).slice(3)).toEqual([["stop", "ok", null, 8], [0, "ok", "stop", 8], [5, "failed", null, 7], ["release", "ok", null, 9], [5, "ok", null, 7]]);
+    expect((await rows())[3]).toMatchObject({ reason: "smoke", result: "powerKw → 0", respondedAt: expect.any(Date) });
 
     // A server that stopped in the middle leaves a command open; it is closed
     // as failed once nobody can be working on it any more.

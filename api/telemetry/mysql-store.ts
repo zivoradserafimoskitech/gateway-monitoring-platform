@@ -14,8 +14,11 @@ import {
   type Bucket,
   type Expired,
   type LateNote,
+  type MetricOf,
   type Newest,
   type Progress,
+  type Reading,
+  type StateChange,
   type TelemetryRow,
   type TelemetryStore,
   type Wanted,
@@ -50,26 +53,27 @@ async function inParts<T>(all: T[], size: number, work: (part: T[]) => Promise<u
 
 const DELETE_AT_ONCE = 5_000;
 
-async function putNewest(tx: Tx, rows: TelemetryRow[]): Promise<void> {
+async function putNewest(tx: Tx, rows: TelemetryRow[]): Promise<StateChange[]> {
   const stored = await tx
     .select({ meterId: deviceValues.meterId, readings: deviceValues.readings, rejected: deviceValues.rejected })
     .from(deviceValues)
     .where(inArray(deviceValues.meterId, [...new Set(rows.map((r) => r.meterId))]))
     .orderBy(asc(deviceValues.meterId))
     .for("update");
-  const newest = updated(new Map(stored.map((r) => [r.meterId, asStored(r)])), rows);
+  const { newest, changes } = updated(new Map(stored.map((r) => [r.meterId, asStored(r)])), rows);
   if (newest.length > 0) {
     await tx
       .insert(deviceValues)
       .values(newest)
       .onDuplicateKeyUpdate({ set: { readings: sql`values(readings)`, rejected: sql`values(rejected)` } });
   }
+  return changes;
 }
 
 export class MySqlTelemetryStore implements TelemetryStore {
-  async writeBatch(rows: TelemetryRow[]): Promise<void> {
-    if (rows.length === 0) return;
-    await getWriteDb().transaction(
+  async writeBatch(rows: TelemetryRow[]): Promise<StateChange[]> {
+    if (rows.length === 0) return [];
+    return getWriteDb().transaction(
       async (tx) => {
         const samples = withValues(rows).map(({ meterId, ts, values: v, raw }) => ({
           meterId,
@@ -93,7 +97,7 @@ export class MySqlTelemetryStore implements TelemetryStore {
           raw: (raw ?? null) as Record<string, unknown> | null,
         }));
         if (samples.length > 0) await tx.insert(telemetry).values(samples);
-        await putNewest(tx, rows);
+        const changes = await putNewest(tx, rows);
         // By the clock as it is now: the insert may have taken its time.
         const late = lateQuarters(rows);
         if (late.length > 0) {
@@ -102,6 +106,7 @@ export class MySqlTelemetryStore implements TelemetryStore {
             .values(late.map((q) => ({ meterId: q.meterId, startAt: new Date(q.start) })))
             .onDuplicateKeyUpdate({ set: { times: sql`times + 1` } });
         }
+        return changes;
       },
       { isolationLevel: "read committed" },
     );
@@ -130,12 +135,30 @@ export class MySqlTelemetryStore implements TelemetryStore {
       )})) as readings
       from telemetry
       where meter_id in (${list(meterIds)}) and ts >= ${utc(from)} and ts < ${utc(to)}
-      order by meter_id, ts`);
+      order by meter_id, ts, id`);
     return rows.map((r) => ({
       meterId: Number(r.meterId),
       at: Number(r.sec) * 1000,
       values: (typeof r.readings === "string" ? JSON.parse(r.readings) : r.readings) as Record<string, number>,
     }));
+  }
+
+  async nearest(wanted: MetricOf[], side: "before" | "from", at: number, withinMs: number): Promise<Array<MetricOf & Reading>> {
+    assertValidMetricKeys(wanted.map((w) => w.key));
+    const [time, order] =
+      side === "before" ? [sql`ts < ${utc(at)} and ts >= ${utc(at - withinMs)}`, sql`desc`] : [sql`ts >= ${utc(at)} and ts < ${utc(at + withinMs)}`, sql`asc`];
+    const found: Array<MetricOf & Reading> = [];
+    await inParts(wanted, 100, async (part) => {
+      const ones = part.map(
+        ({ meterId, key }) => sql`(
+        select meter_id as meterId, ${key} as metric, unix_timestamp(ts) as sec, ${metric(key)} as value from telemetry
+        where meter_id = ${meterId} and ${time} and ${metric(key)} is not null order by ts ${order}, id ${order} limit 1)`,
+      );
+      for (const r of await query(sql.join(ones, sql` union all `))) {
+        found.push({ meterId: Number(r.meterId), key: String(r.metric), at: Number(r.sec) * 1000, value: Number(r.value) });
+      }
+    });
+    return found;
   }
 
   async buckets(meterId: number, keys: string[], from: number, to: number, bucketSec: number): Promise<Bucket[]> {

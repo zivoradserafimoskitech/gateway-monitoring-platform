@@ -49,6 +49,7 @@ import {
   orgs,
   reportSchedules,
   sites,
+  stateChanges,
   tariffPeriods,
   tariffPrices,
   tariffs,
@@ -172,7 +173,8 @@ async function sectionsOf(job: DataExport): Promise<Section[]> {
   add("alarmSuppressions", alarmSuppressions, eq(alarmSuppressions.orgId, orgId));
   add("alarms", alarms, ofHardware(alarms.meterId, alarms.gatewayId));
   add("alarmNotifications", alarmNotifications, eq(alarmNotifications.orgId, orgId));
-  add("commands", commands, ofHardware(commands.meterId, commands.gatewayId));
+  add("stateChanges", stateChanges, ofDevices(stateChanges.meterId));
+  add("commands", commands, eq(commands.orgId, orgId)); // of deleted devices too
   add("auditLog", auditLog, eq(auditLog.orgId, orgId));
   if (job.includeTelemetry && job.rangeFrom && job.rangeTo) {
     // Every column, not our idea of the interesting ones, and through the

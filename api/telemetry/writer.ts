@@ -10,7 +10,7 @@
 // deletion of its file. That changes neither energies nor averages much.
 import fs from "node:fs";
 import path from "node:path";
-import type { TelemetryRow, TelemetryStore } from "./types";
+import type { StateChange, TelemetryRow, TelemetryStore } from "./types";
 
 const settings = {
   /** Samples of this time are written together. */
@@ -95,6 +95,7 @@ export class BatchWriter {
   };
 
   private readonly store: TelemetryStore;
+  private readonly changed: (changes: StateChange[]) => void;
   private readonly dir: string;
   private readonly max: WriterSettings;
   private pending: TelemetryRow[] = [];
@@ -109,8 +110,14 @@ export class BatchWriter {
   private wake: (() => void) | null = null;
   private readonly timer: NodeJS.Timeout;
 
-  constructor(store: TelemetryStore, { walDir = "", ...own }: { walDir?: string } & Partial<WriterSettings> = {}) {
+  /** `changed` is told of the states that are others after a write. */
+  constructor(
+    store: TelemetryStore,
+    { walDir = "", ...own }: { walDir?: string } & Partial<WriterSettings> = {},
+    changed: (changes: StateChange[]) => void = () => undefined,
+  ) {
     this.store = store;
+    this.changed = changed;
     this.dir = walDir;
     this.max = { ...settings, ...own };
     if (this.dir) this.takeOver();
@@ -310,8 +317,9 @@ export class BatchWriter {
         console.error("[telemetry] the store does not answer, the samples are kept");
       }, HANGS_MS);
       try {
-        await this.store.writeBatch(rows);
+        const changes = await this.store.writeBatch(rows);
         this.stats.stuckSince = null;
+        if (changes.length > 0) this.changed(changes);
       } catch (e) {
         // Is it the store, or something in these samples? If anything can be
         // written at all, they are halved until the one in question is found.

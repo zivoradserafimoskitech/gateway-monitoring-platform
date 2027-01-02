@@ -37,6 +37,9 @@ const REPEAT_AT_REST_MS = 60 * 60_000;
 const SAME = 0.01;
 const same = (a: number | null, b: number): boolean => a !== null && Math.abs(a - b) < SAME;
 
+/** Nothing new for the device: it has been told this, and has confirmed it. */
+export const isRepeat = (row: EmsDeviceState | null, want: Want): boolean => row?.status === "ok" && same(row.applied, want.target);
+
 const noted = (row: EmsDeviceState, want: Want): boolean =>
   same(row.target, want.target) &&
   row.source === want.source &&

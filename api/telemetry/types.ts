@@ -30,7 +30,19 @@ export interface TelemetryRow {
   ts: Date;
   values: Decoded["values"];
   rejected?: Decoded["rejected"];
+  /** Those of the values that are states and no amounts. */
+  states?: string[];
   raw?: unknown;
+}
+
+/** A state of a device that was another one before. */
+export interface StateChange {
+  meterId: number;
+  metric: string;
+  /** Epoch ms of the first value that says so. */
+  at: number;
+  was: number;
+  value: number;
 }
 
 /** One metric: the value and when it was taken. */
@@ -38,6 +50,12 @@ export interface Reading {
   value: number;
   /** Epoch ms. */
   at: number;
+}
+
+/** One metric of one device. */
+export interface MetricOf {
+  meterId: number;
+  key: string;
 }
 
 /** A device's newest value of each metric. */
@@ -130,8 +148,9 @@ export interface Expired {
 
 // Times are epoch ms; `from` is included and `to` is not.
 export interface TelemetryStore {
-  /** Samples, the newest values and the notes about late ones: all, or none. */
-  writeBatch(rows: TelemetryRow[]): Promise<void>;
+  /** Samples, the newest values and the notes about late ones: all, or none.
+   *  Returns the states that are not what they were, by what was the newest. */
+  writeBatch(rows: TelemetryRow[]): Promise<StateChange[]>;
 
   /** The newest value of each metric, however old. */
   newest(meterIds: number[]): Promise<Map<number, Newest>>;
@@ -141,6 +160,9 @@ export interface TelemetryStore {
   forgetNewest(meterIds: number[]): Promise<void>;
   /** In order of device and time. */
   samples(meterIds: number[], from: number, to: number): Promise<Sample[]>;
+  /** Of each of these the last value before a moment, or the first from it on,
+   *  where there is one within `withinMs`. */
+  nearest(wanted: MetricOf[], side: "before" | "from", at: number, withinMs: number): Promise<Array<MetricOf & Reading>>;
   /** Straight from the samples, for times that are not made of quarters. Of a
    *  counter, the highest value it showed. */
   buckets(meterId: number, keys: string[], from: number, to: number, bucketSec: number): Promise<Bucket[]>;

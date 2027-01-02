@@ -84,7 +84,7 @@ describe.skipIf(!MYSQL_TEST_URL)("alarm rules", () => {
     await sample(255);
     const [alarm] = await all();
     const { closeAlarms } = await import("../api/alarms/system");
-    await closeAlarms(eq(alarms.id, alarm.id), 7);
+    await closeAlarms(eq(alarms.id, alarm.id), { by: 7 });
     expect(await all()).toMatchObject([{ status: "resolved", resolvedBy: 7 }]);
     later(60);
     await sample(255);
@@ -304,9 +304,7 @@ describe.skipIf(!MYSQL_TEST_URL)("alarm rules", () => {
 
   it("calls a quantity of a profile as the profile does", async () => {
     await addRule({ name: "Rack", metric: "rackTemp", threshold: 40 });
-    await watch.check(meter, { rackTemp: 41.2 }, [
-      { key: "rackTemp", label: "Rack temperature", unit: "°C" },
-    ]);
+    await watch.check(meter, { rackTemp: 41.2 }, { quantities: [{ key: "rackTemp", label: "Rack temperature", unit: "°C" }] });
     expect(await all()).toMatchObject([{ message: "Rack: Rack temperature is 41.2 °C, above 40 °C" }]);
   });
 });

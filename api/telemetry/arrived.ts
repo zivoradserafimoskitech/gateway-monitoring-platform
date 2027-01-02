@@ -1,7 +1,7 @@
 // What a batch of samples changes besides adding them: the same for both stores.
 import { quarterOf, QUARTER_MS, type Spread, type Summary } from "./summary";
 import { parseJson } from "../queries/json";
-import type { Bucket, Newest, Reason, TelemetryRow } from "./types";
+import type { Bucket, Newest, Reason, StateChange, TelemetryRow } from "./types";
 
 /** A quarter is summarised some time after it is over (upkeep.ts). What comes
  *  later than this may be too late for that, and is noted. */
@@ -52,10 +52,18 @@ export function asNewest(row: { readings: unknown; rejected: unknown }): Newest 
 const since = <T>(all: Record<string, T>, at: (item: T) => number, from: number): Record<string, T> =>
   Object.fromEntries(Object.entries(all).filter(([, item]) => at(item) > from));
 
-/** The newest of each device after these samples, where they change any. */
-export function updated(stored: Map<number, Stored>, rows: TelemetryRow[], now = Date.now()): Array<{ meterId: number } & Stored> {
+export interface Update {
+  /** The newest of each device that has anything new. */
+  newest: Array<{ meterId: number } & Stored>;
+  /** The states that changed, in the order in which they came. */
+  changes: StateChange[];
+}
+
+/** What is different after these samples. */
+export function updated(stored: Map<number, Stored>, rows: TelemetryRow[], now = Date.now()): Update {
   const changed = new Map<number, Stored>();
-  for (const { meterId, ts, values, rejected = {} } of rows) {
+  const changes: StateChange[] = [];
+  for (const { meterId, ts, values, rejected = {}, states = [] } of rows) {
     const at = ts.getTime();
     if (at > now + CLOCK_SKEW_MS) continue;
     let device = changed.get(meterId);
@@ -65,7 +73,11 @@ export function updated(stored: Map<number, Stored>, rows: TelemetryRow[], now =
     }
     for (const [key, value] of Object.entries(values)) {
       if (typeof value !== "number" || !Number.isFinite(value)) continue;
-      if (!device.readings[key] || device.readings[key][1] <= at) device.readings[key] = [value, at];
+      const last = device.readings[key];
+      if (!last || last[1] <= at) {
+        if (last && last[0] !== value && states.includes(key)) changes.push({ meterId, metric: key, at, was: last[0], value });
+        device.readings[key] = [value, at];
+      }
       if (device.rejected[key]?.[0] <= at) delete device.rejected[key];
     }
     for (const [key, [reason, value]] of Object.entries(rejected)) {
@@ -73,13 +85,14 @@ export function updated(stored: Map<number, Stored>, rows: TelemetryRow[], now =
       if (at >= known) device.rejected[key] = [at, reason, value];
     }
   }
-  return [...changed]
+  const newest = [...changed]
     .filter(([, d]) => Object.keys(d.readings).length + Object.keys(d.rejected).length > 0)
     .sort(([a], [b]) => a - b)
     .map(([meterId, { readings, rejected }]) => {
       const from = Math.max(...Object.values(readings).map(([, at]) => at), ...Object.values(rejected).map(([at]) => at)) - GONE_MS;
       return { meterId, readings: since(readings, ([, at]) => at, from), rejected: since(rejected, ([at]) => at, from) };
     });
+  return { newest, changes };
 }
 
 /** Rows that a query gave for summaries. The stats wanted are in s0, s1, … */

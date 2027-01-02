@@ -94,7 +94,7 @@ describe.skipIf(!MYSQL_TEST_URL)("messages about alarms", () => {
     expect(await system.openAlarm({ meterId: meter.a.id, metric, message: `${metric} is wrong`, severity: "warning", ...over })).toBe(true);
     return (await db.select({ id: alarms.id }).from(alarms).orderBy(asc(alarms.id))).at(-1)!.id;
   };
-  const close = (id: number, by: number | null = null) => system.closeAlarms(eq(alarms.id, id), by);
+  const close = (id: number, by: number | null = null) => system.closeAlarms(eq(alarms.id, id), { by });
   const rows = () => db.select().from(alarmNotifications).orderBy(asc(alarmNotifications.id));
   const alarmRow = async (id: number) => (await db.select().from(alarms).where(eq(alarms.id, id)))[0];
   const texts = () => receiver.at("/telegram").map((r) => String(r.body.text));

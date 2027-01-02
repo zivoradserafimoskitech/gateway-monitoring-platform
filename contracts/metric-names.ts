@@ -61,6 +61,9 @@ const KNOWN: Record<string, [name: string, unit: string]> = {
   // What only some makers say.
   ratedPowerKw: ["Rated power", "kW"],
   activePowerLimitPct: ["Power limit", "%"],
+  activePowerSetpointKw: ["Power setpoint", "kW"],
+  batteryPowerSetpointKw: ["Battery power setpoint", "kW"],
+  chargeDischargePowerKw: ["Power of charging or discharging", "kW"],
   activePowerLimitOn: ["Power limit in force", ""],
   vendorStatusCode: ["State, in the maker's numbers", ""],
   faultCode2: ["Further faults", ""],

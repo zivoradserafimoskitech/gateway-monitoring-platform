@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TelemetryRow, TelemetryStore } from "../api/telemetry/types";
+import type { StateChange, TelemetryRow, TelemetryStore } from "../api/telemetry/types";
 import { BatchWriter, type WriterSettings } from "../api/telemetry/writer";
 
 const T = Date.parse("2026-12-01T00:00:00Z");
@@ -18,13 +18,15 @@ class Store {
   away = false;
   refuses = (_: TelemetryRow) => false;
   hold: Promise<void> | null = null;
+  changes: StateChange[] = [];
 
-  async writeBatch(rows: TelemetryRow[]): Promise<void> {
+  async writeBatch(rows: TelemetryRow[]): Promise<StateChange[]> {
     await this.hold;
     if (this.away) throw new Error("connect ECONNREFUSED");
     if (rows.some(this.refuses)) throw new Error("Data too long for column");
     this.written.push(...rows);
     this.batches.push(rows.length);
+    return this.changes;
   }
   async probe(): Promise<void> {
     if (this.away) throw new Error("connect ECONNREFUSED");
@@ -40,8 +42,8 @@ describe("samples on their way into the store", () => {
   let dir: string;
   let store: Store;
   const open: BatchWriter[] = [];
-  const writer = (own: { walDir?: string } & Partial<WriterSettings> = {}, into = store) => {
-    const w = new BatchWriter(into as unknown as TelemetryStore, { walDir: dir, flushMs: 60_000, ...own });
+  const writer = (own: { walDir?: string } & Partial<WriterSettings> = {}, into = store, changed?: (changes: StateChange[]) => void) => {
+    const w = new BatchWriter(into as unknown as TelemetryStore, { walDir: dir, flushMs: 60_000, ...own }, changed);
     open.push(w);
     return w;
   };
@@ -59,6 +61,22 @@ describe("samples on their way into the store", () => {
     for (const w of open.splice(0)) await w.drain(1000);
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("say which states have changed, once they are stored", async () => {
+    const told: StateChange[][] = [];
+    const w = writer({}, store, (changes) => told.push(changes));
+    w.push(row(1));
+    await w.flush();
+    expect(told).toEqual([]); // none has
+    store.changes = [{ meterId: 2, metric: "statusCode", at: T, was: 0, value: 1 }];
+    store.away = true;
+    w.push(row(2));
+    await w.flush();
+    expect(told).toEqual([]);
+    store.away = false;
+    await w.flush();
+    await vi.waitFor(() => expect(told).toEqual([store.changes]), 5_000);
   });
 
   it("go in together, and leave no file behind", async () => {

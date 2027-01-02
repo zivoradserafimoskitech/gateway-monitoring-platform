@@ -45,8 +45,9 @@ export class FaultWatch {
    *  one of the next is judged. */
   private judging = new Set<number>();
 
-  /** Judge the new values of a device. Throws when that could not be done. */
-  async check(meter: Meter, profile: Profile | undefined, values: Record<string, number>): Promise<void> {
+  /** Judge the new values of a device, measured `at`: then an alarm begins, or is
+   *  over. Throws when that could not be done. */
+  async check(meter: Meter, profile: Profile | undefined, values: Record<string, number>, at = Date.now()): Promise<void> {
     const states = profile?.states ?? {};
     const faults = new Map<string, Fault>();
     for (const [key, def] of Object.entries(states)) {
@@ -63,8 +64,8 @@ export class FaultWatch {
     if (begun.length + ended.length === 0 || this.judging.has(meter.id)) return;
     this.judging.add(meter.id);
     try {
-      for (const name of ended) await this.over(meter.id, name);
-      for (const [name, fault] of begun) await this.raise(meter, profile!, name, fault);
+      for (const name of ended) await this.over(meter.id, name, at);
+      for (const [name, fault] of begun) await this.raise(meter, profile!, name, fault, at);
     } finally {
       this.judging.delete(meter.id);
     }
@@ -98,7 +99,7 @@ export class FaultWatch {
     this.put(await this.known.get(), meterId, name, there);
   }
 
-  private async raise(meter: Meter, profile: Profile, name: string, { key, code, text, level, bit }: Fault): Promise<void> {
+  private async raise(meter: Meter, profile: Profile, name: string, { key, code, text, level, bit }: Fault, at: number): Promise<void> {
     const now = Date.now();
     // Not during planned work. Nothing is remembered then, so it is raised
     // afterwards if the device still says it.
@@ -120,7 +121,7 @@ export class FaultWatch {
             severity: level,
             message: deviceFaultText(what, code, bit).slice(0, 500),
             status: "active",
-            triggeredAt: new Date(now),
+            triggeredAt: new Date(at),
           })
           .$returningId();
       } catch (err) {
@@ -131,9 +132,9 @@ export class FaultWatch {
     if (id !== null) await announce(id);
   }
 
-  private async over(meterId: number, name: string): Promise<void> {
+  private async over(meterId: number, name: string, at: number): Promise<void> {
     // The alarm first: if this stops half-way, the next value ends it.
-    await closeAlarms(and(isNull(alarms.ruleId), eq(alarms.meterId, meterId), eq(alarms.metric, name)));
+    await closeAlarms(and(isNull(alarms.ruleId), eq(alarms.meterId, meterId), eq(alarms.metric, name)), { at });
     await getDb()
       .delete(deviceFaults)
       .where(and(eq(deviceFaults.meterId, meterId), eq(deviceFaults.metric, name)));

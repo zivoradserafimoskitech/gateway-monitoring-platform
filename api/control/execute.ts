@@ -19,10 +19,10 @@
 //  6. AUDIT: every attempt has a row in `commands`, written before it starts.
 //
 // Role checks are the callers' (tRPC: operator).
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, inArray, lt } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { commands, deviceProfiles, meters } from "@db/schema";
-import type { Meter } from "@db/schema";
+import type { InsertCommand, Meter } from "@db/schema";
 import type { ModbusUnit } from "../lib/modbus-tcp";
 import { isModbusException, isRequestTimeout } from "../poller/backoff";
 import { emit } from "../webhooks/dispatch";
@@ -241,12 +241,30 @@ export async function executeControl(
   return withWarn({ ...result, detail: `${shown}: ${result.detail}` });
 }
 
+/** What every row about a device says. */
+export const rowFor = (meter: Meter, kind: "control" | "stop" | "release", userId: number | null): InsertCommand => ({
+  gatewayId: meter.gatewayId,
+  meterId: meter.id,
+  orgId: meter.orgId,
+  kind,
+  payloadHex: "-",
+  topic: `control:${meter.model}`,
+  status: "sent",
+  createdAt: new Date(),
+  userId,
+});
+
+export const put = async (command: InsertCommand): Promise<number> => (await getDb().insert(commands).values(command).$returningId())[0].id;
+
 export interface LogOptions {
   /** Which strategy is writing (plan:<source>, peak:<id>, …). Without one it
    *  is a person, or something acting for one. */
   origin?: string;
   stopping?: boolean;
   lettingGo?: boolean;
+  /** The device has this value already: it is written once more to be sure,
+   *  and that is worth a line only when the device does not take it. */
+  again?: boolean;
 }
 
 /**
@@ -263,29 +281,21 @@ export async function executeAndLog(
   key: string,
   value: number,
   userId: number | null,
-  { origin, stopping, lettingGo }: LogOptions = {},
+  { origin, stopping, lettingGo, again = false }: LogOptions = {},
 ): Promise<ControlResult & { status: LiveControlStatus }> {
-  const db = getDb();
-  const [{ id: commandId }] = await db
-    .insert(commands)
-    .values({
-      gatewayId: meter.gatewayId,
-      meterId: meter.id,
-      kind: "control",
-      payloadHex: "-",
-      topic: `control:${meter.model}`,
-      status: "sent",
-      userId,
-      controlKey: key,
-      controlValue: value,
-      origin: origin ?? null,
-    })
-    .$returningId();
+  const command: InsertCommand = {
+    ...rowFor(meter, "control", userId),
+    controlKey: key,
+    controlValue: value,
+    origin: origin ?? null,
+    automatic: origin !== undefined && userId === null,
+  };
+  let commandId = again ? null : await put(command);
   const close = async (status: LiveControlStatus, detail: string): Promise<void> => {
-    await db
-      .update(commands)
-      .set({ status, result: `${origin ? `${origin} ` : ""}${detail}`.slice(0, 500), respondedAt: new Date() })
-      .where(eq(commands.id, commandId));
+    const outcome = { status, result: detail.slice(0, 500), respondedAt: new Date() };
+    if (commandId !== null) await getDb().update(commands).set(outcome).where(eq(commands.id, commandId));
+    else if (status === "ok") return;
+    else commandId = await put({ ...command, ...outcome });
     // §9.15: the event an auditor asks for, emitted where the audit row is
     // written so the two cannot disagree. A refused write is the interesting
     // one for an integration: it is how an emergency stop or a failed
@@ -330,7 +340,7 @@ export async function closeLostCommands(now = Date.now()): Promise<number> {
       result: "no result was recorded: the server stopped while the command was running. The device may have carried it out.",
       respondedAt: new Date(now),
     })
-    .where(and(eq(commands.status, "sent"), eq(commands.kind, "control"), lt(commands.createdAt, new Date(now - LOST_AFTER_MS))));
+    .where(and(eq(commands.status, "sent"), inArray(commands.kind, ["control", "stop"]), lt(commands.createdAt, new Date(now - LOST_AFTER_MS))));
   return res.affectedRows;
 }
 

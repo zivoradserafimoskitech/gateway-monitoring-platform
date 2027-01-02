@@ -1,10 +1,12 @@
 // What becomes of the samples: each quarter of an hour is summarised once it is
-// over, and samples are deleted when they are old enough.
+// over, the states in which devices were are compared with what was put down
+// about them, and samples are deleted when they are old enough.
 //
 // One replica at a time does this, every minute, in small steps that can be
-// repeated: a summary depends on nothing but the samples of its own quarter.
+// repeated: what comes out depends on nothing but the samples.
 import { eq, isNotNull } from "drizzle-orm";
 import { meters, orgs } from "@db/schema";
+import { putRight } from "../events/states";
 import { env } from "../lib/env";
 import { guarded } from "../lib/error-reporting";
 import { withLease } from "../lib/leader";
@@ -27,12 +29,17 @@ const DAY_MS = 24 * HOUR_MS;
 
 const hourOf = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
 
-/** Summarise the samples of these devices from the beginning of an hour. */
-async function summariseHours(store: TelemetryStore, meterIds: number[], from: number, to: number): Promise<void> {
+/** Summarise the samples of these devices from the beginning of an hour.
+ *  `done`: up to where that has been done before. */
+async function summariseHours(store: TelemetryStore, meterIds: number[], from: number, to: number, done?: number): Promise<void> {
   for (let i = 0; i < meterIds.length; i += DEVICES_AT_ONCE) {
     const ids = meterIds.slice(i, i + DEVICES_AT_ONCE);
-    const quarters = summarise(await store.samples(ids, from, to));
+    const samples = await store.samples(ids, from, to);
+    const quarters = summarise(samples);
     if (quarters.length === 0) continue;
+    // What is not done yet has its turn later. Its samples may be coming in now.
+    const ready = Math.min(to, done ?? to);
+    await putRight(store, ready < to ? samples.filter((s) => s.at < ready) : samples, { from, to: ready, until: done });
     // Hours that were summarised before there were quarters make way for them,
     // unless some of their samples have been deleted since.
     const hours = new Map((await store.summaries(ids, from, to, {})).filter((s) => s.minutes === 60).map((s) => [`${s.meterId}/${s.start}`, s]));
@@ -52,7 +59,7 @@ async function summariseHours(store: TelemetryStore, meterIds: number[], from: n
 }
 
 /** Quarters that got samples after they were summarised, once more. */
-async function summariseLate(store: TelemetryStore, notes: LateNote[]): Promise<void> {
+async function summariseLate(store: TelemetryStore, notes: LateNote[], done: number): Promise<void> {
   // One gateway that was away sends hours of samples of all its devices: the
   // same hours of several devices are read together.
   const hours = new Map<number, Set<number>>();
@@ -74,7 +81,7 @@ async function summariseLate(store: TelemetryStore, notes: LateNote[]): Promise<
       else together.set(key, { from, to, meterIds: [meterId] });
     }
   }
-  for (const { from, to, meterIds } of together.values()) await summariseHours(store, meterIds, from, to);
+  for (const { from, to, meterIds } of together.values()) await summariseHours(store, meterIds, from, to, done);
 }
 
 /** How long each organisation keeps its samples. By whole days: whatever day it
@@ -124,7 +131,9 @@ export async function upkeep(now = Date.now(), store = getTelemetryStore()): Pro
   while (done.to < ready) {
     const to = Math.min(ready, done.to + STEP_MS);
     for (let i = 0; i < ids.length; i += DEVICES_AT_ONCE) {
-      await store.saveSummaries(summarise(await store.samples(ids.slice(i, i + DEVICES_AT_ONCE), done.to, to)));
+      const samples = await store.samples(ids.slice(i, i + DEVICES_AT_ONCE), done.to, to);
+      await store.saveSummaries(summarise(samples));
+      await putRight(store, samples, { from: done.to, to });
     }
     done = { ...done, to };
     await store.saveProgress(done);
@@ -135,7 +144,7 @@ export async function upkeep(now = Date.now(), store = getTelemetryStore()): Pro
     // Earlier ones are among the past that is still to be done, later ones will
     // be read when their time comes.
     const { from, to } = done;
-    await summariseLate(store, notes.filter((n) => n.start >= (from ?? 0) && n.start < to));
+    await summariseLate(store, notes.filter((n) => n.start >= (from ?? 0) && n.start < to), to);
     await store.settled(notes);
   }
 

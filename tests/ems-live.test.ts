@@ -299,8 +299,8 @@ describe.skipIf(!MYSQL_TEST_URL)("the energy controller on a site", () => {
     for (let i = 0; i < 4; i++) await round();
     expect(batteryKw()).toBe(0);
     await expect(execute.executeAndLog(await loadMeter(db, bess.id), "dischargePowerKw", 5, 7)).rejects.toThrow("emergency stop");
-    await stop.releaseStop(bess.id);
-    await stop.releaseStop(pv.id);
+    await stop.releaseStop(bess, 7);
+    await stop.releaseStop(pv, 7);
     site.load = 200;
     await round();
     expect(batteryKw()).toBe(20); // its schedule still holds

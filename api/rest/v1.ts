@@ -12,6 +12,8 @@
 //   PUT /api/v1/tariffs/:id/prices   day-ahead prices for the built-in optimizer
 //   GET /api/v1/alarms[?status=]     alarms (default: active)
 //                                    [&limit=&cursor=] opt-in keyset paging
+//   GET /api/v1/events               what has happened, the newest first
+//                                    [?kinds=&device=&site=&from=&to=&limit=&cursor=]
 //
 //   GET /api/v1/openapi.json       §9.13: the machine-readable spec
 //
@@ -22,10 +24,11 @@
 // response carries X-RateLimit-Limit / -Remaining / -Scope. Over the limit is
 // a 429 with Retry-After.
 import { Hono, type Context } from "hono";
-import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, lt, or, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { parseJson } from "../queries/json";
 import { alarms, deviceProfiles, gateways, meters, sites, tariffs } from "@db/schema";
+import { visibleAlarms } from "../alarms/located";
 import type { ControllableMap } from "../control/encode";
 import { powerChannel } from "../ems/power";
 import { importPrices, MAX_PRICES, type ImportedPrice } from "../ems/prices";
@@ -38,7 +41,9 @@ import { consume } from "./rate-limit-store";
 import { openApiSpec } from "./openapi";
 import { scopesOf, type ApiScope } from "@contracts/api-scopes";
 import { asDeviceType, ENERGY_FLOWS, PRIMARY_POWER_KEY } from "@contracts/devices";
+import { EVENT_KINDS, eventText, type EventKind } from "@contracts/events";
 import { modelName } from "@contracts/profiles";
+import { asCursor, events } from "../events/list";
 
 type Vars = {
   Variables: { apiKey: { id: number; name: string; orgId: number | null; scopes: string[] | null } };
@@ -557,20 +562,6 @@ restV1.get("/alarms", async (c) => {
   const status = c.req.query("status") ?? "active";
   const valid = ["active", "acknowledged", "resolved", "all"];
   if (!valid.includes(status)) return c.json({ error: `status must be one of ${valid.join("|")}` }, 400);
-  const db = getDb();
-  // v8/D2: scope to the key's org through the meter (or the gateway for
-  // meter-less alarms).
-  const org = c.get("apiKey").orgId ?? -1;
-  const [mRows, gRows] = await Promise.all([
-    db.select({ id: meters.id }).from(meters).where(eq(meters.orgId, org)),
-    db.select({ id: gateways.id }).from(gateways).where(eq(gateways.orgId, org)),
-  ]);
-  const mIds = mRows.map((r) => r.id);
-  const gIds = gRows.map((r) => r.id);
-  const orgScope =
-    mIds.length || gIds.length
-      ? or(mIds.length ? inArray(alarms.meterId, mIds) : undefined, gIds.length ? and(isNull(alarms.meterId), inArray(alarms.gatewayId, gIds)) : undefined)
-      : eq(alarms.meterId, -1);
   const cols = {
     id: alarms.id,
     meterId: alarms.meterId,
@@ -600,13 +591,13 @@ restV1.get("/alarms", async (c) => {
       )
     : undefined;
   const take = limit ?? 500;
-  const rows = await db
+  const rows = await getDb()
     .select(cols)
     .from(alarms)
     .where(
       and(
         status === "all" ? undefined : eq(alarms.status, status as "active" | "acknowledged" | "resolved"),
-        orgScope,
+        await visibleAlarms({ orgId: c.get("apiKey").orgId, isSuperadmin: false }),
         after,
       ),
     )
@@ -619,5 +610,38 @@ restV1.get("/alarms", async (c) => {
   return c.json({
     alarms: items,
     nextCursor: hasMore && last ? `${new Date(last.triggeredAt).getTime()}_${last.id}` : null,
+  });
+});
+
+// What has happened: states of devices, alarms and commands in one order.
+// Always in pages: there is no end to it.
+restV1.get("/events", async (c) => {
+  const orgId = c.get("apiKey").orgId ?? -1;
+  const { kinds: kindsRaw, device, site, from: fromRaw, to: toRaw, cursor: cursorRaw, limit: limitRaw } = c.req.query();
+  const kinds = kindsRaw === undefined ? [...EVENT_KINDS] : kindsRaw.split(",").map((k) => k.trim());
+  const isKind = (k: string): k is EventKind => (EVENT_KINDS as readonly string[]).includes(k);
+  if (!kinds.every(isKind)) return c.json({ error: `kinds must be some of ${EVENT_KINDS.join(",")}` }, 400);
+  const time = (raw: string | undefined) => (raw === undefined ? undefined : new Date(raw));
+  const [from, to] = [time(fromRaw), time(toRaw)];
+  if ([from, to].some((t) => t && Number.isNaN(t.getTime()))) return c.json({ error: "unparsable from/to — use ISO8601" }, 400);
+  const cursor = cursorRaw === undefined ? null : asCursor(cursorRaw);
+  if (cursorRaw !== undefined && cursor === null) return c.json({ error: "cursor must be the nextCursor of the page before" }, 400);
+  const limit = limitRaw === undefined ? 100 : pageLimit(limitRaw);
+  if (limit === null) return c.json({ error: `limit must be an integer in 1..${MAX_PAGE}` }, 400);
+
+  const db = getDb();
+  const [meterId, siteId] = [device, site].map((raw) => (raw === undefined ? undefined : Number(raw)));
+  if (meterId !== undefined) {
+    const [own] = Number.isInteger(meterId) ? await db.select({ id: meters.id }).from(meters).where(and(eq(meters.id, meterId), eq(meters.orgId, orgId))) : [];
+    if (!own) return c.json({ error: "device not found" }, 404);
+  }
+  if (siteId !== undefined) {
+    const [own] = Number.isInteger(siteId) ? await db.select({ id: sites.id }).from(sites).where(and(eq(sites.id, siteId), eq(sites.orgId, orgId))) : [];
+    if (!own) return c.json({ error: "site not found" }, 404);
+  }
+  const page = await events({ orgId, isSuperadmin: false }, { kinds, meterId, siteId, from, to, cursor, limit });
+  return c.json({
+    events: page.events.map(({ organization: _, ...e }) => ({ ...e, text: eventText(e, "en") })),
+    nextCursor: page.next,
   });
 });

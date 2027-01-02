@@ -423,13 +423,13 @@ export const alarms = mysqlTable(
     // alarm is still here — the record of the condition is not the thing
     // anyone wanted silenced.
     suppressedReason: varchar("suppressed_reason", { length: 255 }),
-    triggeredAt: timestamp("triggered_at").notNull().defaultNow(),
+    triggeredAt: timestamp("triggered_at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
     // When it was handed to the channels. NULL: nobody has been told yet, and
     // the sweep (api/alarms/announce.ts) does so as soon as nothing silences it.
     announcedAt: timestamp("announced_at"),
-    acknowledgedAt: timestamp("acknowledged_at"),
+    acknowledgedAt: timestamp("acknowledged_at", { fsp: 3 }),
     acknowledgedBy: bigint("acknowledged_by", { mode: "number", unsigned: true }),
-    resolvedAt: timestamp("resolved_at"),
+    resolvedAt: timestamp("resolved_at", { fsp: 3 }),
     // The person who closed it. NULL: the condition ended by itself.
     resolvedBy: bigint("resolved_by", { mode: "number", unsigned: true }),
     // v5 #7: race-proof alarm dedup. While an alarm is active/acknowledged this
@@ -445,11 +445,32 @@ export const alarms = mysqlTable(
     index("alarms_status_idx").on(t.status),
     index("alarms_meter_idx").on(t.meterId),
     index("alarms_gateway_idx").on(t.gatewayId),
+    index("alarms_triggered_idx").on(t.triggeredAt),
+    index("alarms_acknowledged_idx").on(t.acknowledgedAt),
+    index("alarms_resolved_idx").on(t.resolvedAt),
     uniqueIndex("alarms_active_dedup_uniq").on(t.activeDedupKey),
   ],
 );
 export type Alarm = typeof alarms.$inferSelect;
 export type InsertAlarm = typeof alarms.$inferInsert;
+
+/** The states of devices, each time one changed: from `at` on it was `value`,
+ *  and before that `was`. See api/events/states.ts. */
+export const stateChanges = mysqlTable(
+  "state_changes",
+  {
+    id: serial("id").primaryKey(),
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
+    metric: varchar("metric", { length: 64 }).notNull(),
+    at: timestamp("at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    was: double("was").notNull(),
+    value: double("value").notNull(),
+    /** After this one, nothing more was put down about that state on that day. */
+    tooMany: boolean("too_many").notNull().default(false),
+  },
+  (t) => [index("state_changes_meter_idx").on(t.meterId, t.at), index("state_changes_at_idx").on(t.at)],
+);
+export type StateRow = typeof stateChanges.$inferSelect;
 
 // The faults in which devices say they are, as long as each lasts
 // (api/alarms/faults.ts). `metric` is the quantity and the code, as in the alarm:
@@ -544,11 +565,14 @@ export const commands = mysqlTable(
     id: serial("id").primaryKey(),
     gatewayId: bigint("gateway_id", { mode: "number", unsigned: true }).notNull(),
     meterId: bigint("meter_id", { mode: "number", unsigned: true }),
-    kind: varchar("kind", { length: 64 }).notNull(), // readNow | custom | control
+    /** Whose device it was: the row is kept when the device is deleted. */
+    orgId: bigint("org_id", { mode: "number", unsigned: true }),
+    // readNow | custom | control; stop | release: the emergency stop itself.
+    kind: varchar("kind", { length: 64 }).notNull(),
     payloadHex: varchar("payload_hex", { length: 2048 }).notNull(),
     topic: varchar("topic", { length: 255 }).notNull(),
     status: mysqlEnum("status", ["sent", "ok", "failed"]).notNull().default("sent"),
-    createdAt: timestamp("created_at").notNull().defaultNow(),
+    createdAt: timestamp("created_at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
     // v7/C12 control rows: who wrote what, and how it ended. For kind=control
     // topic carries "control:<model>" and payloadHex the actual FC6 frame.
     userId: bigint("user_id", { mode: "number", unsigned: true }),
@@ -563,14 +587,23 @@ export const commands = mysqlTable(
     reqFc: int("req_fc"),
     reqStart: int("req_start"),
     reqQuantity: int("req_quantity"),
-    respondedAt: timestamp("responded_at"),
+    respondedAt: timestamp("responded_at", { fsp: 3 }),
     // Which strategy sent it (plan:<source>, peak:<id>, …); null = a person.
     origin: varchar("origin", { length: 80 }),
+    /** Of the platform's own accord, and not because somebody asked for it. */
+    automatic: boolean("automatic").notNull().default(false),
+    /** What somebody said about it when they gave it. */
+    reason: varchar("reason", { length: 255 }),
   },
   (t) => [
     index("commands_gateway_idx").on(t.gatewayId),
     index("commands_meter_idx").on(t.meterId),
     index("commands_status_idx").on(t.status, t.createdAt),
+    index("commands_created_idx").on(t.createdAt),
+    // Those of the platform are many, those of people few: each is a list of its own.
+    index("commands_log_idx").on(t.automatic, t.createdAt),
+    index("commands_org_log_idx").on(t.orgId, t.automatic, t.createdAt),
+    index("commands_meter_log_idx").on(t.meterId, t.automatic, t.createdAt),
   ],
 );
 export type Command = typeof commands.$inferSelect;
@@ -1082,7 +1115,11 @@ export const emsPlans = mysqlTable(
     status: varchar("status", { length: 16 }).$type<"active" | "superseded" | "expired">().notNull().default("active"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
-  (t) => [index("ems_plans_meter_idx").on(t.meterId, t.status, t.validFrom), index("ems_plans_org_idx").on(t.orgId)],
+  (t) => [
+    index("ems_plans_meter_idx").on(t.meterId, t.status, t.validFrom),
+    index("ems_plans_org_idx").on(t.orgId),
+    index("ems_plans_created_idx").on(t.createdAt),
+  ],
 );
 export type EmsPlan = typeof emsPlans.$inferSelect;
 export type InsertEmsPlan = typeof emsPlans.$inferInsert;

@@ -248,6 +248,7 @@ export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ 
       requests.map((r) => ({
         gatewayId: gateway.id,
         meterId: meter.id,
+        orgId: meter.orgId,
         kind: "readNow",
         payloadHex: buildReadRequest(r.slave, r.fc as 3 | 4, r.start, r.quantity).toString("hex"),
         topic,

@@ -29,6 +29,14 @@ const BREACHES_KEPT_MS = 5_000;
 
 const NO_BREACH: BreachRecord = { breached: false, since: null, raisedAt: null };
 
+/** What there is to know about values besides themselves. */
+interface About {
+  /** Of the device's profile: the names of what the platform does not know. */
+  quantities?: Quantity[];
+  /** When they were measured, epoch ms: then an alarm begins, or is over. */
+  at?: number;
+}
+
 interface Rules {
   everybody: AlarmRule[];
   ofOrg: Map<number, AlarmRule[]>;
@@ -53,10 +61,9 @@ export class RuleWatch {
    *  one of the next is judged. */
   private judging = new Set<string>();
 
-  /** Judge the new values of a device. `quantities`: of its profile, for the
-   *  names of those the platform does not know itself. Throws when a rule could
-   *  not be judged; the others have been. */
-  async check(meter: Meter, values: Record<string, number>, quantities: Quantity[] = []): Promise<void> {
+  /** Judge the new values of a device. Throws when a rule could not be judged;
+   *  the others have been. */
+  async check(meter: Meter, values: Record<string, number>, { quantities = [], at = Date.now() }: About = {}): Promise<void> {
     const { everybody, ofOrg, ofMeter } = await this.rules.get();
     const own = meter.orgId === null ? [] : (ofOrg.get(meter.orgId) ?? []);
     const failed: unknown[] = [];
@@ -68,7 +75,7 @@ export class RuleWatch {
       if (value === undefined || !Number.isFinite(value) || this.judging.has(key)) continue;
       this.judging.add(key);
       try {
-        await this.judge(rule, meter, value, quantities);
+        await this.judge(rule, meter, value, { quantities, at });
       } catch (err) {
         failed.push(err);
       } finally {
@@ -88,7 +95,7 @@ export class RuleWatch {
   /** What is open or remembered because of a rule goes with it. */
   async forgetRule(ruleId: number, by: number | null): Promise<void> {
     this.forgetRules();
-    await closeAlarms(eq(alarms.ruleId, ruleId), by);
+    await closeAlarms(eq(alarms.ruleId, ruleId), { by });
     await getDb().delete(alarmBreachState).where(eq(alarmBreachState.ruleId, ruleId));
     this.breaches.forget();
   }
@@ -131,8 +138,9 @@ export class RuleWatch {
     this.put(await this.breaches.get(), key, is);
   }
 
-  private async judge(rule: AlarmRule, meter: Meter, value: number, quantities: Quantity[]): Promise<void> {
+  private async judge(rule: AlarmRule, meter: Meter, value: number, about: Required<About>): Promise<void> {
     const key = keyOf(rule.id, meter.id);
+    // How long something lasts goes by the clock of the platform.
     const now = Date.now();
     const known = (await this.breaches.get()).get(key);
     const breached =
@@ -144,11 +152,11 @@ export class RuleWatch {
     if (breached === null) return; // not to be found out just now
     if (!breached) {
       this.begun.delete(key);
-      if (known) await this.over(rule, meter.id);
+      if (known) await this.over(rule, meter.id, about.at);
       return;
     }
     const is = known ?? (await this.begin(rule.id, meter.id, now));
-    if (alarmTransition(is, true, now, rule.durationSec * 1000).action === "raise") await this.raise(rule, meter, value, quantities, is, now);
+    if (alarmTransition(is, true, now, rule.durationSec * 1000).action === "raise") await this.raise(rule, meter, value, about, is, now);
   }
 
   /** A breach that is new here. Another replica may have seen it before. */
@@ -174,7 +182,7 @@ export class RuleWatch {
     return is;
   }
 
-  private async raise(rule: AlarmRule, meter: Meter, value: number, quantities: Quantity[], is: BreachRecord, now: number): Promise<void> {
+  private async raise(rule: AlarmRule, meter: Meter, value: number, { quantities, at }: Required<About>, is: BreachRecord, now: number): Promise<void> {
     // Not during planned work. It is still remembered, and raised afterwards if
     // it goes on.
     if (await maintenanceAt(await placeOf(meter), now)) return;
@@ -190,7 +198,6 @@ export class RuleWatch {
       },
       value,
     ).slice(0, 500);
-    const at = new Date(now);
     let id: number | null = null;
     const claimed = await getDb().transaction(async (tx) => {
       const [asItIs] = await tx.select().from(alarmRules).where(eq(alarmRules.id, rule.id)).limit(1);
@@ -201,7 +208,7 @@ export class RuleWatch {
       }
       const [claim] = await tx
         .update(alarmBreachState)
-        .set({ raisedAt: at })
+        .set({ raisedAt: new Date(now) })
         .where(
           and(eq(alarmBreachState.ruleId, rule.id), eq(alarmBreachState.meterId, meter.id), eq(alarmBreachState.breached, true), isNull(alarmBreachState.raisedAt)),
         );
@@ -222,7 +229,7 @@ export class RuleWatch {
             severity: rule.severity,
             message,
             status: "active",
-            triggeredAt: at,
+            triggeredAt: new Date(at),
           })
           .$returningId();
       } catch (err) {
@@ -234,9 +241,9 @@ export class RuleWatch {
     if (id !== null) await announce(id);
   }
 
-  private async over(rule: AlarmRule, meterId: number): Promise<void> {
+  private async over(rule: AlarmRule, meterId: number, at: number): Promise<void> {
     // The alarm first: if this stops half-way, the next value ends it.
-    await closeAlarms(and(eq(alarms.ruleId, rule.id), eq(alarms.meterId, meterId)));
+    await closeAlarms(and(eq(alarms.ruleId, rule.id), eq(alarms.meterId, meterId)), { at });
     await getDb()
       .delete(alarmBreachState)
       .where(and(eq(alarmBreachState.ruleId, rule.id), eq(alarmBreachState.meterId, meterId)));

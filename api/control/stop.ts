@@ -5,14 +5,14 @@
 // to zero could still get through — but then a controller that had just
 // decided on 40 kW wrote it after the zero and before the lock, and the lock
 // kept it there. Now the zero is the one thing the lock lets through.
-import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { getDb } from "../queries/connection";
 import { commands, meters } from "@db/schema";
 import type { Meter } from "@db/schema";
 import { limitChannel, powerChannel, standstillWrites, LIMIT_KEY, type RegisterWrite } from "../ems/power";
 import { recordRest, recordStop } from "../ems/state";
-import { ControlError, controllableForModel, executeAndLog, LETTING_GO, type ControllableMap } from "./execute";
+import { ControlError, controllableForModel, executeAndLog, LETTING_GO, put, rowFor, type ControllableMap } from "./execute";
 
 export interface StopResult {
   /** Every setpoint that sets power has been confirmed at zero. */
@@ -26,7 +26,20 @@ export async function emergencyStop(meter: Meter, userId: number | null, reason:
     .update(meters)
     .set({ controlLockedAt: new Date(), controlLockedBy: userId, controlLockReason: reason })
     .where(eq(meters.id, meter.id));
+  // The device comes first: it is brought to zero also when this cannot be
+  // written down.
+  const id = await put({ ...rowFor(meter, "stop", userId), reason }).catch(() => null);
+  const res = await bringToZero(meter, userId);
+  if (id !== null) {
+    await getDb()
+      .update(commands)
+      .set({ status: res.stopped ? "ok" : "failed", result: res.detail.slice(0, 500), respondedAt: new Date() })
+      .where(eq(commands.id, id));
+  }
+  return res;
+}
 
+async function bringToZero(meter: Meter, userId: number | null): Promise<StopResult> {
   const map = await controllableForModel(meter.model);
   const writes = standstillWrites(map);
   if (writes.length === 0) return { stopped: false, detail: "the profile has no setpoint that could be set to zero" };
@@ -50,11 +63,12 @@ export async function emergencyStop(meter: Meter, userId: number | null, reason:
   };
 }
 
-export async function releaseStop(meterId: number): Promise<void> {
-  await getDb()
+export async function releaseStop(meter: Meter, userId: number | null): Promise<void> {
+  const [res] = await getDb()
     .update(meters)
     .set({ controlLockedAt: null, controlLockedBy: null, controlLockReason: null })
-    .where(eq(meters.id, meterId));
+    .where(and(eq(meters.id, meter.id), isNotNull(meters.controlLockedAt)));
+  if (res.affectedRows > 0) await put({ ...rowFor(meter, "release", userId), status: "ok" });
 }
 
 /** Which of these registers does not hold, as far as the platform knows, the

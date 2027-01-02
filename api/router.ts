@@ -1,5 +1,6 @@
 import { createRouter, publicQuery } from "./middleware";
 import { dashboardRouter } from "./routers/dashboard";
+import { eventsRouter } from "./routers/events";
 import { gatewaysRouter } from "./routers/gateways";
 import { metersRouter } from "./routers/meters";
 import { alarmsRouter } from "./routers/alarms";
@@ -25,6 +26,7 @@ export const appRouter = createRouter({
   gateways: gatewaysRouter,
   meters: metersRouter,
   alarms: alarmsRouter,
+  events: eventsRouter,
   reports: reportsRouter,
   profiles: profilesRouter,
   sites: sitesRouter,

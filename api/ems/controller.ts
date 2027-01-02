@@ -30,7 +30,7 @@ import { getDb } from "../queries/connection";
 import { decide, deviceKey, type SiteGridState } from "./decide";
 import { loadSnapshot, type Snapshot } from "./load";
 import { limitChannel, powerChannel, LIMIT_KEY, type RegisterWrite } from "./power";
-import { afterWrite, forgetState, nextStep, saveState, stopDue, type Channel, type Want } from "./state";
+import { afterWrite, forgetState, isRepeat, nextStep, saveState, stopDue, type Channel, type Want } from "./state";
 import { effectiveIntervalMs, validateWatchdog, watchdogDue, type WatchdogConfig } from "./watchdog";
 
 const TICK_S = parseInt(process.env.EMS_TICK_S || "30", 10);
@@ -104,7 +104,7 @@ async function perform({ meter, channel, row, want, writes, reachable }: Job): P
   if (!writes) outcome = { status: "rejected", detail: `the profile of ${modelName(meter.model)} does not say which register sets its power` };
   for (const w of writes ?? []) {
     try {
-      const res = await executeAndLog(meter, w.key, w.value, null, { origin, stopping: want.source === "stop" });
+      const res = await executeAndLog(meter, w.key, w.value, null, { origin, stopping: want.source === "stop", again: isRepeat(row, want) });
       if (res.status !== "ok") outcome = { status: "failed", detail: res.detail };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);

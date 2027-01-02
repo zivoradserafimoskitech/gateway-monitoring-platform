@@ -19,7 +19,6 @@ import {
   batteryEconomics,
   batteryHealth,
   c30Requests,
-  commands,
   commissioningSignoffs,
   curtailmentAssets,
   deviceFaults,
@@ -36,6 +35,7 @@ import {
   otaRolloutTargets,
   reportSchedules,
   sites,
+  stateChanges,
   tariffPeriods,
   tariffPrices,
   tariffs,
@@ -115,10 +115,9 @@ export async function removeDevices(devices: Meter[], { userId, force = false }:
 /**
  * Everything stored about these devices. Telemetry goes first and the device
  * itself last: when something fails in between, it is still there to be deleted
- * again. The record of what was written to it stays, unless the whole
- * organisation goes.
+ * again. The record of what was written to it stays with the organisation.
  */
-export async function forgetDevices(ids: number[], { withCommands = false, counts = {} as Counts } = {}): Promise<Counts> {
+export async function forgetDevices(ids: number[], counts: Counts = {}): Promise<Counts> {
   if (ids.length === 0) return counts;
   const db = getDb();
   const { raw, rollups } = await getTelemetryStore().deleteMeterData(ids);
@@ -131,6 +130,7 @@ export async function forgetDevices(ids: number[], { withCommands = false, count
   await deleteFrom(counts, "alarmRules", alarmRules, inArray(alarmRules.meterId, ids));
   await deleteFrom(counts, "alarmBreachState", alarmBreachState, inArray(alarmBreachState.meterId, ids));
   await deleteFrom(counts, "deviceFaults", deviceFaults, inArray(deviceFaults.meterId, ids));
+  await deleteFrom(counts, "stateChanges", stateChanges, inArray(stateChanges.meterId, ids));
   await deleteFrom(counts, "emsSchedules", emsSchedules, inArray(emsSchedules.meterId, ids));
   await deleteFrom(counts, "emsPlans", emsPlans, inArray(emsPlans.meterId, ids));
   await deleteFrom(
@@ -144,7 +144,6 @@ export async function forgetDevices(ids: number[], { withCommands = false, count
   await deleteFrom(counts, "batteryCapacityEstimates", batteryCapacityEstimates, inArray(batteryCapacityEstimates.meterId, ids));
   await deleteFrom(counts, "batteryHealth", batteryHealth, inArray(batteryHealth.meterId, ids));
   await deleteFrom(counts, "batteryEconomics", batteryEconomics, inArray(batteryEconomics.meterId, ids));
-  if (withCommands) await deleteFrom(counts, "commands", commands, inArray(commands.meterId, ids));
   // What is under way on a bus is left to end by itself: the bus is taken.
   await deleteFrom(counts, "c30Requests", c30Requests, and(inArray(c30Requests.meterId, ids), ne(c30Requests.status, "sent")));
   await db.update(sites).set({ gridMeterId: null }).where(inArray(sites.gridMeterId, ids));
@@ -167,17 +166,13 @@ async function forgetAlarms(counts: Counts, which: SQL): Promise<void> {
 // ─── Gateways ────────────────────────────────────────────────────────────────
 
 /** Everything stored about these gateways, their devices excepted. */
-export async function forgetGateways(
-  rows: Array<Pick<Gateway, "id" | "uid">>,
-  { withCommands = false, counts = {} as Counts } = {},
-): Promise<Counts> {
+export async function forgetGateways(rows: Array<Pick<Gateway, "id" | "uid">>, counts: Counts = {}): Promise<Counts> {
   if (rows.length === 0) return counts;
   const ids = rows.map((g) => g.id);
   await forgetAlarms(counts, inArray(alarms.gatewayId, ids));
   await deleteFrom(counts, "otaJobs", otaJobs, inArray(otaJobs.gatewayId, ids));
   await deleteFrom(counts, "otaRolloutTargets", otaRolloutTargets, inArray(otaRolloutTargets.gatewayId, ids));
   await deleteFrom(counts, "c30Requests", c30Requests, inArray(c30Requests.gatewayId, ids));
-  if (withCommands) await deleteFrom(counts, "commands", commands, inArray(commands.gatewayId, ids));
   // Registered hardware is expected again: it comes back when it reports.
   await getDb()
     .update(deviceRegistrations)

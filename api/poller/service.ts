@@ -88,7 +88,7 @@ async function pollDevice(task: Task): Promise<void> {
   if (refused.length === blocks.length) throw new Error(refused.join("; "));
   // The next poll does not wait for the rules: they need the database.
   const values = keep(dev, profile, decoded, at);
-  if (values) void judge(dev, profile, values);
+  if (values) void judge(dev, profile, values, at);
   task.stats.polls++;
   task.stats.lastOkAt = new Date();
   task.stats.lastError = refused.length > 0 ? refused.join("; ") : null;

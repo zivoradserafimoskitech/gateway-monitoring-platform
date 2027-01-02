@@ -1,9 +1,8 @@
 import { z } from "zod";
-import { desc } from "drizzle-orm";
-import { alarmCounts, locatedAlarms, visibleAlarms } from "../alarms/located";
+import { alarmCounts, newestAlarms, visibleAlarms } from "../alarms/located";
 import { createRouter, authed } from "../middleware";
 import { getDb } from "../queries/connection";
-import { gateways, meters, alarms, sites } from "@db/schema";
+import { gateways, meters, sites } from "@db/schema";
 import type { EnergyFlow } from "@contracts/devices";
 import { isTimeZone, localDate, startOfDay } from "@contracts/tz";
 import { isSuper, orgWhere, type Caller } from "../lib/org-scope";
@@ -157,7 +156,7 @@ export const dashboardRouter = createRouter({
 
   /** The newest, over or not. */
   recentAlarms: authed.query(async ({ ctx }) => {
-    const rows = await locatedAlarms().where(visibleAlarms(ctx.user)).orderBy(desc(alarms.triggeredAt), desc(alarms.id)).limit(8);
+    const rows = await newestAlarms(await visibleAlarms(ctx.user), 8);
     return rows.map(({ alarm, timezone: _zone, ...at }) => ({ ...alarm, ...at }));
   }),
 });

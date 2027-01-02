@@ -22,4 +22,7 @@ export const env = {
   // How long samples are kept, unless an organisation says otherwise. Quarters
   // of an hour are kept for good.
   telemetryRawDays: intWithDefault("TELEMETRY_RAW_DAYS", 90),
+  // How long it is on record what happened and who did it: states of devices,
+  // alarms, commands and the audit log.
+  recordsKeepDays: intWithDefault("RECORDS_KEEP_DAYS", 3 * 365),
 };

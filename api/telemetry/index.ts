@@ -1,5 +1,6 @@
 // Measurements: the store they are kept in, and the writer that puts them there.
 import path from "node:path";
+import { noteChanges } from "../events/states";
 import { getTelemetryStore, storeKind, type StoreKind } from "./store";
 import { BatchWriter, settingsFromEnv, type WriterStats } from "./writer";
 
@@ -10,7 +11,7 @@ let writer: BatchWriter | null = null;
 export function getTelemetryWriter(): BatchWriter {
   if (writer) return writer;
   const walDir = process.env.TELEMETRY_WAL_DIR || path.join(process.cwd(), "data", "wal");
-  writer = new BatchWriter(getTelemetryStore(), { walDir: walDir === "off" ? "" : walDir, ...settingsFromEnv() });
+  writer = new BatchWriter(getTelemetryStore(), { walDir: walDir === "off" ? "" : walDir, ...settingsFromEnv() }, (changes) => void noteChanges(changes));
   writeBeforeExit(writer);
   return writer;
 }

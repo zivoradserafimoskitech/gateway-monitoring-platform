@@ -55,5 +55,5 @@ export async function moveToOrg(meter: Meter, orgId: number): Promise<void> {
     return place.gatewayId;
   });
   await db.update(alarms).set({ gatewayId }).where(eq(alarms.meterId, meter.id));
-  await db.update(commands).set({ gatewayId }).where(eq(commands.meterId, meter.id));
+  await db.update(commands).set({ gatewayId, orgId }).where(eq(commands.meterId, meter.id));
 }

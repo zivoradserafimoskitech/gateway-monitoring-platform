@@ -15,8 +15,11 @@ import {
   type Bucket,
   type Expired,
   type LateNote,
+  type MetricOf,
   type Newest,
   type Progress,
+  type Reading,
+  type StateChange,
   type TelemetryRow,
   type TelemetryStore,
   type Wanted,
@@ -52,19 +55,20 @@ const metric = (key: string) => COLUMN_BACKED_METRICS[key] ?? `(values_json->>'$
 const asExported = (row: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(row).map(([k, v]) => [k.replace(/_(\w)/g, (_, c: string) => c.toUpperCase()), v]));
 
-async function putNewest(client: PoolClient, rows: TelemetryRow[]): Promise<void> {
+async function putNewest(client: PoolClient, rows: TelemetryRow[]): Promise<StateChange[]> {
   const stored = await client.query<{ meter_id: number; readings: unknown; rejected: unknown }>(
     "select meter_id, readings, rejected from device_values where meter_id = any($1::bigint[]) order by meter_id for update",
     [[...new Set(rows.map((r) => r.meterId))]],
   );
-  const newest = updated(new Map(stored.rows.map((r) => [r.meter_id, asStored(r)])), rows);
-  if (newest.length === 0) return;
+  const { newest, changes } = updated(new Map(stored.rows.map((r) => [r.meter_id, asStored(r)])), rows);
+  if (newest.length === 0) return changes;
   await client.query(
     `insert into device_values (meter_id, readings, rejected)
        select * from unnest($1::bigint[], $2::jsonb[], $3::jsonb[])
      on conflict (meter_id) do update set readings = excluded.readings, rejected = excluded.rejected, updated_at = now()`,
     [newest.map((n) => n.meterId), newest.map((n) => JSON.stringify(n.readings)), newest.map((n) => JSON.stringify(n.rejected))],
   );
+  return changes;
 }
 
 export class TimescaleTelemetryStore implements TelemetryStore {
@@ -77,7 +81,7 @@ export class TimescaleTelemetryStore implements TelemetryStore {
     this.pool.on("error", (e) => console.warn("[telemetry] idle Timescale connection lost:", e.message));
   }
 
-  private async inTransaction(work: (client: PoolClient) => Promise<void>): Promise<void> {
+  private async inTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     // One that is lost in the middle says so on the client, not on the pool.
     const lost = () => undefined;
@@ -85,8 +89,9 @@ export class TimescaleTelemetryStore implements TelemetryStore {
     let broken = false;
     try {
       await client.query("begin");
-      await work(client);
+      const done = await work(client);
       await client.query("commit");
+      return done;
     } catch (e) {
       broken = await client.query("rollback").then(() => false, () => true);
       throw e;
@@ -96,10 +101,10 @@ export class TimescaleTelemetryStore implements TelemetryStore {
     }
   }
 
-  async writeBatch(rows: TelemetryRow[]): Promise<void> {
-    if (rows.length === 0) return;
+  async writeBatch(rows: TelemetryRow[]): Promise<StateChange[]> {
+    if (rows.length === 0) return [];
     const samples = withValues(rows);
-    await this.inTransaction(async (client) => {
+    return this.inTransaction(async (client) => {
       for (let i = 0; i < samples.length; i += ROWS_AT_ONCE) {
         const params: unknown[] = [];
         const tuples = samples.slice(i, i + ROWS_AT_ONCE).map((r) => {
@@ -114,7 +119,7 @@ export class TimescaleTelemetryStore implements TelemetryStore {
         });
         await client.query(`insert into telemetry (${COLUMNS.join(",")}) values ${tuples.join(",")}`, params);
       }
-      await putNewest(client, rows);
+      const changes = await putNewest(client, rows);
       // By the clock as it is now: the insert may have taken its time.
       const late = lateQuarters(rows);
       if (late.length > 0) {
@@ -125,6 +130,7 @@ export class TimescaleTelemetryStore implements TelemetryStore {
           [late.map((q) => q.meterId), late.map((q) => new Date(q.start))],
         );
       }
+      return changes;
     });
   }
 
@@ -155,6 +161,20 @@ export class TimescaleTelemetryStore implements TelemetryStore {
       [meterIds, new Date(from), new Date(to)],
     );
     return rows.map((r) => ({ meterId: r.meter_id, at: r.ts.getTime(), values: r.readings }));
+  }
+
+  async nearest(wanted: MetricOf[], side: "before" | "from", at: number, withinMs: number): Promise<Array<MetricOf & Reading>> {
+    if (wanted.length === 0) return [];
+    const [from, to, order] = side === "before" ? [at - withinMs, at, "desc"] : [at, at + withinMs, "asc"];
+    const { rows } = await this.pool.query<{ id: number; key: string; ts: Date; value: number }>(
+      `select w.id, w.key, t.ts, t.value from unnest($1::bigint[], $2::text[]) as w(id, key)
+        cross join lateral (
+          select ts, (values_json->>w.key)::float8 as value from telemetry
+           where meter_id = w.id and ts >= $3 and ts < $4 and values_json->>w.key is not null
+           order by ts ${order} limit 1) t`,
+      [wanted.map((w) => w.meterId), wanted.map((w) => w.key), new Date(from), new Date(to)],
+    );
+    return rows.map((r) => ({ meterId: r.id, key: r.key, at: r.ts.getTime(), value: r.value }));
   }
 
   async buckets(meterId: number, keys: string[], from: number, to: number, bucketSec: number): Promise<Bucket[]> {

@@ -81,7 +81,7 @@ describe.skipIf(!MYSQL_TEST_URL)("faults that devices report", () => {
       ["faultCode.2032", "resolved", "warning", "The device reports: No grid (code 2032)"],
       ["faultCode.2064", "active", "critical", "The device reports: Overtemperature (code 2064)"],
     ]);
-    expect((await all())[0]).toMatchObject({ resolvedBy: null, resolvedAt: new Date("2026-12-01T10:01:01Z") } /* whole seconds are kept */);
+    expect((await all())[0]).toMatchObject({ resolvedBy: null, resolvedAt: new Date("2026-12-01T10:01:00.700Z") });
     expect(await known()).toEqual(["roof:faultCode.2064"]);
   });
 

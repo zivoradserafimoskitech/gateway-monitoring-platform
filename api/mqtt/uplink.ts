@@ -1,14 +1,13 @@
 // A message from a gateway: whom it is from, and what is in it.
 import type { Problem } from "@contracts/uplink";
-import type { Gateway, Meter } from "@db/schema";
+import type { Gateway } from "@db/schema";
 import { clockOf, noteProblem } from "../ingest/condition";
-import { fleet, type Profile } from "../ingest/fleet";
+import { fleet } from "../ingest/fleet";
 import { decodeJson, readingsIn } from "../ingest/json";
 import { markGatewaySeen } from "../ingest/liveness";
 import { deviceFor, gatewayFor } from "../ingest/provision";
 import { judge, keep } from "../ingest/take-in";
 import { messageUnusable } from "../lib/observability";
-import type { Decoded } from "../telemetry/types";
 import { handleC30Frame } from "./c30-frames";
 
 /** The UID in a topic: after `d2g/`, at the end of every other one. */
@@ -51,7 +50,7 @@ export async function handleJsonMessage(gateway: Gateway, text: string, arrived 
 
   // First everything is kept, then it is looked at: one device that cannot be
   // dealt with, or a database that hangs, does not keep out the others.
-  const now: Array<[Meter, Profile | undefined, Decoded["values"]]> = [];
+  const now: Array<Parameters<typeof judge>> = [];
   const failed: unknown[] = [];
   let used = 0;
   for (const r of readings) {
@@ -62,13 +61,14 @@ export async function handleJsonMessage(gateway: Gateway, text: string, arrived 
       const decoded = decodeJson(r, profile);
       if (Object.keys(decoded.values).length + Object.keys(decoded.rejected).length === 0) continue;
       used++;
-      const values = keep(device, profile, decoded, when(r.at), r.data);
-      if (values) now.push([device, profile, values]);
+      const at = when(r.at);
+      const values = keep(device, profile, decoded, at, r.data);
+      if (values) now.push([device, profile, values, at]);
     } catch (err) {
       failed.push(err);
     }
   }
-  for (const [device, profile, values] of now) await judge(device, profile, values);
+  for (const each of now) await judge(...each);
   if (failed.length > 0) throw failed[0];
   return used === 0 ? { reason: "empty" } : undefined;
 }

@@ -103,9 +103,9 @@ describe.skipIf(!MYSQL_TEST_URL)("alarms of several organisations", () => {
         const caller = await as(user);
         return { ids: (await caller.alarms.list()).map((r) => r.id).sort(), counts: await caller.alarms.counts() };
       };
-      expect(await seen(a.viewer)).toEqual({ ids: [ofA], counts: { active: 1, acknowledged: 0, resolved: 0 } });
-      expect(await seen(b.viewer)).toEqual({ ids: [ofB], counts: { active: 1, acknowledged: 0, resolved: 0 } });
-      expect(await seen(boss)).toEqual({ ids: [ofA, ofB, ofPlatform], counts: { active: 3, acknowledged: 0, resolved: 0 } });
+      expect(await seen(a.viewer)).toEqual({ ids: [ofA], counts: { active: 1, acknowledged: 0 } });
+      expect(await seen(b.viewer)).toEqual({ ids: [ofB], counts: { active: 1, acknowledged: 0 } });
+      expect(await seen(boss)).toEqual({ ids: [ofA, ofB, ofPlatform], counts: { active: 3, acknowledged: 0 } });
       expect(await (await as(a.viewer)).alarms.list({ status: "active" })).toMatchObject([
         { meterName: "Meter of Sun Ltd", siteName: "Plant", orgName: "Sun Ltd", acknowledgedByName: null },
       ]);

@@ -85,6 +85,14 @@ export function statesIn(def: StateDef, value: number): StateNow[] {
   });
 }
 
+/** What is different between two numbers of a state. Bits that nothing is known
+ *  about say nothing: some devices use one of them as a heartbeat. */
+export function comeAndGone(def: StateDef, was: number, value: number): { come: StateNow[]; gone: StateNow[] } {
+  const [before, after] = [was, value].map((v) => statesIn(def, v).filter((s) => !def.bits || s.text !== null || s.level !== undefined));
+  const only = (these: StateNow[], not: StateNow[]) => these.filter((s) => !not.some((other) => other.code === s.code));
+  return { come: only(after, before), gone: only(before, after) };
+}
+
 // ─── Whether it makes sense ──────────────────────────────────────────────────
 
 /** What is wrong with a profile, for whoever changes it. */

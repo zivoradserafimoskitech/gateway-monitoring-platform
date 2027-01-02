@@ -220,10 +220,22 @@ describe("the record", () => {
 
   it("names the strategy that wrote, and tells the EMS when a person did", async () => {
     await executeAndLog(meter, "dischargePowerKw", 40, null, { origin: "plan:manual" });
-    expect(state.commands[0]).toMatchObject({ origin: "plan:manual", result: expect.stringMatching(/^plan:manual 40 kW/) });
+    expect(state.commands[0]).toMatchObject({ origin: "plan:manual", automatic: true, result: "40 kW: register 10 = 40, verified by read-back" });
     expect(state.manual).toEqual([]);
     await executeAndLog(meter, "dischargePowerKw", 41, 42);
+    expect(state.commands[1]).toMatchObject({ origin: null, automatic: false });
     expect(state.manual).toEqual(["dischargePowerKw"]);
+  });
+
+  it("does not repeat itself when a value is written once more, unless the device does not take it", async () => {
+    const again = { origin: "plan:manual", again: true };
+    expect(await executeAndLog(meter, "dischargePowerKw", 40, null, again)).toMatchObject({ status: "ok" });
+    expect(device.requests.length).toBeGreaterThan(0); // it was written
+    expect([state.commands, state.events]).toEqual([[], []]);
+    state.link = new Error("no route");
+    await executeAndLog(meter, "dischargePowerKw", 40, null, again);
+    expect(state.commands).toMatchObject([{ status: "failed", automatic: true, controlValue: 40, result: "40 kW: no route" }]);
+    expect(state.events).toMatchObject([{ event: "command.executed", data: { commandId: 1, status: "failed" } }]);
   });
 
   it("keeps what was refused, and refuses it to the caller", async () => {

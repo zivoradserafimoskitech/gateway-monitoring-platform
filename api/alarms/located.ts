@@ -3,12 +3,12 @@
 // The alarms table does not say whose an alarm is. That follows from the device,
 // or from the gateway when it is about the gateway itself, and so moves with the
 // hardware. An alarm of the platform has neither, and belongs to nobody.
-import { eq, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { alarms, gateways, meters, orgs, sites, users } from "@db/schema";
-import type { Alarm } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { isSuper, type Caller } from "../lib/org-scope";
+import { hardwareOf, type Hardware } from "../sites/places";
 
 export const alarmOrgId = sql<number | null>`coalesce(${meters.orgId}, ${gateways.orgId})`;
 /** A device without a site of its own is at the site of its gateway. */
@@ -42,18 +42,35 @@ export const locatedAlarms = () =>
 
 export type LocatedAlarm = Awaited<ReturnType<typeof locatedAlarms>>[number];
 
-/** How many there are of each. */
-export async function alarmCounts(user: Caller | null): Promise<Record<Alarm["status"], number>> {
+/** The alarms about this hardware; null = about anything. A condition on the
+ *  alarms alone: of those of three years the newest are found at once that way,
+ *  and only they are joined with the rest. */
+export const alarmsAbout = (hardware: Hardware | null): SQL | undefined =>
+  hardware ? or(inArray(alarms.meterId, hardware.devices), and(isNull(alarms.meterId), inArray(alarms.gatewayId, hardware.gateways))) : undefined;
+
+/** Those this person may see: of the organisation they act in. */
+export const visibleAlarms = async (user: Caller | null): Promise<SQL | undefined> =>
+  alarmsAbout(await hardwareOf({ orgId: isSuper(user) ? undefined : (user!.orgId ?? -1) }));
+
+/** The newest of them, by one of their times. */
+export async function newestAlarms(where: SQL | undefined, limit: number, by: "triggeredAt" | "acknowledgedAt" | "resolvedAt" = "triggeredAt"): Promise<LocatedAlarm[]> {
+  const order = [desc(alarms[by]), desc(alarms.id)];
+  const rows = await getDb().select({ id: alarms.id }).from(alarms).where(where).orderBy(...order).limit(limit);
+  if (rows.length === 0) return [];
+  return locatedAlarms()
+    .where(inArray(alarms.id, rows.map((r) => r.id)))
+    .orderBy(...order);
+}
+
+/** How many are open. */
+export async function alarmCounts(user: Caller | null): Promise<{ active: number; acknowledged: number }> {
   const rows = await getDb()
-    .select({ status: alarms.status, n: sql<number>`count(*)` })
+    .select({ status: alarms.status, n: count() })
     .from(alarms)
-    .leftJoin(meters, eq(meters.id, alarms.meterId))
-    .leftJoin(gateways, eq(gateways.id, sql`coalesce(${meters.gatewayId}, ${alarms.gatewayId})`))
-    .where(visibleAlarms(user))
+    .where(and(inArray(alarms.status, ["active", "acknowledged"]), await visibleAlarms(user)))
     .groupBy(alarms.status);
-  const counts = { active: 0, acknowledged: 0, resolved: 0 };
-  for (const r of rows) counts[r.status] = Number(r.n);
-  return counts;
+  const of = (status: "active" | "acknowledged") => rows.find((r) => r.status === status)?.n ?? 0;
+  return { active: of("active"), acknowledged: of("acknowledged") };
 }
 
 export async function locateAlarm(id: number): Promise<LocatedAlarm | undefined> {
@@ -62,6 +79,3 @@ export async function locateAlarm(id: number): Promise<LocatedAlarm | undefined>
 
 /** What a silence can be about. */
 export const subjectOf = (a: LocatedAlarm) => ({ ruleId: a.alarm.ruleId, meterId: a.alarm.meterId, siteId: a.siteId, orgId: a.orgId });
-
-/** The alarms this person may see: those of the organisation they act in. */
-export const visibleAlarms = (user: Caller | null): SQL | undefined => (isSuper(user) ? undefined : eq(alarmOrgId, user!.orgId ?? -1));

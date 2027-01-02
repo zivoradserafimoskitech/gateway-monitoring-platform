@@ -30,7 +30,15 @@ export function keep(device: Meter, profile: Profile | undefined, { values, reje
   }
   const refused = Object.keys(rejected);
   if (refused.length + Object.keys(values).length === 0) return null;
-  getTelemetryWriter().push({ meterId: device.id, ts: new Date(at), values, ...(refused.length > 0 ? { rejected } : {}), raw });
+  const states = Object.keys(profile?.states ?? {}).filter((key) => key in values);
+  getTelemetryWriter().push({
+    meterId: device.id,
+    ts: new Date(at),
+    values,
+    ...(refused.length > 0 ? { rejected } : {}),
+    ...(states.length > 0 ? { states } : {}),
+    raw,
+  });
   for (const key of refused) valueRejected(key);
   if (Date.now() - at > NOW_MS) return null;
   markMeterSeen(device.id, at);
@@ -40,8 +48,8 @@ export function keep(device: Meter, profile: Profile | undefined, { values, reje
 let saidAt = 0;
 
 /** Is an alarm to be raised because of them, or is one over? Never throws. */
-export async function judge(device: Meter, profile: Profile | undefined, values: Decoded["values"]): Promise<void> {
-  const failed = [ruleWatch.check(device, values, profile?.quantities), faultWatch.check(device, profile, values)];
+export async function judge(device: Meter, profile: Profile | undefined, values: Decoded["values"], at: number): Promise<void> {
+  const failed = [ruleWatch.check(device, values, { quantities: profile?.quantities, at }), faultWatch.check(device, profile, values, at)];
   for (const done of await Promise.allSettled(failed)) {
     // The next value is judged again. With the database away, every one fails.
     if (done.status === "fulfilled" || Date.now() - saidAt < SAID_ONCE_IN_MS) continue;
@@ -54,5 +62,5 @@ export async function judge(device: Meter, profile: Profile | undefined, values:
 export async function takeIn(device: Meter, decoded: Decoded, at: number, raw?: unknown): Promise<void> {
   const profile = await profileOf(device.model);
   const values = keep(device, profile, decoded, at, raw);
-  if (values) await judge(device, profile, values);
+  if (values) await judge(device, profile, values, at);
 }

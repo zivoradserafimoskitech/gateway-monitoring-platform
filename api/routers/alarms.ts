@@ -5,7 +5,7 @@ import { TRPCError } from "@trpc/server";
 import { alarmRules, alarmSuppressions, alarms, meters, orgs } from "@db/schema";
 import type { AlarmRule } from "@db/schema";
 import { announceAcknowledged } from "../alarms/announce";
-import { alarmCounts, locateAlarm, locatedAlarms, visibleAlarms, type LocatedAlarm } from "../alarms/located";
+import { alarmCounts, locateAlarm, newestAlarms, visibleAlarms, type LocatedAlarm } from "../alarms/located";
 import { ruleWatch } from "../alarms/rules";
 import { closeAlarms } from "../alarms/system";
 import { assertMayChange, assertOrgWrite, mayChange, meterOrg, ownerOrShared, ownOrShared, type Caller } from "../lib/org-scope";
@@ -60,10 +60,8 @@ export const alarmsRouter = createRouter({
         .optional(),
     )
     .query(async ({ input, ctx }) => {
-      const rows = await locatedAlarms()
-        .where(and(visibleAlarms(ctx.user), input?.status ? eq(alarms.status, input.status) : undefined))
-        .orderBy(desc(alarms.triggeredAt), desc(alarms.id))
-        .limit(input?.limit ?? 100);
+      const which = and(await visibleAlarms(ctx.user), input?.status ? eq(alarms.status, input.status) : undefined);
+      const rows = await newestAlarms(which, input?.limit ?? 100);
       return rows.map(({ alarm, timezone: _zone, ...at }) => ({ ...alarm, ...at }));
     }),
 
@@ -92,7 +90,7 @@ export const alarmsRouter = createRouter({
   resolve: operator.input(id).mutation(async ({ input, ctx }) => {
     const a = await alarmFor(ctx.user, input.id);
     Object.assign(ctx.audit, { note: a.alarm.message, orgId: a.orgId });
-    if ((await closeAlarms(eq(alarms.id, input.id), ctx.user?.id ?? null)) === 0) throw alreadyOver();
+    if ((await closeAlarms(eq(alarms.id, input.id), { by: ctx.user?.id ?? null })) === 0) throw alreadyOver();
     return { ok: true };
   }),
 

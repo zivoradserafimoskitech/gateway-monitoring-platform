@@ -9,6 +9,7 @@ import { account, admin, createRouter, superadmin } from "../middleware";
 import { env } from "../lib/env";
 import { getDb } from "../queries/connection";
 import {
+  commands,
   dataExports,
   deviceRegistrations,
   gateways,
@@ -44,6 +45,7 @@ async function giveGateway(gateway: Gateway, orgId: number, siteId?: number | nu
   const db = getDb();
   await db.update(gateways).set({ orgId, ...(siteId != null ? { siteId } : {}) }).where(eq(gateways.id, gateway.id));
   const [devices] = await db.update(meters).set({ orgId }).where(and(eq(meters.gatewayId, gateway.id), isNull(meters.orgId)));
+  await db.update(commands).set({ orgId }).where(and(eq(commands.gatewayId, gateway.id), isNull(commands.orgId)));
   fleetChanged(); // what arrives is stored, and its alarms raised, for the owner
   return devices.affectedRows;
 }
@@ -371,7 +373,10 @@ export const orgsRouter = createRouter({
     if (!meter) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
     if (meter.orgId !== null) throw new TRPCError({ code: "CONFLICT", message: "This device already belongs to an organization" });
     if (meter.host !== null) await moveToOrg(meter, input.orgId);
-    else await getDb().update(meters).set({ orgId: input.orgId }).where(eq(meters.id, meter.id));
+    else {
+      await getDb().update(meters).set({ orgId: input.orgId }).where(eq(meters.id, meter.id));
+      await getDb().update(commands).set({ orgId: input.orgId }).where(eq(commands.meterId, meter.id));
+    }
     fleetChanged();
     Object.assign(ctx.audit, { note: `${meter.name} (${modelName(meter.model)})`, orgId: input.orgId });
     return { ok: true };

@@ -56,6 +56,9 @@ const metrics: Record<string, string> = {
   "Voltage L3–L1": "Напон L3–L1",
   "Rated power": "Називна моќност",
   "Power limit": "Граница на моќноста",
+  "Power setpoint": "Зададена моќност",
+  "Battery power setpoint": "Зададена моќност на батеријата",
+  "Power of charging or discharging": "Моќност на полнење или празнење",
   "Power limit in force": "Границата на моќноста важи",
   "State, in the maker's numbers": "Состојба според производителот",
   "Further faults": "Други дефекти",
@@ -217,6 +220,15 @@ export const alarmTexts: Record<string, string> = {
   "{} (and {} more)": "{} (и уште {})",
   "Test message": "Пробна порака",
   'This is a test of the channel "{}". Alarms will arrive here.': "Ова е проба на каналот „{}“. Алармите ќе пристигнуваат тука.",
+
+  // ── What else happens (events.ts) ──
+  "{}: {} (before: {})": "{}: {} (пред тоа: {})",
+  "{}; no longer: {}": "{}; престана: {}",
+  "{}, no longer: {}": "{}, престана: {}",
+  "bit {}": "бит {}",
+  "Emergency stop": "Итно запирање",
+  "Emergency stop: {}": "Итно запирање: {}",
+  "Emergency stop released": "Итното запирање е отпуштено",
 
   // ── Why one was not sent ──
   "The channel is switched off": "Каналот е исклучен",

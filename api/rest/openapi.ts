@@ -374,6 +374,32 @@ export function openApiSpec(): Record<string, unknown> {
           },
         },
       },
+      "/events": {
+        get: {
+          summary: "What has happened: states of devices, alarms and commands in one order, the newest first",
+          parameters: [
+            {
+              name: "kinds",
+              in: "query",
+              required: false,
+              description: "Some of state, alarm, command (somebody gave it) and automatic (the platform gave it by itself), with commas. All of them by default.",
+              schema: { type: "string", example: "state,alarm" },
+            },
+            { name: "device", in: "query", required: false, description: "Only about this device.", schema: { type: "integer" } },
+            { name: "site", in: "query", required: false, description: "Only about this site.", schema: { type: "integer" } },
+            { name: "from", in: "query", required: false, description: "From this time on.", schema: { type: "string", format: "date-time" } },
+            { name: "to", in: "query", required: false, description: "Before this time.", schema: { type: "string", format: "date-time" } },
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
+            { name: "cursor", in: "query", required: false, description: "`nextCursor` of the page before.", schema: { type: "string" } },
+          ],
+          responses: {
+            200: jsonObject("`{ events: [{ id, at, kind, device, gateway, site, what, by, text }], nextCursor }`"),
+            400: errorResponse("Unknown kind, bad times, bad limit or bad cursor."),
+            404: errorResponse("Unknown device or site."),
+            ...common,
+          },
+        },
+      },
     },
   };
 }

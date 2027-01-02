@@ -66,11 +66,11 @@ CREATE TABLE `alarms` (
 	`message` varchar(500) NOT NULL,
 	`status` enum('active','acknowledged','resolved') NOT NULL DEFAULT 'active',
 	`suppressed_reason` varchar(255),
-	`triggered_at` timestamp NOT NULL DEFAULT (now()),
+	`triggered_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	`announced_at` timestamp,
-	`acknowledged_at` timestamp,
+	`acknowledged_at` timestamp(3),
 	`acknowledged_by` bigint unsigned,
-	`resolved_at` timestamp,
+	`resolved_at` timestamp(3),
 	`resolved_by` bigint unsigned,
 	`active_dedup_key` varchar(100) GENERATED ALWAYS AS ((case when status in ('active','acknowledged') then concat(coalesce(rule_id,0), ':', coalesce(meter_id,0), ':', coalesce(gateway_id,0), ':', metric) else null end)) VIRTUAL,
 	CONSTRAINT `alarms_id` PRIMARY KEY(`id`),
@@ -194,11 +194,12 @@ CREATE TABLE `commands` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`gateway_id` bigint unsigned NOT NULL,
 	`meter_id` bigint unsigned,
+	`org_id` bigint unsigned,
 	`kind` varchar(64) NOT NULL,
 	`payload_hex` varchar(2048) NOT NULL,
 	`topic` varchar(255) NOT NULL,
 	`status` enum('sent','ok','failed') NOT NULL DEFAULT 'sent',
-	`created_at` timestamp NOT NULL DEFAULT (now()),
+	`created_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	`user_id` bigint unsigned,
 	`control_key` varchar(64),
 	`control_value` double,
@@ -207,8 +208,10 @@ CREATE TABLE `commands` (
 	`req_fc` int,
 	`req_start` int,
 	`req_quantity` int,
-	`responded_at` timestamp,
+	`responded_at` timestamp(3),
 	`origin` varchar(80),
+	`automatic` boolean NOT NULL DEFAULT false,
+	`reason` varchar(255),
 	CONSTRAINT `commands_id` PRIMARY KEY(`id`)
 );
 
@@ -710,6 +713,17 @@ CREATE TABLE `sites` (
 	CONSTRAINT `sites_id` PRIMARY KEY(`id`)
 );
 
+CREATE TABLE `state_changes` (
+	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
+	`meter_id` bigint unsigned NOT NULL,
+	`metric` varchar(64) NOT NULL,
+	`at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+	`was` double NOT NULL,
+	`value` double NOT NULL,
+	`too_many` boolean NOT NULL DEFAULT false,
+	CONSTRAINT `state_changes_id` PRIMARY KEY(`id`)
+);
+
 CREATE TABLE `tariff_periods` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`tariff_id` bigint unsigned NOT NULL,
@@ -881,6 +895,9 @@ CREATE INDEX `alarm_supp_org_idx` ON `alarm_suppressions` (`org_id`);
 CREATE INDEX `alarms_status_idx` ON `alarms` (`status`);
 CREATE INDEX `alarms_meter_idx` ON `alarms` (`meter_id`);
 CREATE INDEX `alarms_gateway_idx` ON `alarms` (`gateway_id`);
+CREATE INDEX `alarms_triggered_idx` ON `alarms` (`triggered_at`);
+CREATE INDEX `alarms_acknowledged_idx` ON `alarms` (`acknowledged_at`);
+CREATE INDEX `alarms_resolved_idx` ON `alarms` (`resolved_at`);
 CREATE INDEX `api_keys_org_idx` ON `api_keys` (`org_id`);
 CREATE INDEX `audit_created_idx` ON `audit_log` (`created_at`);
 CREATE INDEX `audit_org_idx` ON `audit_log` (`org_id`);
@@ -895,6 +912,10 @@ CREATE INDEX `c30_requests_meter_idx` ON `c30_requests` (`meter_id`,`id`);
 CREATE INDEX `commands_gateway_idx` ON `commands` (`gateway_id`);
 CREATE INDEX `commands_meter_idx` ON `commands` (`meter_id`);
 CREATE INDEX `commands_status_idx` ON `commands` (`status`,`created_at`);
+CREATE INDEX `commands_created_idx` ON `commands` (`created_at`);
+CREATE INDEX `commands_log_idx` ON `commands` (`automatic`,`created_at`);
+CREATE INDEX `commands_org_log_idx` ON `commands` (`org_id`,`automatic`,`created_at`);
+CREATE INDEX `commands_meter_log_idx` ON `commands` (`meter_id`,`automatic`,`created_at`);
 CREATE INDEX `commissioning_signoff_org_idx` ON `commissioning_signoffs` (`org_id`);
 CREATE INDEX `curtail_asset_site_idx` ON `curtailment_assets` (`site_id`);
 CREATE INDEX `data_exports_org_idx` ON `data_exports` (`org_id`);
@@ -907,6 +928,7 @@ CREATE INDEX `ems_peak_site_idx` ON `ems_peak_shaving` (`site_id`);
 CREATE INDEX `ems_peak_org_idx` ON `ems_peak_shaving` (`org_id`);
 CREATE INDEX `ems_plans_meter_idx` ON `ems_plans` (`meter_id`,`status`,`valid_from`);
 CREATE INDEX `ems_plans_org_idx` ON `ems_plans` (`org_id`);
+CREATE INDEX `ems_plans_created_idx` ON `ems_plans` (`created_at`);
 CREATE INDEX `ems_sched_meter_idx` ON `ems_schedules` (`meter_id`);
 CREATE INDEX `ems_sched_org_idx` ON `ems_schedules` (`org_id`);
 CREATE INDEX `firmware_org_idx` ON `firmware_releases` (`org_id`);
@@ -941,6 +963,8 @@ CREATE INDEX `report_sched_site_idx` ON `report_schedules` (`site_id`);
 CREATE INDEX `report_sched_org_idx` ON `report_schedules` (`org_id`);
 CREATE INDEX `sessions_user_idx` ON `sessions` (`user_id`);
 CREATE INDEX `sites_org_idx` ON `sites` (`org_id`);
+CREATE INDEX `state_changes_meter_idx` ON `state_changes` (`meter_id`,`at`);
+CREATE INDEX `state_changes_at_idx` ON `state_changes` (`at`);
 CREATE INDEX `tariff_periods_tariff_idx` ON `tariff_periods` (`tariff_id`);
 CREATE INDEX `tariffs_org_idx` ON `tariffs` (`org_id`);
 CREATE INDEX `tariffs_site_idx` ON `tariffs` (`site_id`);

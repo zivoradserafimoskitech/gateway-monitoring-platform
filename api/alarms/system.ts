@@ -36,12 +36,13 @@ export const isOpen = ne(alarms.status, "resolved");
 
 /** Close the open alarms that match and tell people. An acknowledged one too:
  *  the condition is over either way. `by`: the person who has closed it; null =
- *  it ended by itself. */
-export async function closeAlarms(which: SQL | undefined, by: number | null = null): Promise<number> {
+ *  it ended by itself. `at`: when, epoch ms. */
+export async function closeAlarms(which: SQL | undefined, { by = null, at = Date.now() }: { by?: number | null; at?: number } = {}): Promise<number> {
   const db = getDb();
   let closed = 0;
   for (const a of await locatedAlarms().where(and(isOpen, which))) {
-    const end = { status: "resolved" as const, resolvedAt: new Date(), resolvedBy: by };
+    // Never before it began: two values may have come in the wrong order.
+    const end = { status: "resolved" as const, resolvedAt: new Date(Math.max(at, a.alarm.triggeredAt.getTime())), resolvedBy: by };
     const done = await db.transaction(async (tx) => {
       const [res] = await tx.update(alarms).set(end).where(and(eq(alarms.id, a.alarm.id), isOpen));
       if (res.affectedRows !== 1) return false; // another replica was first

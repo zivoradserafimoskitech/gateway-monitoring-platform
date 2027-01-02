@@ -22,6 +22,7 @@ import {
   alarmRules,
   alarmSuppressions,
   apiKeys,
+  commands,
   commissioningSignoffs,
   dataExports,
   deviceProfiles,
@@ -95,8 +96,8 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
   const running = await bringToRest(devices, null);
   if (running.length > 0) console.error(`[org-purge] org ${orgId}: not confirmed at rest: ${running.join("; ")}`);
   const counts: Counts = {};
-  await forgetDevices(devices.map((m) => m.id), { withCommands: true, counts });
-  await forgetGateways(hardware, { withCommands: true, counts });
+  await forgetDevices(devices.map((m) => m.id), counts);
+  await forgetGateways(hardware, counts);
 
   // Children of org-owned parents, found through the parent.
   await forgetTariffs(counts, eq(tariffs.orgId, orgId));
@@ -152,6 +153,7 @@ export async function purgeOrg(orgId: number): Promise<Counts> {
 
   // Everything that carries the org directly.
   const byOrg: Array<[string, () => Promise<unknown>]> = [
+    ["commands", () => db.delete(commands).where(eq(commands.orgId, orgId))],
     ["alarmNotifications", () => db.delete(alarmNotifications).where(eq(alarmNotifications.orgId, orgId))],
     ["alarmRules", () => db.delete(alarmRules).where(eq(alarmRules.orgId, orgId))],
     ["alarmSuppressions", () => db.delete(alarmSuppressions).where(eq(alarmSuppressions.orgId, orgId))],

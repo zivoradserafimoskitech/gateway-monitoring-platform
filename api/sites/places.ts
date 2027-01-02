@@ -3,7 +3,7 @@
 // are behind it, and a device can be a part of another one, like a string of a
 // battery or the meter of an inverter; whoever adds all of them up counts the
 // same energy twice.
-import { eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { gateways, gridLimits, meters, sites } from "@db/schema";
 import { asDeviceType, type DeviceType } from "@contracts/devices";
 import { getDb } from "../queries/connection";
@@ -34,6 +34,40 @@ export interface Place {
 /** The devices of a site: a device is where it says itself, otherwise where its
  *  gateway is. */
 export const atSite = (id: number): SQL => eq(sql`coalesce(${meters.siteId}, ${gateways.siteId})`, id);
+
+/** Devices, and the gateways that stand with them. */
+export interface Hardware {
+  devices: number[];
+  gateways: number[];
+}
+
+/** What an organisation has, or what of it is at one site, or one device with
+ *  its gateway. null: everything there is. */
+export async function hardwareOf({ orgId, siteId, meterId }: { orgId?: number; siteId?: number; meterId?: number }): Promise<Hardware | null> {
+  if (orgId === undefined && siteId === undefined && meterId === undefined) return null;
+  const db = getDb();
+  const devices = await db
+    .select({ id: meters.id, gatewayId: meters.gatewayId })
+    .from(meters)
+    .leftJoin(gateways, eq(gateways.id, meters.gatewayId))
+    .where(
+      and(
+        orgId === undefined ? undefined : eq(sql`coalesce(${meters.orgId}, ${gateways.orgId})`, orgId),
+        siteId === undefined ? undefined : atSite(siteId),
+        meterId === undefined ? undefined : eq(meters.id, meterId),
+      ),
+    );
+  const there =
+    meterId !== undefined
+      ? devices.map((d) => d.gatewayId)
+      : (
+          await db
+            .select({ id: gateways.id })
+            .from(gateways)
+            .where(and(orgId === undefined ? undefined : eq(gateways.orgId, orgId), siteId === undefined ? undefined : eq(gateways.siteId, siteId)))
+        ).map((g) => g.id);
+  return { devices: devices.map((d) => d.id), gateways: there };
+}
 
 /** The places of the devices that `where` selects. */
 export async function placesOf(where: SQL | undefined): Promise<Place[]> {
