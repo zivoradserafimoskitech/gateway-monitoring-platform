@@ -14,7 +14,7 @@ import { gateways, meters, commands } from "@db/schema";
 import type { Gateway } from "@db/schema";
 import { downlinkTopic } from "@contracts/topics";
 import { fleet } from "../ingest/fleet";
-import { buildReadRequest } from "../modbus";
+import { buildReadRequest, nothingToRead } from "../modbus";
 import { ended, enqueue, pump } from "./c30-bus";
 import { readRequests, startC30Loop } from "./c30-loop";
 import { publishDownlink, setPublisher } from "./publish";
@@ -238,7 +238,7 @@ export async function sendReadNow(gateway: Gateway, meterId: number): Promise<{ 
   const [meter] = await db.select().from(meters).where(eq(meters.id, meterId)).limit(1);
   if (!meter || meter.gatewayId !== gateway.id) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
   const requests = await readRequests(meter, "read");
-  if (requests.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: `The profile "${meter.model}" has nothing to read` });
+  if (requests.length === 0) throw new TRPCError({ code: "BAD_REQUEST", message: nothingToRead(meter.model) });
 
   // One row per request, so that the gateway's command list shows how each ended.
   const topic = downlinkTopic(gateway.uid);

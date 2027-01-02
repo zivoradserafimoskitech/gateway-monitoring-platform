@@ -2,7 +2,7 @@
 // profile, for a device that has not been registered yet.
 import { NoLinkError, withDevice, type DeviceLink } from "../control/device-link";
 import { profileOf } from "../ingest/fleet";
-import { buildBlocks, decodeRegisters, mapForUnit } from "../modbus";
+import { buildBlocks, decodeRegisters, mapForUnit, nothingToRead } from "../modbus";
 
 export interface TestConnectionResult {
   ok: boolean;
@@ -15,7 +15,7 @@ export interface TestConnectionResult {
  *  itself and only reports. */
 export async function testDevice(model: string, link: DeviceLink): Promise<TestConnectionResult | null> {
   const [block] = buildBlocks(mapForUnit((await profileOf(model))?.registers ?? [], link));
-  if (!block) return { ok: false, ms: 0, error: "The profile has no register that can be read" };
+  if (!block) return { ok: false, ms: 0, error: nothingToRead(model) };
 
   const started = Date.now();
   const result = (r: Omit<TestConnectionResult, "ms">): TestConnectionResult => ({ ...r, ms: Date.now() - started });

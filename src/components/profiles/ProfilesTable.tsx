@@ -29,11 +29,11 @@ import { ChevronDown, ChevronRight, Copy, Download, Search } from "lucide-react"
 import { toast } from "sonner";
 import { DeviceTypeBadge, EmptyRow } from "@/components/shared";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { CopyProfileDialog } from "@/components/CopyProfileDialog";
-import { ProfileVerifyWizard } from "@/components/ProfileVerifyWizard";
-import { RegisterMapEditor } from "@/components/RegisterMapEditor";
+import { CopyProfileDialog } from "./CopyProfileDialog";
+import { ProfileVerifyWizard } from "./ProfileVerifyWizard";
+import { RegisterMapEditor } from "./RegisterMapEditor";
 import { DEVICE_TYPES } from "@contracts/devices";
-import type { RegisterDef } from "@contracts/modbus";
+import { quantitiesOf } from "@contracts/profiles";
 
 // Wave 5 / T3: shape of the writable whitelist JSON (mirrors ControllableMap
 // in api/control/execute.ts — kept local to avoid importing server code).
@@ -257,7 +257,6 @@ function ProfileTableRow({
 }) {
   const { t } = useI18n();
   const controllable = (p.controllable ?? null) as ProfileControllable | null;
-  const registerMap = (p.registerMap ?? []) as RegisterDef[];
   const ctrlCount = controllableCount(p.controllable);
 
   // Wave 5 / T2: export the profile back to the canonical CSV (share between
@@ -296,6 +295,7 @@ function ProfileTableRow({
             )}
           </div>
           <div className="text-xs text-muted-foreground">{p.label}</div>
+          {p.library?.outdated && <div className="text-xs font-medium text-amber-700 dark:text-amber-400">{t.settings.libraryBadge}</div>}
         </TableCell>
         <TableCell>
           <DeviceTypeBadge type={p.deviceType} />
@@ -332,7 +332,7 @@ function ProfileTableRow({
             )}
           </div>
         </TableCell>
-        <TableCell className="text-right font-mono text-sm">{registerMap.length}</TableCell>
+        <TableCell className="text-right font-mono text-sm">{p.registerMap.length}</TableCell>
         <TableCell className="text-right font-mono text-sm">
           {ctrlCount > 0 ? ctrlCount : t.settings.controlNone}
         </TableCell>
@@ -350,7 +350,7 @@ function ProfileTableRow({
               dischargePositive={p.dischargePositive}
               controllable={controllable}
               needsSign={p.needsSignTest}
-              readsBatteryPower={registerMap.some((d) => d.key === "batteryPowerKw")}
+              readsBatteryPower={quantitiesOf(p).some((q) => q.key === "batteryPowerKw")}
             /> : null}
             <Button
               variant="ghost"

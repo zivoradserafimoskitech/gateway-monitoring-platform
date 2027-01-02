@@ -5,12 +5,14 @@
 // Devices do not change because a database is away, and what they measure can
 // wait in files until it is back (api/telemetry/writer.ts).
 import type { RegisterDef } from "@contracts/modbus";
+import type { DerivedDef, Quantity, States } from "@contracts/profiles";
 import { deviceProfiles, gateways, meters } from "@db/schema";
 import type { DeviceProfile, Gateway, Meter } from "@db/schema";
 import { Kept } from "../lib/kept";
 import { inPlatformSign } from "../modbus";
 import { getDb } from "../queries/connection";
 import { parseJson } from "../queries/json";
+import { compiled, type Derived } from "./derived";
 
 const READ_AGAIN_MS = 30_000;
 
@@ -23,6 +25,14 @@ export interface Profile {
   brand: string | null;
   /** With battery power counted as the platform counts it: + = discharge. */
   registers: RegisterDef[];
+  /** What follows from them, in the same sign. */
+  derived: Derived[];
+  /** What the numbers of states mean. */
+  states: States;
+  /** All that a device of this model may say: registers and what follows. */
+  quantities: Quantity[];
+  /** Read only for the formulas, and not kept. */
+  helpers: string[];
   /** The devices themselves count it the other way round. */
   chargePositive: boolean;
 }
@@ -40,14 +50,22 @@ export interface Fleet {
 
 export const placeOf = (gatewayId: number, address: number): string => `${gatewayId}:${address}`;
 
-const asProfile = (p: DeviceProfile): Profile => ({
-  model: p.model,
-  orgId: p.orgId,
-  deviceType: p.deviceType,
-  brand: p.brand,
-  registers: inPlatformSign(parseJson<RegisterDef[]>(p.registerMap) ?? [], p.dischargePositive),
-  chargePositive: p.dischargePositive === false,
-});
+export function asProfile(p: DeviceProfile): Profile {
+  const registers = inPlatformSign(parseJson<RegisterDef[]>(p.registerMap) ?? [], p.dischargePositive);
+  const derived = compiled(p.model, parseJson<DerivedDef[]>(p.derived) ?? [], p.dischargePositive);
+  return {
+    model: p.model,
+    orgId: p.orgId,
+    deviceType: p.deviceType,
+    brand: p.brand,
+    registers,
+    derived,
+    states: parseJson<States>(p.states) ?? {},
+    quantities: [...registers, ...derived],
+    helpers: registers.filter((d) => d.helper).map((d) => d.key),
+    chargePositive: p.dischargePositive === false,
+  };
+}
 
 const addDevice = (to: Fleet, m: Meter): void => {
   to.devices.set(m.id, m);

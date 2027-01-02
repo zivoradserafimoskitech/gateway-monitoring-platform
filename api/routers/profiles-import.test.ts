@@ -119,15 +119,11 @@ test("importCsv: missing/blank sourceDocument → BAD_REQUEST, nothing inserted"
   assert.equal(state.inserts.length, 0);
 });
 
-test("importCsv: row-level validation errors reject the WHOLE import with an error list", async () => {
+test("importCsv: row-level validation errors reject the WHOLE import and say where", async () => {
   const badCsv = `${HEADER}\nsoc,13022,3,u16,0.1,%,false,,,x\nsoc2,13022,3,u16,1,,false,,,overlap`;
   await assert.rejects(
     caller("engineer").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
-    (e: Error) => {
-      if (!(e instanceof TRPCError) || e.code !== "BAD_REQUEST") return false;
-      const payload = JSON.parse(e.message);
-      return Array.isArray(payload.errors) && payload.errors.some((x: { message: string }) => /overlapping addresses/.test(x.message));
-    },
+    (e: Error) => e instanceof TRPCError && e.code === "BAD_REQUEST" && /^Nothing was imported, 1 mistake\(s\)\. Line 3: Its registers overlap/.test(e.message),
   );
   assert.equal(state.inserts.length, 0); // nothing was imported
 });
@@ -136,7 +132,7 @@ test("importCsv: writable row without min/max is rejected with the nameplate mes
   const badCsv = `${HEADER}\nsp,10,6,i16,0.1,kW,true,,,Power`;
   await assert.rejects(
     caller("engineer").importCsv({ ...IMPORT_INPUT, csv: badCsv }),
-    (e: Error) => e instanceof TRPCError && /requires BOTH min and max/.test(e.message),
+    (e: Error) => e instanceof TRPCError && /needs both limits, min and max/.test(e.message),
   );
   assert.equal(state.inserts.length, 0);
 });
@@ -189,6 +185,7 @@ test("previewImport: parses, auto-detects mapping, validates — without touchin
   assert.equal(res.rows[0].key, "socPercent");
   assert.deepEqual(res.rows[0].errors, []);
   assert.equal(res.mapping.key, "key");
+  assert.deepEqual(res.columns.filter((c) => c.needed).map((c) => c.name), ["key", "address", "fc", "type", "scale"]);
   assert.equal(state.liveCalls.length, 0); // no deviceId → no live read
 });
 
@@ -196,7 +193,7 @@ test("previewImport: synonym + reordered headers are tolerated; row errors inlin
   const csv = "Description,Addr,Key,FC,Type,Scale\nBattery SOC,13022,socPercent,3,uint16,0.1\nBad,13022,soc2,3,uint16,0.1";
   const res = await caller("engineer").previewImport({ csv });
   assert.equal(res.rows.length, 2);
-  assert.ok(res.rows[1].errors.some((m) => /overlapping addresses/.test(m)));
+  assert.ok(res.rows[1].errors.some((m) => /registers overlap/.test(m)));
 });
 
 test("previewImport: with deviceId reads live values through the decode path (mocked)", async () => {
@@ -229,7 +226,7 @@ test("exportCsv: viewer MAY export; returns canonical CSV with writable rows fla
   assert.deepEqual(parsed.errors, []);
   const { rowsToProfileMaps } = await import("../profile-import/csv");
   const maps = rowsToProfileMaps(parsed.rows);
-  state.profiles = [{ id: 7, model: "vendor-x-bess-100", registerMap: maps.registerMap, controllable: maps.controllable }];
+  state.profiles = [{ id: 7, model: "vendor-x-bess-100", ...maps.reads, controllable: maps.controllable }];
   const res = await caller("viewer").exportCsv({ id: 7 });
   assert.equal(res.filename, "vendor-x-bess-100.csv");
   const lines = res.csv.trim().split("\n");

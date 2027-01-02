@@ -20,7 +20,7 @@ import { deviceAddress, DeviceHostError, devicesAt } from "../lib/device-host";
 import { getTelemetryStore } from "../telemetry";
 import { answeredAt, newestOf, seriesOf } from "../telemetry/measured";
 import { METRIC_KEY_RE } from "../telemetry/types";
-import { fleetChanged } from "../ingest/fleet";
+import { fleetChanged, profileOf } from "../ingest/fleet";
 import { atDirectPlace, type Place } from "../poller/direct-gateway";
 import { testDevice } from "../poller/test-connection";
 import { profileFor, profileNamed } from "../profiles/access";
@@ -147,6 +147,16 @@ export const metersRouter = createRouter({
     assertOrgRead(ctx.user, row?.meter.orgId, "Device");
     const { meter, ...place } = row;
     return { ...meter, ...place };
+  }),
+
+  /** What this device can say, in the words of its profile. */
+  quantities: authed.input(z.object({ meterId: z.number() })).query(async ({ input, ctx }) => {
+    const [meter] = await getDb().select({ orgId: meters.orgId, model: meters.model }).from(meters).where(eq(meters.id, input.meterId)).limit(1);
+    assertOrgRead(ctx.user, meter?.orgId, "Device");
+    const profile = await profileOf(meter.model);
+    return (profile?.quantities ?? [])
+      .filter(({ key }) => !profile!.helpers.includes(key))
+      .map(({ key, label, unit }) => ({ key, label, unit, ...(profile!.states[key] ? { states: profile!.states[key] } : {}) }));
   }),
 
   create: engineer

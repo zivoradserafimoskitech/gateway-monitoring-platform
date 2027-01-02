@@ -3,88 +3,56 @@
 // new organization starts with.
 import crypto from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { DEFAULT_REGISTER_MAPS } from "@contracts/modbus";
 import { alarmRules, deviceProfiles, orgMemberships, orgs, users } from "@db/schema";
-import type { InsertAlarmRule, InsertDeviceProfile } from "@db/schema";
-import { DEVICE_PROFILE_LIBRARY } from "@db/device-profile-library";
-import { SUNSPEC_PROFILES, type SunspecProfileEntry } from "@db/sunspec-profiles";
+import type { InsertAlarmRule } from "@db/schema";
 import { hashPassword } from "../lib/auth";
+import { definitionOf, LIBRARY, upgradeOf, type LibraryProfile } from "../profiles/library";
 import type { Db } from "../queries/connection";
 
 
 // ─── Device profiles ─────────────────────────────────────────────────────────
 
-const METER_PROFILES: SunspecProfileEntry[] = [
-  { model: "SEM2250", label: "SEM2250 single-phase meter (default map)" },
-  { model: "SEM3250", label: "SEM3250 three-phase meter (default map)" },
-  { model: "PEM3000", label: "PEM3000 three-phase meter (default map)" },
-].map((m) => ({
-  ...m,
-  brand: "VoltTrade",
-  deviceType: "meter" as const,
-  protocol: "rtu" as const,
-  source: "template" as const,
-  notes: "Default float32 input-register layout; verify against vendor protocol document.",
-  registerMap: DEFAULT_REGISTER_MAPS[m.model as keyof typeof DEFAULT_REGISTER_MAPS],
-}));
+export interface ProfilesSeeded {
+  added: string[];
+  /** They had registers that the library has corrected, or nothing was said
+   *  about what their states mean. */
+  updated: string[];
+  /** They have registers that the library has corrected, and a person has to
+   *  decide: their devices may be commanded as they are. */
+  toLookAt: string[];
+}
 
-export const BUILTIN_PROFILES: SunspecProfileEntry[] = [...METER_PROFILES, ...DEVICE_PROFILE_LIBRARY, ...SUNSPEC_PROFILES];
-
-/** The columns a refresh may overwrite. */
-const definition = (p: SunspecProfileEntry) => ({
-  label: p.label,
-  brand: p.brand,
-  deviceType: p.deviceType,
-  protocol: p.protocol,
-  source: p.source,
-  sourceUrl: p.sourceUrl ?? null,
-  notes: p.notes ?? null,
-  registerMap: p.registerMap,
-  faultCodes: p.faultCodes ?? null,
-  ...(p.controllable !== undefined ? { controllable: p.controllable } : {}),
-  ...(p.sourceDocument !== undefined ? { sourceDocument: p.sourceDocument } : {}),
-});
-
-/**
- * Insert the built-in profiles that are missing. Existing rows are the
- * operator's configuration and are left alone; `refresh` overwrites their
- * definition with the library's, but never their verification status — that is
- * earned on hardware, and a seed must neither grant nor revoke it.
- */
-export async function seedProfiles(
-  db: Db,
-  opts: { refresh?: boolean; profiles?: SunspecProfileEntry[] } = {},
-): Promise<{ inserted: number; refreshed: number; untouched: number }> {
-  const wanted = opts.profiles ?? BUILTIN_PROFILES;
-  const present = new Set(
-    (
-      await db
-        .select({ model: deviceProfiles.model })
-        .from(deviceProfiles)
-        .where(inArray(deviceProfiles.model, wanted.map((p) => p.model)))
-    ).map((r) => r.model),
-  );
-  const missing = wanted.filter((p) => !present.has(p.model));
-  if (missing.length > 0) {
-    await db.insert(deviceProfiles).values(
-      missing.map(
-        (p): InsertDeviceProfile => ({
-          model: p.model,
-          ...definition(p),
-          verificationStatus: p.verificationStatus ?? "draft",
-        }),
-      ),
-    );
+/** Add the profiles of the library that are missing, and bring the others up to
+ *  date where nobody has changed them (api/profiles/library.ts). */
+export async function seedProfiles(db: Db, library: LibraryProfile[] = LIBRARY): Promise<ProfilesSeeded> {
+  const shared = await db
+    .select()
+    .from(deviceProfiles)
+    .where(and(isNull(deviceProfiles.orgId), inArray(deviceProfiles.model, library.map((p) => p.model))));
+  const result: ProfilesSeeded = { added: [], updated: [], toLookAt: [] };
+  for (const p of library) {
+    const stored = shared.find((s) => s.model === p.model);
+    if (!stored) {
+      await db.insert(deviceProfiles).ignore().values({
+        ...definitionOf(p),
+        model: p.model,
+        label: p.label,
+        brand: p.brand,
+        deviceType: p.deviceType,
+        protocol: p.protocol,
+        controllable: p.controllable ?? null,
+      });
+      result.added.push(p.model);
+      continue;
+    }
+    const upgrade = upgradeOf(stored, p);
+    if (upgrade === "ask") result.toLookAt.push(p.model);
+    else if (upgrade) {
+      await db.update(deviceProfiles).set(upgrade).where(eq(deviceProfiles.id, stored.id));
+      result.updated.push(p.model);
+    }
   }
-  const existing = wanted.filter((p) => present.has(p.model));
-  if (opts.refresh) {
-    for (const p of existing) await db.update(deviceProfiles).set(definition(p)).where(eq(deviceProfiles.model, p.model));
-  }
-  return {
-    inserted: missing.length,
-    refreshed: opts.refresh ? existing.length : 0,
-    untouched: opts.refresh ? 0 : existing.length,
-  };
+  return result;
 }
 
 // ─── First organization and platform administrator ───────────────────────────

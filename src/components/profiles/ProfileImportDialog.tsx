@@ -6,8 +6,9 @@
 // The confirm button stays disabled until every row is valid AND the required
 // sourceDocument is filled. Imported profiles are always draft (server-side).
 import { useRef, useState } from "react";
-import { trpc } from "@/providers/trpc";
+import { trpc, type Outputs } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
+import { inLanguageOfPage } from "@/i18n/server-messages";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -40,30 +41,12 @@ import { toast } from "sonner";
 import { modelName } from "@contracts/profiles";
 import { DEVICE_TYPES, DEVICE_TYPE_LABELS } from "@contracts/devices";
 
-const CANONICAL = ["key", "address", "fc", "type", "scale", "unit", "writable", "min", "max", "description"] as const;
 const UNMAPPED = "__none__";
 
-type PreviewResult = {
-  headers: string[];
-  mapping: Record<string, string>;
-  rows: Array<{
-    row: number;
-    key: string;
-    address: number;
-    fc: number;
-    type: string;
-    scale: number;
-    unit: string;
-    writable: boolean;
-    min?: number;
-    max?: number;
-    description: string;
-    errors: string[];
-    live?: { key: string; raw?: number; value?: number; error?: string };
-  }>;
-  errors: string[];
-  liveError?: string;
-};
+type Preview = Outputs["profiles"]["previewImport"];
+
+/** What is there instead of a register for a value that is worked out. */
+const registerOf = (r: Preview["rows"][number]) => ("formula" in r ? null : r);
 
 export function ProfileImportDialog() {
   const { t } = useI18n();
@@ -74,9 +57,8 @@ export function ProfileImportDialog() {
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState<"source" | "mapping" | "preview">("source");
   const [csvText, setCsvText] = useState("");
-  const [headers, setHeaders] = useState<string[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
-  const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
   const [deviceId, setDeviceId] = useState<number | null>(null);
   const [model, setModel] = useState("");
   const [label, setLabel] = useState("");
@@ -89,7 +71,6 @@ export function ProfileImportDialog() {
   const reset = () => {
     setStep("source");
     setCsvText("");
-    setHeaders([]);
     setMapping({});
     setPreview(null);
     setDeviceId(null);
@@ -102,8 +83,7 @@ export function ProfileImportDialog() {
 
   const previewMut = trpc.profiles.previewImport.useMutation({
     onSuccess: (res) => {
-      setPreview(res as PreviewResult);
-      setHeaders(res.headers);
+      setPreview(res);
       setMapping(res.mapping);
     },
     onError: (e) => toast.error(e.message),
@@ -122,7 +102,7 @@ export function ProfileImportDialog() {
   const analyze = () =>
     previewMut.mutate(
       { csv: csvText },
-      { onSuccess: (res) => { setPreview(res as PreviewResult); setHeaders(res.headers); setMapping(res.mapping); setStep("mapping"); } },
+      { onSuccess: () => setStep("mapping") },
     );
 
   const refreshPreview = () =>
@@ -172,7 +152,7 @@ export function ProfileImportDialog() {
                 className="font-mono text-xs"
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
-                placeholder={"key,address,fc,type,scale,unit,writable,min,max,description\nsocPercent,13022,3,u16,0.1,%,false,,,Battery SOC"}
+                placeholder={"key,address,fc,type,scale,unit,description,formula\nsocPercent,13022,3,u16,0.1,%,Battery SOC,\nbatteryPowerKw,,,,,kW,Battery power,batteryVoltageV * batteryCurrentA / 1000"}
               />
             </div>
             <div className="space-y-2">
@@ -182,7 +162,7 @@ export function ProfileImportDialog() {
           </div>
         )}
 
-        {step === "mapping" && (
+        {step === "mapping" && preview && (
           <div className="space-y-4">
             <p className="text-xs font-medium text-muted-foreground">{s.importStepMapping}</p>
             <p className="text-xs text-muted-foreground">{s.importRequiredHint}</p>
@@ -194,9 +174,12 @@ export function ProfileImportDialog() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {CANONICAL.map((col) => (
+                {preview.columns.map(({ name: col, needed }) => (
                   <TableRow key={col}>
-                    <TableCell className="font-mono text-xs">{col}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {col}
+                      {needed && " *"}
+                    </TableCell>
                     <TableCell>
                       <Select
                         value={mapping[col] ?? UNMAPPED}
@@ -214,7 +197,7 @@ export function ProfileImportDialog() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value={UNMAPPED}>{s.importUnmapped}</SelectItem>
-                          {headers.map((h) => (
+                          {preview.headers.map((h) => (
                             <SelectItem key={h} value={h}>
                               {h}
                             </SelectItem>
@@ -290,19 +273,20 @@ export function ProfileImportDialog() {
               {rowsValid} / {preview.rows.length} {s.importRowsValid}
             </p>
             {preview.errors.map((e, i) => (
-              <p key={i} className="text-xs font-medium text-red-600">
-                {e}
+              <p key={i} className="text-xs font-medium text-red-600 dark:text-red-400">
+                {e.row > 0 && `${s.importLine.replace("{n}", String(e.row))}: `}
+                {inLanguageOfPage(e.message)}
               </p>
             ))}
             {preview.liveError && (
-              <p className="text-xs font-medium text-amber-600">
-                {s.importLiveFailed}: {preview.liveError}
+              <p className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                {s.importLiveFailed}: {inLanguageOfPage(preview.liveError)}
               </p>
             )}
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>{s.field}</TableHead>
+                  <TableHead>{s.quantity}</TableHead>
                   <TableHead className="w-20">{s.register}</TableHead>
                   <TableHead className="w-14">{s.functionCode}</TableHead>
                   <TableHead className="w-20">{s.type}</TableHead>
@@ -313,27 +297,38 @@ export function ProfileImportDialog() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {preview.rows.map((r) => (
-                  <TableRow key={r.row} className={r.errors.length > 0 ? "bg-red-50" : undefined}>
-                    <TableCell className="font-mono text-xs">{r.key}</TableCell>
-                    <TableCell className="font-mono text-xs">{r.address}</TableCell>
-                    <TableCell className="text-xs">{String(r.fc).padStart(2, "0")}</TableCell>
-                    <TableCell className="text-xs">{r.type}</TableCell>
-                    <TableCell className="font-mono text-xs">{r.scale}</TableCell>
-                    <TableCell className="text-xs">{r.writable ? "✓" : ""}</TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {r.live
-                        ? r.live.error
-                          ? `⚠ ${r.live.error}`
-                          : `${r.live.value}${r.unit ? ` ${r.unit}` : ""} (raw ${r.live.raw})`
-                        : "—"}
-                    </TableCell>
-                    <TableCell className="text-xs text-red-600">{r.errors.join("; ")}</TableCell>
-                  </TableRow>
-                ))}
+                {preview.rows.map((r) => {
+                  const register = registerOf(r);
+                  return (
+                    <TableRow key={r.row} className={r.errors.length > 0 ? "bg-red-50 dark:bg-red-950/40" : undefined}>
+                      <TableCell className="font-mono text-xs">{r.key}</TableCell>
+                      {register ? (
+                        <>
+                          <TableCell className="font-mono text-xs">{register.noAddress ? s.addressUnknown : register.address}</TableCell>
+                          <TableCell className="text-xs">{String(register.fc).padStart(2, "0")}</TableCell>
+                          <TableCell className="text-xs">{register.type}</TableCell>
+                          <TableCell className="font-mono text-xs">{register.scale}</TableCell>
+                        </>
+                      ) : (
+                        <TableCell colSpan={4} className="font-mono text-xs">
+                          {"formula" in r && r.formula}
+                        </TableCell>
+                      )}
+                      <TableCell className="text-xs">{r.writable ? "✓" : ""}</TableCell>
+                      <TableCell className="text-xs">
+                        {!r.live
+                          ? "—"
+                          : r.live.error
+                            ? inLanguageOfPage(r.live.error)
+                            : `${r.live.value} ${r.unit}${r.live.raw === undefined ? "" : ` (${s.importRaw.replace("{raw}", String(r.live.raw))})`}`}
+                      </TableCell>
+                      <TableCell className="text-xs text-red-600 dark:text-red-400">{r.errors.map(inLanguageOfPage).join("; ")}</TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
-            {!allValid && <p className="text-xs font-medium text-red-600">{s.importFixErrors}</p>}
+            {!allValid && <p className="text-xs font-medium text-red-600 dark:text-red-400">{s.importFixErrors}</p>}
           </div>
         )}
 

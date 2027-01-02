@@ -305,7 +305,7 @@ describe.skipIf(!MYSQL_TEST_URL)("alarm rules", () => {
   it("calls a quantity of a profile as the profile does", async () => {
     await addRule({ name: "Rack", metric: "rackTemp", threshold: 40 });
     await watch.check(meter, { rackTemp: 41.2 }, [
-      { key: "rackTemp", label: "Rack temperature", address: 1, functionCode: 3, type: "u16", scale: 0.1, unit: "°C" },
+      { key: "rackTemp", label: "Rack temperature", unit: "°C" },
     ]);
     expect(await all()).toMatchObject([{ message: "Rack: Rack temperature is 41.2 °C, above 40 °C" }]);
   });

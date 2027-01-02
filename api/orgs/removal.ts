@@ -22,6 +22,7 @@ import {
   commands,
   commissioningSignoffs,
   curtailmentAssets,
+  deviceFaults,
   deviceRegistrations,
   emsDeviceState,
   emsPeakShaving,
@@ -129,6 +130,7 @@ export async function forgetDevices(ids: number[], { withCommands = false, count
   if (rules.length > 0) await deleteFrom(counts, "alarmSuppressions", alarmSuppressions, suppressionsOf("rule", rules));
   await deleteFrom(counts, "alarmRules", alarmRules, inArray(alarmRules.meterId, ids));
   await deleteFrom(counts, "alarmBreachState", alarmBreachState, inArray(alarmBreachState.meterId, ids));
+  await deleteFrom(counts, "deviceFaults", deviceFaults, inArray(deviceFaults.meterId, ids));
   await deleteFrom(counts, "emsSchedules", emsSchedules, inArray(emsSchedules.meterId, ids));
   await deleteFrom(counts, "emsPlans", emsPlans, inArray(emsPlans.meterId, ids));
   await deleteFrom(

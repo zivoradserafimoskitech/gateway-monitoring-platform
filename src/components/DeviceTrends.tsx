@@ -4,15 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { keepPreviousData } from "@tanstack/react-query";
 import { ChevronDown } from "lucide-react";
 import { trpc } from "@/providers/trpc";
+import { useQuantities } from "@/hooks/use-quantities";
 import { useI18n } from "@/i18n";
-import { inLanguageOfPage } from "@/i18n/server-messages";
 import { TimeChart, type ChartLineOf, type ChartPoint } from "@/components/charts/TimeChart";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { localDay } from "@/lib/time";
-import { metricName, metricUnit } from "@contracts/metric-names";
 
 const HOUR = 3_600_000;
 const MOST = 8;
@@ -21,17 +20,15 @@ const STEPS = 720;
 const PRESETS = [1, 24, 168, 720] as const;
 type Range = (typeof PRESETS)[number] | "own";
 
-const nameOf = (key: string) => inLanguageOfPage(metricName(key));
-
 /** The metrics chosen, each with its line: it keeps it for as long as it is
  *  chosen, whatever happens to the others. */
-function useChosen(first: string) {
+function useChosen(first: string, unitOf: (key: string) => string) {
   const [chosen, setChosen] = useState<Array<{ key: string; line: number }>>([{ key: first, line: 1 }]);
   const toggle = (key: string) =>
     setChosen((now) => {
       if (now.some((c) => c.key === key)) return now.length > 1 ? now.filter((c) => c.key !== key) : now;
       if (now.length === MOST) return now;
-      const taken = new Set(now.filter((c) => metricUnit(c.key) === metricUnit(key)).map((c) => c.line));
+      const taken = new Set(now.filter((c) => unitOf(c.key) === unitOf(key)).map((c) => c.line));
       let line = 1;
       while (taken.has(line)) line++;
       return [...now, { key, line }];
@@ -41,7 +38,8 @@ function useChosen(first: string) {
 
 export function DeviceTrends({ meterId, name, primary, metrics }: { meterId: number; name: string; primary: string; metrics: string[] }) {
   const { t } = useI18n();
-  const { chosen, toggle } = useChosen(primary);
+  const { loaded, nameOf, unitOf } = useQuantities(meterId);
+  const { chosen, toggle } = useChosen(primary, unitOf);
   const [range, setRange] = useState<Range>(24);
   const [own, setOwn] = useState(() => ({ from: localDay(), to: localDay() }));
 
@@ -66,8 +64,8 @@ export function DeviceTrends({ meterId, name, primary, metrics }: { meterId: num
     { enabled: time !== null, placeholderData: keepPreviousData },
   );
 
-  const charts = [...new Set(keys.map(metricUnit))].map((unit) => {
-    const own = chosen.filter((c) => metricUnit(c.key) === unit);
+  const charts = [...new Set(keys.map(unitOf))].map((unit) => {
+    const own = chosen.filter((c) => unitOf(c.key) === unit);
     const lines: ChartLineOf[] = own.map((c) => ({ key: c.key, name: nameOf(c.key), color: `--line-${c.line}` }));
     const points = (series.data?.points ?? []).flatMap((p): ChartPoint[] => {
       if (own.every((c) => !p.values[c.key])) return [];
@@ -98,7 +96,7 @@ export function DeviceTrends({ meterId, name, primary, metrics }: { meterId: num
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="outline" className="gap-1.5">
+              <Button size="sm" variant="outline" className="gap-1.5" disabled={!loaded}>
                 {t.meters.chooseMetrics} <ChevronDown className="h-3.5 w-3.5" />
               </Button>
             </DropdownMenuTrigger>
@@ -115,7 +113,7 @@ export function DeviceTrends({ meterId, name, primary, metrics }: { meterId: num
                     onSelect={(e) => e.preventDefault()}
                   >
                     {nameOf(key)}
-                    {metricUnit(key) && <span className="ml-1 text-xs text-muted-foreground">{metricUnit(key)}</span>}
+                    {unitOf(key) && <span className="ml-1 text-xs text-muted-foreground">{unitOf(key)}</span>}
                   </DropdownMenuCheckboxItem>
                 ))}
             </DropdownMenuContent>

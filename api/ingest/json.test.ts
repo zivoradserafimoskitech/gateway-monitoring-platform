@@ -1,6 +1,6 @@
 // What is understood of the JSON that gateways send, in all its shapes.
 import { describe, expect, it } from "vitest";
-import type { RegisterDef } from "@contracts/modbus";
+import type { Quantity } from "@contracts/profiles";
 import { decodeJson, readingsIn, type How } from "./json";
 
 const T = Date.parse("2026-11-03T10:00:00Z");
@@ -52,8 +52,8 @@ describe("the devices in a message", () => {
 });
 
 describe("what a device says", () => {
-  const register = (key: string, unit = "", over: Partial<RegisterDef> = {}): RegisterDef => ({ key, label: key, address: 0, functionCode: 3, type: "u16", scale: 1, unit, ...over });
-  const how = (...registers: RegisterDef[]): How => ({ registers, chargePositive: false });
+  const register = (key: string, unit = "", over: Partial<Quantity> = {}): Quantity => ({ key, label: key, unit, ...over });
+  const how = (...quantities: Quantity[]): How => ({ quantities, chargePositive: false });
   const values = (data: Record<string, unknown>, by?: How) => decodeJson({ data, ready: false }, by).values;
 
   it("is understood by the usual names of what a meter measures", () => {

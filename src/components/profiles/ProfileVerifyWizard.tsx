@@ -244,7 +244,7 @@ export function ProfileVerifyWizard({
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>{s.field}</TableHead>
+                    <TableHead>{s.quantity}</TableHead>
                     <TableHead className="w-24">{s.verifyRaw}</TableHead>
                     <TableHead className="w-28">{s.verifyScaled}</TableHead>
                     <TableHead className="w-32">{s.verifyColExpected}</TableHead>
@@ -257,9 +257,9 @@ export function ProfileVerifyWizard({
                       <TableCell className="text-sm">
                         {r.label} <span className="ml-1 font-mono text-xs text-muted-foreground">({r.key})</span>
                       </TableCell>
-                      <TableCell className="font-mono text-xs">{r.error ? "—" : (r.raw ?? "—")}</TableCell>
+                      <TableCell className="font-mono text-xs">{r.raw ?? "—"}</TableCell>
                       <TableCell className="font-mono text-xs">
-                        {r.error ? <span className="text-red-600">{r.error}</span> : `${r.value ?? "—"} ${r.unit}`}
+                        {r.error ? <span className="font-sans text-red-600 dark:text-red-400">{inLanguageOfPage(r.error)}</span> : `${r.value ?? "—"} ${r.unit}`}
                       </TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground">
                         {r.min !== undefined || r.max !== undefined ? `[${r.min ?? "−∞"}..${r.max ?? "+∞"}]` : "—"}

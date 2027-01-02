@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { METRIC_NAMES, metricUnit } from "@contracts/metric-names";
-import type { RegisterDef } from "@contracts/modbus";
+import { quantitiesOf } from "@contracts/profiles";
 import { trpc, type Outputs } from "@/providers/trpc";
 import { useOwner } from "@/hooks/use-owner";
 import { useI18n } from "@/i18n";
@@ -25,9 +25,8 @@ function useMeasurements(model: string | undefined) {
   const found = new Map<string, { label: string; unit: string }>();
   for (const p of profiles.data ?? []) {
     if (model !== undefined && p.model !== model) continue;
-    for (const r of p.registerMap as RegisterDef[]) {
-      if (found.has(r.key)) continue;
-      found.set(r.key, { label: inLanguageOfPage(METRIC_NAMES[r.key] ?? r.label ?? r.key), unit: metricUnit(r.key) || (r.unit ?? "") });
+    for (const { key, label, unit } of quantitiesOf(p)) {
+      if (!found.has(key)) found.set(key, { label: inLanguageOfPage(METRIC_NAMES[key] ?? label ?? key), unit: metricUnit(key) || (unit ?? "") });
     }
   }
   return [...found].map(([key, m]) => ({ key, ...m })).sort((a, b) => a.label.localeCompare(b.label));

@@ -58,6 +58,9 @@ export function gridAlarmText(way: "import" | "export", overKw: number, limitKw:
     : `The grid connection feeds in ${over} more than its limit of ${limit}, for ${time} now`;
 }
 
+/** What a device says about itself. `what`: in the words of its profile. */
+export const deviceFaultText = (what: string, code: number, bit: boolean): string => `The device reports: ${what} (${bit ? "bit" : "code"} ${code})`;
+
 export const deviceOfflineText = (name: string): string => `Device ${name} stopped reporting`;
 
 /** One alarm for a gateway and all that is behind it. */

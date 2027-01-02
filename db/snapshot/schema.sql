@@ -256,6 +256,13 @@ CREATE TABLE `data_exports` (
 	CONSTRAINT `data_exports_id` PRIMARY KEY(`id`)
 );
 
+CREATE TABLE `device_faults` (
+	`meter_id` bigint unsigned NOT NULL,
+	`metric` varchar(64) NOT NULL,
+	`since` timestamp NOT NULL DEFAULT (now()),
+	CONSTRAINT `device_faults_meter_id_metric_pk` PRIMARY KEY(`meter_id`,`metric`)
+);
+
 CREATE TABLE `device_profiles` (
 	`id` bigint unsigned AUTO_INCREMENT NOT NULL,
 	`model` varchar(128) NOT NULL,
@@ -268,6 +275,8 @@ CREATE TABLE `device_profiles` (
 	`notes` text,
 	`register_map` json NOT NULL,
 	`fault_codes` json,
+	`derived` json,
+	`states` json,
 	`controllable` json,
 	`verification_status` enum('draft','bench_verified','field_verified') NOT NULL DEFAULT 'draft',
 	`verified_by` bigint unsigned,

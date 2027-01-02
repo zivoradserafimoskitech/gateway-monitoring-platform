@@ -1,10 +1,13 @@
 // Device profiles: whose they are, and that nothing is changed under a device
 // that is running.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
-import { deviceProfiles, emsDeviceState, gateways, meters } from "@db/schema";
+import { readFileSync } from "node:fs";
+import { and, desc, eq } from "drizzle-orm";
+import { auditLog, deviceProfiles, emsDeviceState, gateways, meters } from "@db/schema";
 import type { DeviceProfile, Gateway, Meter, User } from "@db/schema";
 import type { RegisterDef } from "@contracts/modbus";
+import type { Reads } from "@contracts/profiles";
+import { LIBRARY, readsOf } from "../api/profiles/library";
 import { createTestDatabase, MYSQL_TEST_URL } from "./helpers/database";
 import { addGateway, addMeter, addProfile, addSite, loadMeter } from "./helpers/plant";
 import { serveTcp, SimDevice, type SimServer } from "./helpers/sim-device";
@@ -64,7 +67,8 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
       brand: "Maker",
       registerMap: REGISTERS,
       controllable: { [POWER]: { address: 50, min: -60, max: 60, unit: "kW" } },
-      faultCodes: [{ code: 1, text: "Fault" }],
+      derived: [{ key: "netKw", label: "Net", unit: "kW", formula: "batteryPowerKw - 1" }],
+      states: { dcVoltage: { texts: [{ code: 0, text: "Off" }] } },
       watchdog: { key: POWER, value: 0, intervalMs: 1000, deviceTimeoutMs: 9000 },
       dischargePositive: false,
       verifiedBy: boss.id,
@@ -142,6 +146,92 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
       expect((await seen(a, 2, "ONLY-B"))[0]).toBe("PEM3000");
       expect((await seen(a, 3, `ONLY-B@${b.org}`))[0]).toBe("PEM3000");
       expect((await seen(b, 2, "ONLY-B"))[0]).toBe(`ONLY-B@${b.org}`);
+    });
+  });
+
+  describe("what they say of their devices", () => {
+    const EVERYTHING: Reads = {
+      registerMap: [
+        { key: "batteryVoltageV", label: "U", address: 10, functionCode: 4, type: "u16", scale: 0.1, unit: "V", min: 0, max: 1500 },
+        { key: "batteryCurrentA", label: "I", address: 11, functionCode: 4, type: "i16", scale: 0.1, unit: "A", offset: -5, addressStride: { firstUnit: 2, stride: 100 } },
+        { key: "energyTotalKwh", label: "E", address: 20, functionCode: 3, type: "u32", scale: 1, unit: "kWh", wordSwap: true },
+        { key: "direction", label: "Which way", address: 30, functionCode: 3, type: "u16", scale: 1, unit: "", helper: true },
+        { key: "humidityPct", label: "Somewhere", address: 0, functionCode: 3, type: "u16", scale: 1, unit: "%", noAddress: true },
+        { key: "statusCode", label: "State", address: 31, functionCode: 3, type: "u16", scale: 1, unit: "" },
+      ],
+      derived: [{ key: "batteryPowerKw", label: "P", unit: "kW", formula: "batteryVoltageV * batteryCurrentA * pick(direction, 1, -1) / 1000", min: -50, max: 50 }],
+      states: { statusCode: { texts: [{ code: 1, text: "On" }, { code: 2, text: "Fault", level: "critical" }], others: "info" } },
+    };
+
+    it("is kept whole, and can be taken out and put in again as a file", async () => {
+      const own = await as(a.engineer);
+      const made = await own.profiles.importCsv({ ...IMPORT, model: "ALL" });
+      await own.profiles.updateMap({ id: made.id, ...EVERYTHING, label: "Everything" });
+      const listed = (await own.profiles.list()).find((p) => p.id === made.id)!;
+      expect(listed).toMatchObject({ ...EVERYTHING, label: "Everything", library: null, own: true });
+      const { csv } = await own.profiles.exportCsv({ id: made.id });
+      const again = await own.profiles.importCsv({ ...IMPORT, csv, model: "AGAIN" });
+      expect(readsOf(await byModel(again.model))).toEqual(EVERYTHING);
+      // What is not spoken of stays.
+      await own.profiles.updateMap({ id: made.id, registerMap: EVERYTHING.registerMap.slice(0, 5) }).then(
+        () => expect.unreachable(),
+        (err: Error) => expect(err.message).toBe('States are described for "statusCode", which the profile does not have'),
+      );
+      await own.profiles.updateMap({ id: made.id, registerMap: EVERYTHING.registerMap });
+      expect(readsOf(await byModel(made.model))).toEqual(EVERYTHING);
+    });
+
+    it("has to make sense", async () => {
+      const own = await as(a.engineer);
+      const { id, model } = await own.profiles.importCsv({ ...IMPORT, model: "SENSE" });
+      const refused = (over: Partial<Reads>, message: string) =>
+        expect(own.profiles.updateMap({ id, ...EVERYTHING, ...over })).rejects.toMatchObject({ code: "BAD_REQUEST", message });
+      await refused({ derived: [{ key: "x", label: "x", unit: "", formula: "nothing * 2" }] }, '"x": the formula needs "nothing", which is neither a register nor worked out before it');
+      await refused({ derived: [{ key: "x", label: "x", unit: "", formula: "2 *" }] }, '"x": Something is missing at the end of the formula');
+      await refused({ registerMap: [...EVERYTHING.registerMap, EVERYTHING.registerMap[0]] }, '"batteryVoltageV" is there twice');
+      expect((await byModel(model)).derived).toEqual([]);
+      await expect(
+        own.profiles.importCsv({ ...IMPORT, model: "BAD", csv: "key,address,fc,type,scale,formula\na,1,3,u16,1,\nb,,,,,a * c" }),
+      ).rejects.toThrow('Nothing was imported, 1 mistake(s). Line 3: "b": the formula needs "c", which is neither a register nor worked out before it');
+    });
+
+    it("can be asked for by whoever sees the device", async () => {
+      const own = await as(a.engineer);
+      const { model, id } = await own.profiles.importCsv({ ...IMPORT, model: "ASKED" });
+      await own.profiles.updateMap({ id, ...EVERYTHING });
+      const device = await addMeter(db, a.gateway, model);
+      fleetChanged();
+      expect(await own.meters.quantities({ meterId: device.id })).toEqual([
+        { key: "batteryVoltageV", label: "U", unit: "V" },
+        { key: "batteryCurrentA", label: "I", unit: "A" },
+        { key: "energyTotalKwh", label: "E", unit: "kWh" },
+        { key: "humidityPct", label: "Somewhere", unit: "%" },
+        { key: "statusCode", label: "State", unit: "", states: EVERYTHING.states.statusCode },
+        { key: "batteryPowerKw", label: "P", unit: "kW" },
+      ]);
+      await expect((await as(b.engineer)).meters.quantities({ meterId: device.id })).rejects.toMatchObject({ code: "NOT_FOUND" });
+    });
+
+    it("can be taken from the library where it has been corrected", async () => {
+      const before: Record<string, RegisterDef[]> = JSON.parse(readFileSync("tests/fixtures/library-2026.json", "utf8"));
+      const now = LIBRARY.find((p) => p.model === "solis-ginlong")!;
+      const same = { label: "Ours", brand: now.brand, deviceType: "inverter", registerMap: before["solis-ginlong"], dischargePositive: false };
+      await addProfile(db, `Roof@${a.org}`, { ...same, orgId: a.org, verificationStatus: "field_verified" });
+      await addProfile(db, "solis-ginlong", { ...same, verificationStatus: "draft" });
+      const own = await as(a.engineer);
+      const seen = async (model: string) => (await own.profiles.list()).find((p) => p.model === model)!;
+      expect((await seen(`Roof@${a.org}`)).library).toEqual({ label: now.label, outdated: true });
+      await expect(own.profiles.takeFromLibrary({ id: (await seen("solis-ginlong")).id })).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+      const taken = await own.profiles.takeFromLibrary({ id: (await seen(`Roof@${a.org}`)).id });
+      expect(readsOf(taken)).toEqual({ registerMap: now.registerMap, derived: now.derived, states: now.states });
+      // It cannot be commanded, so there is nothing to verify again; but the
+      // power of its battery is another one now.
+      expect(taken).toMatchObject({ label: "Ours", orgId: a.org, verificationStatus: "field_verified", dischargePositive: null, notes: now.notes });
+      expect((await seen(`Roof@${a.org}`)).library).toBeNull();
+      await expect(own.profiles.takeFromLibrary({ id: taken.id })).rejects.toThrow("The library has nothing else for this profile");
+      const noted = await db.select().from(auditLog).where(eq(auditLog.procedure, "profiles.takeFromLibrary")).orderBy(desc(auditLog.id));
+      expect(noted.map((r) => r.summary).filter((s) => s?.includes("as in the library, batteryPowerKw read differently"))).toHaveLength(1);
     });
   });
 
@@ -244,8 +334,38 @@ describe.skipIf(!MYSQL_TEST_URL)("device profiles", () => {
       });
       expect(setpoint()).toBe(0);
       // Its sign was found out with the register it had.
-      expect(await platform.profiles.updateMap({ id, registerMap: REGISTERS.slice(0, 1) })).toMatchObject({ dischargePositive: null });
+      expect(await platform.profiles.updateMap({ id, registerMap: REGISTERS.slice(0, 1), derived: [], states: {} })).toMatchObject({ dischargePositive: null });
       await expect(platform.profiles.updateVerification({ id, verificationStatus: "field_verified" })).rejects.toThrow("Sign convention not recorded");
+    });
+
+    it("the same when it is worked out from what is read in another way", async () => {
+      const platform = await as(boss);
+      const { id } = await byModel("BESS");
+      const registers = (at: number): RegisterDef[] => [
+        REGISTERS[0],
+        { key: "u", label: "U", address: 20, functionCode: 3, type: "u16", scale: 1, unit: "V", helper: true },
+        { key: "i", label: "I", address: at, functionCode: 3, type: "i16", scale: 0.1, unit: "A", helper: true },
+        REGISTERS[2],
+      ];
+      const derived = [{ key: "batteryPowerKw", label: "P", unit: "kW", formula: "u * i / 1000" }];
+      expect(await platform.profiles.updateMap({ id, registerMap: registers(21), derived, states: {} })).toMatchObject({ verificationStatus: "draft", dischargePositive: null });
+      expect(setpoint()).toBe(0);
+
+      // What the wizard asks then goes by the formula as well.
+      await platform.profiles.updateVerification({ id, allowUnverifiedControl: true });
+      battery.registers.set(20, 800);
+      battery.registers.set(21, 0x10000 - 250); // −25 A
+      battery.registers.set(10, 555);
+      const at = { profileId: id, deviceId: bess.id };
+      const { ok, rows } = await platform.profiles.verifyRead(at);
+      expect([ok, rows.map((r) => [r.key, r.value ?? r.error])]).toEqual([true, [["socPercent", 55.5], ["u", 800], ["i", -25], ["dcVoltage", 0], ["batteryPowerKw", -20]]]);
+      expect(await platform.profiles.verifySign({ ...at, discharging: true })).toMatchObject({ reads: -20, dischargePositive: false });
+      await platform.profiles.updateVerification({ id, verificationStatus: "field_verified" });
+      expect(await platform.profiles.updateMap({ id, registerMap: registers(21), derived: [{ ...derived[0], label: "Power" }] })).toMatchObject({ verificationStatus: "field_verified", dischargePositive: false });
+      expect(await platform.profiles.updateMap({ id, registerMap: registers(22), derived })).toMatchObject({ verificationStatus: "draft", dischargePositive: null });
+      // Without any of it there is no direction that somebody could find out.
+      await platform.profiles.updateMap({ id, registerMap: [REGISTERS[0]], derived: [] });
+      await expect(platform.profiles.verifySign({ ...at, discharging: true })).rejects.toThrow("there is no direction to find out");
     });
 
     it("it is brought to rest at the old address before it gets another one", async () => {

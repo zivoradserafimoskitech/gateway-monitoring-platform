@@ -451,6 +451,19 @@ export const alarms = mysqlTable(
 export type Alarm = typeof alarms.$inferSelect;
 export type InsertAlarm = typeof alarms.$inferInsert;
 
+// The faults in which devices say they are, as long as each lasts
+// (api/alarms/faults.ts). `metric` is the quantity and the code, as in the alarm:
+// "faultCode.2032".
+export const deviceFaults = mysqlTable(
+  "device_faults",
+  {
+    meterId: bigint("meter_id", { mode: "number", unsigned: true }).notNull(),
+    metric: varchar("metric", { length: 64 }).notNull(),
+    since: timestamp("since").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.meterId, t.metric] })],
+);
+
 // ─── Device profiles: editable Modbus register maps per device model ─────────
 // `model` is the unique key referenced by meters.model (e.g. "SEM3250",
 // "huawei-sun2000"). Maps are editable configuration — correct per project
@@ -469,8 +482,14 @@ export const deviceProfiles = mysqlTable(
     notes: text("notes"),
     // Array of { key, label, address, functionCode, type, scale, unit, wordSwap? }
     registerMap: json("register_map").notNull(),
-    // Optional fault/alarm code decoding table: [{ code, text }]
+    // A list of codes without saying which register they belong to. Replaced by
+    // `states`; nothing reads or writes it any more.
     faultCodes: json("fault_codes"),
+    // What follows from the registers, and what the numbers of states mean
+    // (contracts/profiles.ts). NULL: nobody has said anything about it yet, so
+    // the library may (api/setup/seed.ts).
+    derived: json("derived"),
+    states: json("states"),
     // v7/C12: writable-register whitelist. { [key]: { address, fc?, min, max,
     // scale?, unit?, description? } } — ONLY keys listed here can be written
     // via control.execute; everything else is rejected before any bus traffic.

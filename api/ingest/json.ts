@@ -1,7 +1,8 @@
 // What a gateway sends as JSON: the devices in a message, and what each of them
 // says. docs/protocols.md has the format for whoever can choose one; the others
 // are those that gateways are known to send.
-import type { MetricKey, RegisterDef } from "@contracts/modbus";
+import type { MetricKey } from "@contracts/modbus";
+import type { Quantity } from "@contracts/profiles";
 import type { Decoded } from "../telemetry/types";
 import { timeFrom } from "./clock";
 
@@ -95,30 +96,30 @@ const perThousand = (key: string, unit: string | undefined): boolean =>
   (/^(W|var|VA)$/.test(unit ?? "") && /k(w|var|va)$/i.test(key)) || (unit === "Wh" && /kwh$/i.test(key));
 
 export interface How {
-  /** In the sign of the platform (api/ingest/fleet.ts). */
-  registers: RegisterDef[];
+  /** What the device may say, in the sign of the platform (api/ingest/fleet.ts). */
+  quantities: Quantity[];
   /** The device counts battery power the other way round. */
   chargePositive: boolean;
 }
 
 /** What one device says, by the profile of its model. What a meter measures is
  *  taken by any of its usual names, everything else by the one in the profile. */
-export function decodeJson({ data, ready }: Pick<DeviceReading, "data" | "ready">, { registers, chargePositive }: How = { registers: [], chargePositive: false }): Decoded {
+export function decodeJson({ data, ready }: Pick<DeviceReading, "data" | "ready">, { quantities, chargePositive }: How = { quantities: [], chargePositive: false }): Decoded {
   const out: Decoded = { values: {}, rejected: {} };
-  const byKey = new Map(registers.map((d) => [d.key, d]));
+  const byKey = new Map(quantities.map((d) => [d.key, d]));
   for (const key of new Set([...Object.keys(NAMES), ...byKey.keys()])) {
     const given = (NAMES[key as MetricKey] ?? [key]).map((name) => data[name]).filter((v) => v !== undefined);
     if (given.length === 0) continue;
-    const register = byKey.get(key);
+    const described = byKey.get(key);
     const number = given.map(numberIn).find((n) => n !== null);
     if (number === undefined) {
       // Under another name it may be anything.
-      if (register) out.rejected[key] = ["none", null];
+      if (described) out.rejected[key] = ["none", null];
       continue;
     }
-    const inUnit = !ready && perThousand(key, register?.unit) ? Math.round(number) / 1000 : number;
+    const inUnit = !ready && perThousand(key, described?.unit) ? Math.round(number) / 1000 : number;
     const value = (!ready && chargePositive && key === "batteryPowerKw" ? -inUnit : inUnit) + 0; // no −0
-    if (value < (register?.min ?? -Infinity) || value > (register?.max ?? Infinity)) out.rejected[key] = ["range", value];
+    if (value < (described?.min ?? -Infinity) || value > (described?.max ?? Infinity)) out.rejected[key] = ["range", value];
     else out.values[key] = value;
   }
   return out;

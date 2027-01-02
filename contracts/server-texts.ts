@@ -5,6 +5,7 @@
 // What a catalogue does not know is given back as it came.
 import { alarmTexts as mkAlarms } from "./alarm-texts.mk";
 import { inputs as mkInputs, messages as mk, things as mkThings } from "./server-texts.mk";
+import { stateTexts as mkStates } from "./state-texts.mk";
 
 /** What the interface and the messages exist in. */
 export const LANGUAGES = ["en", "mk"] as const;
@@ -29,7 +30,7 @@ const catalogue = (all: Record<string, string>): Catalogue => ({
 });
 
 const catalogues: Partial<Record<string, Catalogue>> = {
-  mk: catalogue({ ...mkThings, ...mkInputs, ...mk, ...mkAlarms }),
+  mk: catalogue({ ...mkStates, ...mkThings, ...mkInputs, ...mk, ...mkAlarms }),
 };
 
 /** A measurement standing by itself: "253.4 V" is written "253,4 V". */

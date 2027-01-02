@@ -30,8 +30,8 @@ const metrics: Record<string, string> = {
   "Energy in total": "Вкупна енергија",
   "Heat sink temperature": "Температура на ладилникот",
   "Internal temperature": "Внатрешна температура",
-  "Status code": "Код на состојба",
-  "Fault code": "Код на грешка",
+  State: "Состојба",
+  Fault: "Дефект",
   "State of charge": "Наполнетост на батеријата",
   "State of health": "Здравје на батеријата",
   "Battery voltage": "Напон на батеријата",
@@ -46,7 +46,7 @@ const metrics: Record<string, string> = {
   "Hottest cell": "Најтопла ќелија",
   "Coldest cell": "Најладна ќелија",
   "Charging cycles": "Циклуси на полнење",
-  "Battery status code": "Код на состојба на батеријата",
+  "Battery state": "Состојба на батеријата",
   Irradiance: "Сончево зрачење",
   "Ambient temperature": "Надворешна температура",
   "Module temperature": "Температура на модулот",
@@ -82,6 +82,10 @@ export const alarmTexts: Record<string, string> = {
   "{} min": "{} мин",
   "{} h": "{} ч",
   "{} h {} min": "{} ч {} мин",
+
+  // ── What devices say ──
+  "The device reports: {} (code {})": "Уредот јавува: {} (код {})",
+  "The device reports: {} (bit {})": "Уредот јавува: {} (бит {})",
 
   // ── What stopped reporting ──
   "Device {} stopped reporting": "Уредот {} престана да праќа податоци",

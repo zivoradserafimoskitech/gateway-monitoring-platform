@@ -7,23 +7,16 @@ import { parseJson } from "../queries/json";
 import { isDuplicateKey } from "../queries/errors";
 import { deviceProfiles, meters, orgs } from "@db/schema";
 import type { DeviceProfile, Meter } from "@db/schema";
-import { type RegisterDef } from "@contracts/modbus";
 import { DEVICE_TYPES } from "@contracts/devices";
-import { changedReadings, modelName } from "@contracts/profiles";
+import { FormulaError, LONGEST_FORMULA } from "@contracts/formula";
+import { changedReadings, checkReads, LEVELS, modelName, partFor, ProfileError, type Reads } from "@contracts/profiles";
 import { fleetChanged } from "../ingest/fleet";
 import { assertOrgRead, assertOrgWrite, orgWhere } from "../lib/org-scope";
-import {
-  CANONICAL_COLUMNS,
-  parseProfileCsv,
-  validateImportRows,
-  rowsToProfileMaps,
-  profileMapsToCsv,
-  type ColumnMapping,
-  type ImportError,
-} from "../profile-import/csv";
-import { readDeviceRegisters, type LiveValue } from "../profile-import/preview";
+import { CANONICAL_COLUMNS, importErrors, isNeeded, parseProfileCsv, profileToCsv, rowsToProfileMaps, type ColumnMapping } from "../profile-import/csv";
+import { readDeviceRegisters } from "../profile-import/preview";
 import { computeReadFlags, nameplateAbsMax, needsSignTest } from "../profile-import/verify";
 import { findProfile, mayChange, nameTaken, placeOfNew, profileToChange, visibleProfiles } from "../profiles/access";
+import { definitionOf, originOf, readsOf } from "../profiles/library";
 import { ControlError, executeAndLog, UNVERIFIED_OVERRIDE_WARNING } from "../control/execute";
 import { controllableProblem, encodeSetpoint, setpointType, type ControllableMap } from "../control/encode";
 import { withDevicesAtRest } from "../control/stop";
@@ -55,7 +48,27 @@ const registerDefSchema = z.object({
       stride: z.number().int().min(1),
     })
     .optional(),
+  helper: z.boolean().optional(),
+  noAddress: z.boolean().optional(),
 });
+
+const derivedDefSchema = z.object({
+  key: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  unit: z.string().max(16),
+  formula: z.string().min(1).max(LONGEST_FORMULA),
+  min: z.number().optional(),
+  max: z.number().optional(),
+});
+
+const statesSchema = z.record(
+  z.string().min(1).max(64),
+  z.object({
+    bits: z.boolean().optional(),
+    texts: z.array(z.object({ code: z.number().int(), text: z.string().min(1).max(200), level: z.enum(LEVELS).optional() })).max(1000),
+    others: z.enum(LEVELS).optional(),
+  }),
+);
 
 export const profilesRouter = createRouter({
   list: authed.query(async ({ ctx }) => {
@@ -70,6 +83,8 @@ export const profilesRouter = createRouter({
     const devicesOf = new Map(used.map((u) => [u.model, u.devices]));
     return rows.map(({ profile: p, orgName }) => ({
       ...p,
+      ...readsOf(p),
+      controllable: parseJson<ControllableMap>(p.controllable),
       name: modelName(p.model),
       /** Not of the shared library. */
       own: p.orgId !== null,
@@ -79,39 +94,55 @@ export const profilesRouter = createRouter({
       devices: devicesOf.get(p.model) ?? 0,
       power: abilities({ controllable: p.controllable, verification: p.verificationStatus, override: p.allowUnverifiedControl }).power,
       needsSignTest: needsSignTest(p.deviceType, parseJson<ControllableMap>(p.controllable)),
+      library: fromLibrary(p),
     }));
   }),
 
-  // Control decides by some of the readings. When they are read in another way
-  // from now on, what was verified is no longer what is in use: the profile is
-  // a draft again, and its devices are brought to rest before that.
+  // How its devices are read: the registers, what is worked out from them, and
+  // what the numbers of states mean.
   updateMap: engineer
     .input(
       z.object({
         id: z.number(),
-        registerMap: z.array(registerDefSchema).min(1),
+        registerMap: z.array(registerDefSchema).min(1).max(1000),
+        derived: z.array(derivedDefSchema).max(200).optional(),
+        states: statesSchema.optional(),
         label: z.string().min(1).max(255).optional(),
         force: z.boolean().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const profile = await profileToChange(ctx.user, input.id);
-      const changed = changedReadings(parseJson<RegisterDef[]>(profile.registerMap) ?? [], input.registerMap);
-      const controls = Object.keys(parseJson<ControllableMap>(profile.controllable) ?? {}).length > 0;
-      const again = profile.verificationStatus !== "draft" && controls && changed.length > 0;
+      const is = readsOf(profile);
+      const reads = { registerMap: input.registerMap, derived: input.derived ?? is.derived, states: input.states ?? is.states };
+      assertReads(reads);
+      const { entails, changed } = readDifferently(profile, reads);
       ctx.audit.note = `${modelName(profile.model)}${changed.length > 0 ? `: ${changed.join(", ")} read differently` : ""}`;
       return changeProfile(
         profile,
         {
           registerMap: input.registerMap,
+          // NULL: nobody has said anything about it, so the library still may.
+          ...(input.derived ? { derived: input.derived } : {}),
+          ...(input.states ? { states: input.states } : {}),
           ...(input.label ? { label: input.label } : {}),
-          // Which way round it counts was found out with the old register.
-          ...(changed.includes("batteryPowerKw") ? { dischargePositive: null } : {}),
-          ...(again ? { verificationStatus: "draft" as const, verifiedBy: null, verifiedAt: null, allowUnverifiedControl: false } : {}),
+          ...entails,
         },
         { userId: ctx.user?.id ?? null, force: input.force },
       );
     }),
+
+  // The library says something else about these devices than this profile: it
+  // has been corrected since, or somebody has changed the profile.
+  takeFromLibrary: engineer.input(z.object({ id: z.number(), force: z.boolean().optional() })).mutation(async ({ input, ctx }) => {
+    const profile = await profileToChange(ctx.user, input.id);
+    const origin = originOf(profile);
+    if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "The library has nothing else for this profile" });
+    const definition = definitionOf(origin.profile);
+    const { entails, changed } = readDifferently(profile, readsOf(definition as DeviceProfile));
+    ctx.audit.note = `${modelName(profile.model)}: as in the library${changed.length > 0 ? `, ${changed.join(", ")} read differently` : ""}`;
+    return changeProfile(profile, { ...definition, ...entails }, { userId: ctx.user?.id ?? null, force: input.force });
+  }),
 
   // A copy is the same in everything, whether it is verified included: devices
   // that change over to it go on as before. An organisation gets its own one;
@@ -130,12 +161,13 @@ export const profilesRouter = createRouter({
         }
       }
       ctx.audit.note = `${modelName(source.model)} → ${input.name}, ${ids.length} device(s) changed over`;
-      const { id: _, createdAt: _c, updatedAt: _u, ...columns } = source;
+      const { id: _, createdAt: _c, updatedAt: _u, faultCodes: _f, ...columns } = source;
       const same = {
         ...columns,
         registerMap: parseJson(source.registerMap),
+        derived: parseJson(source.derived),
+        states: parseJson(source.states),
         controllable: parseJson(source.controllable),
-        faultCodes: parseJson(source.faultCodes),
         watchdog: parseJson(source.watchdog),
       };
       const place = placeOfNew(ctx.user, input.name);
@@ -219,39 +251,26 @@ export const profilesRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const parsed = parseProfileCsv(input.csv, sanitizeMapping(input.mapping));
-      const rowErrors = validateImportRows(parsed.rows);
-      const errorsByRow = new Map<number, string[]>();
-      const globalErrors: string[] = [];
-      for (const e of [...parsed.errors, ...rowErrors]) {
-        if (e.row === 0) globalErrors.push(e.message);
-        else {
-          const list = errorsByRow.get(e.row) ?? [];
-          list.push(e.message);
-          errorsByRow.set(e.row, list);
-        }
-      }
-
-      let live: Record<string, LiveValue> | undefined;
-      let liveError: string | undefined;
+      const wrong = importErrors(parsed);
+      let live: Awaited<ReturnType<typeof readDeviceRegisters>> | undefined;
       if (input.deviceId !== undefined) {
         const [meter] = await getDb().select().from(meters).where(eq(meters.id, input.deviceId)).limit(1);
         assertOrgRead(ctx.user, meter?.orgId, "Device");
-        const { registerMap } = rowsToProfileMaps(parsed.rows);
-        const res = await readDeviceRegisters(meter, registerMap);
-        live = res.values;
-        liveError = res.error;
+        const { registerMap, derived } = rowsToProfileMaps(parsed.rows, parsed.derived).reads;
+        live = await readDeviceRegisters(meter, registerMap, derived);
       }
-
+      const rows = [...parsed.rows, ...parsed.derived.map((d) => ({ ...d, description: d.label, writable: false }))];
+      const shown = new Set(rows.map((r) => r.row));
       return {
+        columns: CANONICAL_COLUMNS.map((name) => ({ name, needed: isNeeded(name) })),
         headers: parsed.headers,
         mapping: parsed.mapping,
-        rows: parsed.rows.map((r) => ({
-          ...r,
-          errors: errorsByRow.get(r.row) ?? [],
-          live: live?.[r.key],
-        })),
-        errors: globalErrors,
-        liveError,
+        rows: rows
+          .sort((a, b) => a.row - b.row)
+          .map((r) => ({ ...r, errors: wrong.filter((e) => e.row === r.row).map((e) => e.message), live: live?.values[r.key] })),
+        /** Of the whole file, and of lines that could not be read at all. */
+        errors: wrong.filter((e) => !shown.has(e.row)),
+        liveError: live?.error,
       };
     }),
 
@@ -276,23 +295,20 @@ export const profilesRouter = createRouter({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Name the vendor's document this register map comes from, with its revision" });
       }
       const parsed = parseProfileCsv(input.csv, sanitizeMapping(input.mapping));
-      const errors: ImportError[] = [...parsed.errors, ...validateImportRows(parsed.rows)];
-      if (errors.length > 0 || parsed.rows.length === 0) {
-        if (parsed.rows.length === 0 && errors.length === 0) {
-          errors.push({ row: 0, message: "no register rows parsed" });
-        }
-        // Reject the WHOLE import with the row-level error list (JSON in the
-        // message — the UI pre-validates via previewImport, this is the net).
+      const [first, ...more] = importErrors(parsed);
+      if (first) {
+        // The whole of it: a register map that is partly wrong is worse than
+        // none. The page has shown all of them before.
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: JSON.stringify({ message: "CSV import failed validation — nothing was imported", errors }),
+          message: `Nothing was imported, ${more.length + 1} mistake(s). Line ${first.row}: ${first.message}`,
         });
       }
       const db = getDb();
       const place = placeOfNew(ctx.user, input.model);
       const existing = await db.select().from(deviceProfiles).where(eq(deviceProfiles.model, place.model)).limit(1);
       if (existing[0]) throw nameTaken(input.model);
-      const { registerMap, controllable } = rowsToProfileMaps(parsed.rows);
+      const { reads, controllable } = rowsToProfileMaps(parsed.rows, parsed.derived);
       const inserted = await db
         .insert(deviceProfiles)
         .values({
@@ -303,7 +319,7 @@ export const profilesRouter = createRouter({
           protocol: "rtu",
           source: "vendor",
           sourceDocument,
-          registerMap,
+          ...reads,
           controllable: Object.keys(controllable).length > 0 ? controllable : null,
           // Always draft — control stays blocked until the bench-verification
           // workflow (Task 3) promotes the profile.
@@ -321,7 +337,7 @@ export const profilesRouter = createRouter({
     const profile = await findProfile(ctx.user, input.id);
     return {
       filename: `${modelName(profile.model)}.csv`,
-      csv: profileMapsToCsv(parseJson<RegisterDef[]>(profile.registerMap) ?? [], parseJson<ControllableMap>(profile.controllable)),
+      csv: profileToCsv(readsOf(profile), parseJson<ControllableMap>(profile.controllable)),
     };
   }),
 
@@ -334,7 +350,7 @@ export const profilesRouter = createRouter({
   // and verifies a copy of its own.
 
   // Step 1 — read verification: poll EVERY key in the register map via the
-  // T2 live-read path and flag declared min/max violations plus scaling-error
+  // T2 live-read path, work out what follows from them, and flag declared min/max violations plus scaling-error
   // heuristics (SoC > 100 %, voltage > 1000 V, power beyond the nameplate).
   verifyRead: engineer
     .input(z.object({ profileId: z.number(), deviceId: z.number() }))
@@ -342,11 +358,11 @@ export const profilesRouter = createRouter({
       const profile = await findProfile(ctx.user, input.profileId);
       const meter = await loadMeterForVerify(ctx.user, input.deviceId);
       assertModelMatch(profile, meter);
-      const registerMap = parseJson<RegisterDef[]>(profile.registerMap) ?? [];
+      const { registerMap, derived } = readsOf(profile);
       const controllable = parseJson<ControllableMap>(profile.controllable);
       const nameplate = nameplateAbsMax(controllable);
-      const res = await readDeviceRegisters(meter, registerMap);
-      const rows = registerMap.map((def) => {
+      const res = await readDeviceRegisters(meter, registerMap, derived);
+      const rows = [...registerMap, ...derived].map((def) => {
         const live = res.values[def.key];
         const flags = computeReadFlags(
           { key: def.key, unit: def.unit, min: def.min, max: def.max, value: live?.value },
@@ -410,6 +426,9 @@ export const profilesRouter = createRouter({
       const controllable = parseJson<ControllableMap>(profile.controllable) ?? {};
       const channel = powerChannel(controllable);
       const reads = await batteryPowerByDevice(profile, meter);
+      if (reads === null && !input.commanded) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "The profile does not read the power of this battery: there is no direction to find out" });
+      }
       if (reads !== null && Math.abs(reads) < Math.max(0.05, 0.005 * (channel?.maxKw ?? 0))) {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -548,6 +567,39 @@ function sanitizeMapping(mapping: Record<string, string> | undefined): ColumnMap
   return out as ColumnMapping;
 }
 
+/** What the library has for this profile that is not as it is here. */
+function fromLibrary(p: DeviceProfile): { label: string; outdated: boolean } | null {
+  const origin = originOf(p);
+  return origin && { label: origin.profile.label, outdated: origin.outdated };
+}
+
+function assertReads(reads: Reads): void {
+  try {
+    checkReads(reads);
+  } catch (err) {
+    if (err instanceof ProfileError || err instanceof FormulaError) throw new TRPCError({ code: "BAD_REQUEST", message: err.message });
+    throw err;
+  }
+}
+
+/**
+ * Control decides by some of the readings. When they are read in another way
+ * from now on, what was verified is no longer what is in use: the profile is a
+ * draft again, and which way round the battery counts has to be found out anew.
+ */
+function readDifferently(profile: DeviceProfile, reads: Reads): { changed: string[]; entails: ProfilePatch } {
+  const changed = changedReadings(readsOf(profile), reads);
+  const controls = Object.keys(parseJson<ControllableMap>(profile.controllable) ?? {}).length > 0;
+  const again = profile.verificationStatus !== "draft" && controls && changed.length > 0;
+  return {
+    changed,
+    entails: {
+      ...(changed.includes("batteryPowerKw") ? { dischargePositive: null } : {}),
+      ...(again ? { verificationStatus: "draft", verifiedBy: null, verifiedAt: null, allowUnverifiedControl: false } : {}),
+    },
+  };
+}
+
 // ─── Wave 5 / T3 helpers ────────────────────────────────────────────────────
 
 type ProfilePatch = Partial<typeof deviceProfiles.$inferInsert>;
@@ -606,12 +658,12 @@ async function writeAll(meter: Meter, writes: RegisterWrite[], userId: number | 
   return { ok, detail: details.join("; ") };
 }
 
-/** The battery's power as the device itself signs it; null when it does not
- *  report one, and there is nothing to be turned round. */
+/** The battery's power as the device itself signs it, or as the formula of its
+ *  profile has it; null when there is neither, and nothing to be turned round. */
 async function batteryPowerByDevice(profile: DeviceProfile, meter: Meter): Promise<number | null> {
-  const def = (parseJson<RegisterDef[]>(profile.registerMap) ?? []).find((d) => d.key === "batteryPowerKw");
-  if (!def) return null;
-  const live = await readDeviceRegisters(meter, [def]);
+  const { registerMap, derived } = partFor("batteryPowerKw", readsOf(profile));
+  if (registerMap.length === 0) return null;
+  const live = await readDeviceRegisters(meter, registerMap, derived);
   const value = live.values.batteryPowerKw?.value;
   if (value !== undefined) return value;
   // Behind a G30 nothing can be asked; its last report is in the platform's sign.

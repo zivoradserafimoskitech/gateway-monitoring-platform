@@ -1,6 +1,7 @@
 // Minimal Modbus RTU codec for the C30 transparent channel.
 // Frames travel as raw binary inside MQTT payloads (d2g/{uid} up, g2d/{uid} down).
 import { shiftedAddress, type RegisterDef, type RegisterType } from "@contracts/modbus";
+import { modelName } from "@contracts/profiles";
 import type { Decoded } from "./telemetry/types";
 
 export function crc16(buf: Buffer): number {
@@ -82,16 +83,6 @@ function wordsOf(type: RegisterDef["type"]): number {
   return type === "float32" || type === "u32" || type === "i32" ? 2 : 1;
 }
 
-// Span of registers needed to cover a map, capped to Modbus' 125-register limit.
-export function registerSpan(map: RegisterDef[]): { start: number; quantity: number } | null {
-  if (map.length === 0) return null;
-  const start = Math.min(...map.map((r) => r.address));
-  const end = Math.max(...map.map((r) => r.address + wordsOf(r.type)));
-  const quantity = end - start;
-  if (quantity > 125) return null;
-  return { start, quantity };
-}
-
 export interface DeviceAddress {
   host: string | null;
   unitId: number | null;
@@ -102,13 +93,16 @@ export interface DeviceAddress {
  *  one has only a slot number in modbus_address. */
 export const busAddress = (d: DeviceAddress): number => (d.host ? (d.unitId ?? d.modbusAddress) : d.modbusAddress);
 
-/** The register map of a device, at the addresses where its unit has them
+/** What can be read from a device, at the addresses where its unit has it
  *  (RegisterDef.addressStride). */
 export function mapForUnit(map: RegisterDef[], meter: DeviceAddress): RegisterDef[] {
-  if (!map.some((d) => d.addressStride)) return map;
+  const readable = map.filter((d) => !d.noAddress);
+  if (!readable.some((d) => d.addressStride)) return readable;
   const unitId = busAddress(meter);
-  return map.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }));
+  return readable.map((d) => ({ ...d, address: shiftedAddress(d, unitId) }));
 }
+
+export const nothingToRead = (model: string): string => `The profile "${modelName(model)}" says of no register where it is`;
 
 // ─── Read-block planning (shared by the TCP poller and the C30 path) ────────
 // Moved out of api/poller/service.ts (Wave 4 / C30 T2): the C30 transparent
@@ -162,7 +156,7 @@ function swapWords(buf: Buffer, offset: number, size: number): Buffer {
 /** What a register holds when the device has no value for it: the convention of
  *  SunSpec, which most makers follow. An SMA inverter at night would deliver
  *  two million kW otherwise. */
-const NO_VALUE: Record<RegisterType, number> = { u16: 0xffff, i16: -0x8000, u32: 0xffffffff, i32: -0x80000000, float32: NaN };
+export const NO_VALUE: Record<RegisterType, number> = { u16: 0xffff, i16: -0x8000, u32: 0xffffffff, i32: -0x80000000, float32: NaN };
 
 /**
  * Decode the RAW (unscaled) value of one register def out of a read-block

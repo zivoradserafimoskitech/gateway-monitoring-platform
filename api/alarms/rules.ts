@@ -10,7 +10,7 @@
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { ruleAlarmText } from "@contracts/alarm-texts";
 import { METRIC_NAMES, metricUnit } from "@contracts/metric-names";
-import type { RegisterDef } from "@contracts/modbus";
+import type { Quantity } from "@contracts/profiles";
 import { alarmBreachState, alarmRules, alarms } from "@db/schema";
 import type { AlarmRule, Meter } from "@db/schema";
 import { Kept } from "../lib/kept";
@@ -53,10 +53,10 @@ export class RuleWatch {
    *  one of the next is judged. */
   private judging = new Set<string>();
 
-  /** Judge the new values of a device. `registers`: its profile, for the names
-   *  of quantities the platform does not know itself. Throws when a rule could
+  /** Judge the new values of a device. `quantities`: of its profile, for the
+   *  names of those the platform does not know itself. Throws when a rule could
    *  not be judged; the others have been. */
-  async check(meter: Meter, values: Record<string, number>, registers: RegisterDef[] = []): Promise<void> {
+  async check(meter: Meter, values: Record<string, number>, quantities: Quantity[] = []): Promise<void> {
     const { everybody, ofOrg, ofMeter } = await this.rules.get();
     const own = meter.orgId === null ? [] : (ofOrg.get(meter.orgId) ?? []);
     const failed: unknown[] = [];
@@ -68,7 +68,7 @@ export class RuleWatch {
       if (value === undefined || !Number.isFinite(value) || this.judging.has(key)) continue;
       this.judging.add(key);
       try {
-        await this.judge(rule, meter, value, registers);
+        await this.judge(rule, meter, value, quantities);
       } catch (err) {
         failed.push(err);
       } finally {
@@ -131,7 +131,7 @@ export class RuleWatch {
     this.put(await this.breaches.get(), key, is);
   }
 
-  private async judge(rule: AlarmRule, meter: Meter, value: number, registers: RegisterDef[]): Promise<void> {
+  private async judge(rule: AlarmRule, meter: Meter, value: number, quantities: Quantity[]): Promise<void> {
     const key = keyOf(rule.id, meter.id);
     const now = Date.now();
     const known = (await this.breaches.get()).get(key);
@@ -148,7 +148,7 @@ export class RuleWatch {
       return;
     }
     const is = known ?? (await this.begin(rule.id, meter.id, now));
-    if (alarmTransition(is, true, now, rule.durationSec * 1000).action === "raise") await this.raise(rule, meter, value, registers, is, now);
+    if (alarmTransition(is, true, now, rule.durationSec * 1000).action === "raise") await this.raise(rule, meter, value, quantities, is, now);
   }
 
   /** A breach that is new here. Another replica may have seen it before. */
@@ -174,19 +174,19 @@ export class RuleWatch {
     return is;
   }
 
-  private async raise(rule: AlarmRule, meter: Meter, value: number, registers: RegisterDef[], is: BreachRecord, now: number): Promise<void> {
+  private async raise(rule: AlarmRule, meter: Meter, value: number, quantities: Quantity[], is: BreachRecord, now: number): Promise<void> {
     // Not during planned work. It is still remembered, and raised afterwards if
     // it goes on.
     if (await maintenanceAt(await placeOf(meter), now)) return;
-    const register = registers.find((r) => r.key === rule.metric);
+    const described = quantities.find((q) => q.key === rule.metric);
     const message = ruleAlarmText(
       {
         rule: rule.name,
         operator: rule.operator,
         threshold: rule.threshold,
         durationSec: rule.durationSec,
-        metric: METRIC_NAMES[rule.metric] ?? register?.label ?? rule.metric,
-        unit: metricUnit(rule.metric) || (register?.unit ?? ""),
+        metric: METRIC_NAMES[rule.metric] ?? described?.label ?? rule.metric,
+        unit: metricUnit(rule.metric) || (described?.unit ?? ""),
       },
       value,
     ).slice(0, 500);

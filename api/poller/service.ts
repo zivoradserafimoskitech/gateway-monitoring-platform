@@ -15,7 +15,7 @@ import { judge, keep } from "../ingest/take-in";
 import { guarded } from "../lib/error-reporting";
 import { leaseHeld, otherReplicasAlive } from "../lib/leader";
 import { closeModbusConnections, withModbus } from "../lib/modbus-tcp";
-import { buildBlocks, busAddress, decodeRegisters, mapForUnit } from "../modbus";
+import { buildBlocks, busAddress, decodeRegisters, mapForUnit, nothingToRead } from "../modbus";
 import type { Decoded } from "../telemetry/types";
 import { isModbusException, nextBackoffMs } from "./backoff";
 
@@ -55,9 +55,9 @@ let keepConnections = true;
 
 async function pollDevice(task: Task): Promise<void> {
   const dev = task.device;
-  const registers = (await profileOf(dev.model))?.registers ?? [];
-  if (registers.length === 0) throw new Error(`no register map for model '${dev.model}'`);
-  const blocks = buildBlocks(mapForUnit(registers, dev));
+  const profile = await profileOf(dev.model);
+  const blocks = buildBlocks(mapForUnit(profile?.registers ?? [], dev));
+  if (blocks.length === 0) throw new Error(nothingToRead(dev.model));
 
   const { at, decoded, refused } = await withModbus(
     { host: dev.host!, port: dev.port ?? DEFAULT_PORT, unitId: busAddress(dev) },
@@ -85,9 +85,10 @@ async function pollDevice(task: Task): Promise<void> {
     },
     { keepOpen: keepConnections },
   );
-  if (blocks.length > 0 && refused.length === blocks.length) throw new Error(refused.join("; "));
+  if (refused.length === blocks.length) throw new Error(refused.join("; "));
   // The next poll does not wait for the rules: they need the database.
-  if (keep(dev, decoded, at)) void judge(dev, decoded.values);
+  const values = keep(dev, profile, decoded, at);
+  if (values) void judge(dev, profile, values);
   task.stats.polls++;
   task.stats.lastOkAt = new Date();
   task.stats.lastError = refused.length > 0 ? refused.join("; ") : null;

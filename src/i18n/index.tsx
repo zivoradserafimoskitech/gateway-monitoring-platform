@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { en, type Dictionary } from "./en";
 import { mk } from "./mk";
 
@@ -27,14 +27,18 @@ function preferred(): Lang {
 
 const Ctx = createContext<I18nCtx>({ lang: "en", setLang: () => {}, t: en });
 
+/** For screen readers and hyphenation, and for fmt(), fmtTime() and
+ *  inLanguageOfPage(): before anything is drawn in it, as an effect would come
+ *  after that, and leave numbers and messages in the language before. */
+function speak(lang: Lang): Lang {
+  document.documentElement.lang = lang;
+  return lang;
+}
+
 export function LanguageProvider({ children }: { children: ReactNode }) {
-  const [lang, setLangState] = useState<Lang>(preferred);
-  // For screen readers and hyphenation, and for fmt() and fmtTime().
-  useLayoutEffect(() => {
-    document.documentElement.lang = lang;
-  }, [lang]);
+  const [lang, setLangState] = useState(() => speak(preferred()));
   const setLang = (l: Lang) => {
-    setLangState(l);
+    setLangState(speak(l));
     try {
       localStorage.setItem(KEY, l);
     } catch {

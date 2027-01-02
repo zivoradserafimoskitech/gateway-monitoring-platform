@@ -1,4 +1,5 @@
-// Some fields and one button that does it; Enter does the same.
+// Some fields and one button that does it; Enter does the same. Without the
+// button it only shows them.
 import type { ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { useI18n } from "@/i18n";
@@ -19,13 +20,13 @@ export function FormDialog({
   title: string;
   hint?: ReactNode;
   children?: ReactNode;
-  action: string;
+  action?: string;
   destructive?: boolean;
   /** Everything that is needed has been filled in. */
   ready?: boolean;
-  pending: boolean;
+  pending?: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm?: () => void;
 }) {
   const { t } = useI18n();
   return (
@@ -35,7 +36,7 @@ export function FormDialog({
           className="min-w-0 space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (ready && !pending) onConfirm();
+            if (action && ready && !pending) onConfirm?.();
           }}
         >
           <DialogHeader>
@@ -45,12 +46,14 @@ export function FormDialog({
           {children}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
-              {t.common.cancel}
+              {action ? t.common.cancel : t.common.close}
             </Button>
-            <Button type="submit" variant={destructive ? "destructive" : "default"} disabled={!ready || pending}>
-              {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              {action}
-            </Button>
+            {action ? (
+              <Button type="submit" variant={destructive ? "destructive" : "default"} disabled={!ready || pending}>
+                {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                {action}
+              </Button>
+            ) : null}
           </DialogFooter>
         </form>
       </DialogContent>

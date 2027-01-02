@@ -3,6 +3,10 @@
 import { EXTENDED_METRIC_UNITS } from "./devices";
 import { METRIC_UNITS } from "./modbus";
 
+/** What a quantity may be called in a profile: also a column, a JSON key and a
+ *  name in formulas. */
+export const METRIC_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
 export const METRIC_NAMES: Record<string, string> = {
   voltageL1: "Voltage L1",
   voltageL2: "Voltage L2",
@@ -31,8 +35,8 @@ export const METRIC_NAMES: Record<string, string> = {
   energyTotalKwh: "Energy in total",
   heatsinkTempC: "Heat sink temperature",
   internalTempC: "Internal temperature",
-  statusCode: "Status code",
-  faultCode: "Fault code",
+  statusCode: "State",
+  faultCode: "Fault",
   socPercent: "State of charge",
   sohPercent: "State of health",
   batteryVoltageV: "Battery voltage",
@@ -47,7 +51,7 @@ export const METRIC_NAMES: Record<string, string> = {
   cellTempMaxC: "Hottest cell",
   cellTempMinC: "Coldest cell",
   cyclesCount: "Charging cycles",
-  bmsStatusCode: "Battery status code",
+  bmsStatusCode: "Battery state",
   irradianceWm2: "Irradiance",
   ambientTempC: "Ambient temperature",
   moduleTempC: "Module temperature",

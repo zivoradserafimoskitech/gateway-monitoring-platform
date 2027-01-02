@@ -10,7 +10,7 @@ import type { Meter } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { hasLease } from "../lib/leader";
 import { guarded } from "../lib/error-reporting";
-import { buildBlocks, busAddress, mapForUnit } from "../modbus";
+import { buildBlocks, busAddress, mapForUnit, nothingToRead } from "../modbus";
 import { nextBackoffMs } from "../poller/backoff";
 import { fleet, profileOf } from "../ingest/fleet";
 import { storeC30Sample } from "./c30-frames";
@@ -19,6 +19,8 @@ import { busyGateways, endedBatches, enqueue, forgetOldRequests, pump, type NewR
 const TICK_MS = 2_000;
 const LEASE_MS = 20_000;
 const CLEANUP_MS = 60_000;
+/** A device whose profile does not say where anything is: so rarely is it said. */
+const NOTHING_TO_READ_MS = 5 * 60_000;
 
 interface PollState {
   nextAt: number;
@@ -31,11 +33,11 @@ let polledSince: number | null = null;
 /** Since when this replica asks the devices; null = another one does. */
 export const busPolledSince = (): number | null => polledSince;
 
-/** One request per block of the device's register map. */
+/** One request per block of the device's register map; none when its profile
+ *  does not say where anything is. */
 export async function readRequests(meter: Meter, kind: RequestKind): Promise<NewRequest[]> {
-  const profile = await profileOf(meter.model);
-  if (!profile) throw new Error(`No register map for model ${meter.model}`);
-  return buildBlocks(mapForUnit(profile.registers, meter)).map((b) => ({
+  const registers = (await profileOf(meter.model))?.registers ?? [];
+  return buildBlocks(mapForUnit(registers, meter)).map((b) => ({
     gatewayId: meter.gatewayId,
     meterId: meter.id,
     kind,
@@ -82,7 +84,11 @@ async function pollDue(now: number): Promise<void> {
     state.nextAt = now + Math.max(intervalMs(m), state.backoffMs);
     try {
       const requests = await readRequests(m, "poll");
-      if (requests.length > 0) await enqueue(requests, { batch: true });
+      if (requests.length === 0) {
+        state.nextAt = now + NOTHING_TO_READ_MS;
+        throw new Error(nothingToRead(m.model));
+      }
+      await enqueue(requests, { batch: true });
     } catch (err) {
       console.error(`[c30] ${m.name} was not polled:`, err instanceof Error ? err.message : err);
     }

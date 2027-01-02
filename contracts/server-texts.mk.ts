@@ -149,7 +149,7 @@ export const messages: Record<string, string> = {
   "A device of another organization is at this address": "На оваа адреса има уред на друга организација",
   "Only devices behind a C30 can be read on demand: a G30 sends at the interval set in it":
     "На барање се читаат само уреди зад C30: G30 испраќа во интервалот што е поставен во него",
-  "The profile \"{}\" has nothing to read": "Профилот „{}“ нема што да се прочита",
+  "The profile \"{}\" says of no register where it is": "Профилот „{}“ за ниеден регистар не кажува каде е",
   "The device could not be read: {}": "Уредот не можеше да се прочита: {}",
   "The device did not answer": "Уредот не одговори",
 
@@ -192,8 +192,6 @@ export const messages: Record<string, string> = {
   "no answer from the device": "нема одговор од уредот",
   "Timed out": "Нема одговор",
   "MQTT broker is not connected — cannot send {}": "Нема врска со MQTT брокерот — не може да се испрати {}",
-  "no register map for model '{}'": "нема мапа на регистри за моделот „{}“",
-  "The profile has no register that can be read": "Профилот нема регистар што може да се прочита",
   "The device answers, but not with values that this profile expects": "Уредот одговара, но не со вредности какви што очекува овој профил",
   "The device closed the connection": "Уредот ја затвори врската",
 
@@ -216,6 +214,68 @@ export const messages: Record<string, string> = {
     "Батеријата се полни кога ѝ е наредено да се празни, а поставката не може само да се сврти ({}). Поправи ја мапата на регистри.",
   "Sign convention not recorded — the power of this battery can be set, so bench verification requires step 2 (does it discharge when told to, and what does batteryPowerKw read then?).":
     "Предзнакот не е запишан — моќноста на оваа батерија може да се задава, па проверката го бара чекор 2 (дали се празни кога ѝ е наредено и што тогаш покажува batteryPowerKw?).",
+
+  "The profile does not read the power of this battery: there is no direction to find out": "Профилот не ја чита моќноста на оваа батерија: нема насока што треба да се утврди",
+  "The library has nothing else for this profile": "Библиотеката нема ништо друго за овој профил",
+
+  // ── What is read, and what follows from it ──
+  "\"{}\": {}": "„{}“: {}",
+  "\"{}\" cannot be the key of a quantity: a letter first, then only letters, digits and _":
+    "„{}“ не може да биде клуч на величина: прво латинична буква, па само латинични букви, бројки и _",
+  "\"{}\" is there twice": "„{}“ се појавува двапати",
+  "\"{}\": the lowest possible value is above the highest": "„{}“: најмалата можна вредност е над најголемата",
+  "\"{}\": the formula needs \"{}\", which is neither a register nor worked out before it":
+    "„{}“: на формулата ѝ треба „{}“, а тоа не е ниту регистар ниту пресметано пред неа",
+  "\"{}\" is always in {}: convert in the formula": "„{}“ секогаш е во {}: претвори во формулата",
+  "no unit": "ниедна единица",
+  "States are described for \"{}\", which the profile does not have": "Опишани се состојби за „{}“, а профилот ја нема таа величина",
+  "The key of a state has at most {} characters": "Клучот на состојба има најмногу {} знаци",
+  "\"{}\": bits are counted from 0 to 31": "„{}“: битовите се бројат од 0 до 31",
+  "\"{}\": states are whole numbers": "„{}“: состојбите се цели броеви",
+  "\"{}\": {} is there twice": "„{}“: {} се појавува двапати",
+  "\"{}\": {} has no text": "„{}“: {} нема текст",
+  "Line {} does not begin with a number: {}": "Редот {} не почнува со број: {}",
+  "\"{}\" does not belong in a formula": "„{}“ не спаѓа во формула",
+  "A formula has at most {} characters": "Формулата има најмногу {} знаци",
+  "The formula is empty": "Формулата е празна",
+  "Something is missing at the end of the formula": "На крајот од формулата недостасува нешто",
+  "In a formula decimals are written with a point": "Во формула децималите се пишуваат со точка",
+  "\"{}\" is not expected there in the formula": "„{}“ не се очекува на тоа место во формулата",
+  "There is no function \"{}\" for formulas, only {}": "Нема функција „{}“ за формули, има само {}",
+  "\"{}\" needs {} value(s) in its brackets": "Вредности во заградите на „{}“: треба да се {}",
+  "A bracket is not closed in the formula": "Во формулата има незатворена заграда",
+  "its address is not known": "адресата не е позната",
+  "the device says that it has no value": "уредот кажува дека нема вредност",
+  "register not in response": "регистарот го нема во одговорот",
+  "the formula has no result with these values": "со овие вредности формулата нема резултат",
+  "it needs {}, which could not be read": "потребно е {}, а тоа не може да се прочита",
+
+  // ── Register maps from a file ──
+  "Nothing was imported, {} mistake(s). Line {}: {}": "Ништо не е увезено. Грешки: {}. Ред {}: {}",
+  "The file has no rows with registers": "Во датотеката нема редови со регистри",
+  "Which column is \"{}\"? It has to be chosen": "Која колона е „{}“? Мора да се избере",
+  "\"{}\" is not a number": "„{}“ не е број",
+  "\"{}\" is on line {} already": "„{}“ веќе е во ред {}",
+  "\"{}\" is not the address of a register (0 to 65535)": "„{}“ не е адреса на регистар (од 0 до 65535)",
+  "\"{}\" is not a function code: 3 or 4 to read, 6 or 16 to write": "„{}“ не е код на функција: 3 или 4 за читање, 6 или 16 за запис",
+  "The type \"{}\" is not known: float32, u32, i32, u16 or i16": "Типот „{}“ не е познат: float32, u32, i32, u16 или i16",
+  "\"{}\" is not a scale: a number other than 0 by which the register is multiplied":
+    "„{}“ не е скала: треба број различен од 0 со кој се множи регистарот",
+  "\"{}\" does not say whether it can be written: true or false": "„{}“ не кажува дали смее да се запишува: true или false",
+  "The word order \"{}\" is not supported: ABCD, or CDAB for the low word first":
+    "Редоследот „{}“ не е поддржан: ABCD, или CDAB ако пониската половина е прва",
+  "The step between units and the first unit are whole numbers from 1 up": "Чекорот меѓу единиците и првата единица се цели броеви од 1 нагоре",
+  "Either an address or a formula, not both": "Или адреса или формула, не двете",
+  "Without an address it cannot be written": "Без адреса не може да се запишува",
+  "Registers that are read with function 4 cannot be written": "Во регистри што се читаат со функција 4 не може да се запишува",
+  "A register with an offset cannot be written": "Во регистар со поместување не може да се запишува",
+  "A register whose address depends on the unit cannot be written": "Во регистар чија адреса зависи од единицата не може да се запишува",
+  "What can be written needs both limits, min and max: those on the nameplate of the device, not those of the register":
+    "За запис се потребни двете граници, min и max: оние од натписната плочка на уредот, не оние на регистарот",
+  "Function {} is for writing, but the row is not marked as writable": "Функцијата {} е за запис, а редот не е означен за запишување",
+  "The lowest possible value is not below the highest": "Најмалата можна вредност не е под најголемата",
+  "The value goes beyond the last register, 65535": "Вредноста го преминува последниот регистар, 65535",
+  "Its registers overlap with those of \"{}\" on line {}": "Регистрите се преклопуваат со оние на „{}“ од ред {}",
 
   // ── Energy management ──
   "The devices and the site of a setting must belong to the same organization": "Уредите и локацијата на една поставка мора да се од иста организација",

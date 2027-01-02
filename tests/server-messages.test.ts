@@ -7,7 +7,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { GRID_RULES } from "../api/setup/seed";
-import { deviceOfflineText, gatewayOfflineText, gridAlarmText, ruleAlarmText, setpointAlarmText } from "../contracts/alarm-texts";
+import { deviceFaultText, deviceOfflineText, gatewayOfflineText, gridAlarmText, ruleAlarmText, setpointAlarmText } from "../contracts/alarm-texts";
 import { alarmTexts } from "../contracts/alarm-texts.mk";
 import { METRIC_NAMES, metricName } from "../contracts/metric-names";
 import { messages, things } from "../contracts/server-texts.mk";
@@ -22,7 +22,7 @@ const sources = ["api", "contracts"].flatMap((dir) =>
 
 /** Thrown for a person to read. OidcError is for the log: the sign-in screen
  *  only says that it did not work. */
-const FOR_PEOPLE = new Set(["TRPCError", "ControlError", "NoLinkError", "BlockedEgressError", "DeviceHostError"]);
+const FOR_PEOPLE = new Set(["TRPCError", "ControlError", "NoLinkError", "BlockedEgressError", "DeviceHostError", "FormulaError", "ProfileError"]);
 
 const named = new Map(sources.flatMap((s) => [...s.text.matchAll(/^(?:export )?const ([A-Z_]+) = "((?:[^"\\]|\\.)*)";/gm)]).map((m) => [m[1], m[2]]));
 
@@ -43,8 +43,9 @@ function texts(n: ts.Expression): string[] {
 /** const bad = (message: string) => new TRPCError({ …, message }); */
 const HELPER = new RegExp(`const (\\w+) = \\(message: string\\) => new (?:${[...FOR_PEOPLE].join("|")})\\(`, "g");
 
-/** Said in the language of the reader wherever it is used: sentence("…", …). */
-const PHRASES = new Set(["sentence", "line"]);
+/** Said in the language of the reader wherever it is used: sentence("…", …).
+ *  And what is wrong with a row, or with a value, which is returned. */
+const PHRASES = new Set(["sentence", "line", "wrong", "fail"]);
 
 function thrown(): Array<{ at: string; text: string }> {
   const found: Array<{ at: string; text: string }> = [];
@@ -92,6 +93,8 @@ const alarmsSay: Record<string, string> = {
     "BESS не ја прифаќа зададената вредност од -20 kW (од распоредот): нема одговор од уредот",
   [gridAlarmText("import", 12.34, 100, 7200)]: "Приклучокот зема 12,3 kW повеќе од границата од 100 kW, веќе 2 ч",
   [gridAlarmText("export", 5, 30.5, 90)]: "Приклучокот предава 5 kW повеќе од границата од 30,5 kW, веќе 90 с",
+  [deviceFaultText("Insulation resistance too low", 2062, false)]: "Уредот јавува: Премал отпор на изолацијата (код 2062)",
+  [deviceFaultText("Door open", 23, true)]: "Уредот јавува: Отворена врата (бит 23)",
   [deviceOfflineText("Инвертер 1")]: "Уредот Инвертер 1 престана да праќа податоци",
   [gatewayOfflineText("Хала", "8671", 0)]: "Гејтвејот Хала (8671) престана да праќа податоци",
   [gatewayOfflineText("Хала", "8671", 1)]: "Гејтвејот Хала (8671) престана да праќа податоци, а со него и неговиот уред",

@@ -86,8 +86,13 @@ async function main() {
   if (dryRun || flag("no-seed")) return;
 
   const db = getDb();
-  const p = await seedProfiles(db);
-  log(`device profiles: ${p.inserted} added, ${p.untouched} already present`);
+  const profiles = await seedProfiles(db);
+  if (profiles.added.length > 0) log(`device profiles added: ${profiles.added.length}`);
+  if (profiles.updated.length > 0) log(`device profiles brought up to date with the library: ${profiles.updated.join(", ")}`);
+  if (profiles.toLookAt.length > 0) {
+    log(`WARNING: the library has corrected the registers of ${profiles.toLookAt.join(", ")}.`);
+    log("Devices may be commanded with these profiles, so they were left as they are. Look at them in Settings, Device profiles.");
+  }
 
   const admin = await seedAdmin(db, {
     email: process.env.ADMIN_EMAIL || "admin@enertrek.local",

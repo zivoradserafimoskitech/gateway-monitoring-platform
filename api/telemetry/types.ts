@@ -8,6 +8,7 @@
 //
 // A store keeps rows and hands them out. What they mean (energy, averages, days)
 // is worked out in one place for both, see measured.ts.
+import { METRIC_KEY_RE } from "@contracts/metric-names";
 import type { Sample, Spread, Summary } from "./summary";
 
 /** Why there is no value of a metric although the device answered: it says
@@ -69,7 +70,7 @@ export interface Average {
 
 // Metric names become part of a query, where they cannot be parameters. This is
 // what keeps anything else out; whoever takes names from outside checks as well.
-export const METRIC_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+export { METRIC_KEY_RE };
 
 /** Metrics that have a column of their own beside the map of all. */
 export const COLUMN_BACKED_METRICS: Readonly<Record<string, string>> = {

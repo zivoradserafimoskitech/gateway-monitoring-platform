@@ -2,7 +2,7 @@
 import type { Problem } from "@contracts/uplink";
 import type { Gateway, Meter } from "@db/schema";
 import { clockOf, noteProblem } from "../ingest/condition";
-import { fleet } from "../ingest/fleet";
+import { fleet, type Profile } from "../ingest/fleet";
 import { decodeJson, readingsIn } from "../ingest/json";
 import { markGatewaySeen } from "../ingest/liveness";
 import { deviceFor, gatewayFor } from "../ingest/provision";
@@ -51,22 +51,24 @@ export async function handleJsonMessage(gateway: Gateway, text: string, arrived 
 
   // First everything is kept, then it is looked at: one device that cannot be
   // dealt with, or a database that hangs, does not keep out the others.
-  const now: Array<[Meter, Decoded["values"]]> = [];
+  const now: Array<[Meter, Profile | undefined, Decoded["values"]]> = [];
   const failed: unknown[] = [];
   let used = 0;
   for (const r of readings) {
     try {
       const device = await deviceFor(gateway, r.address, r.model);
       if (!device) return undefined; // the gateway has been deleted
-      const decoded = decodeJson(r, (await fleet()).profiles.get(device.model));
+      const profile = (await fleet()).profiles.get(device.model);
+      const decoded = decodeJson(r, profile);
       if (Object.keys(decoded.values).length + Object.keys(decoded.rejected).length === 0) continue;
       used++;
-      if (keep(device, decoded, when(r.at), r.data)) now.push([device, decoded.values]);
+      const values = keep(device, profile, decoded, when(r.at), r.data);
+      if (values) now.push([device, profile, values]);
     } catch (err) {
       failed.push(err);
     }
   }
-  for (const [device, values] of now) await judge(device, values);
+  for (const [device, profile, values] of now) await judge(device, profile, values);
   if (failed.length > 0) throw failed[0];
   return used === 0 ? { reason: "empty" } : undefined;
 }

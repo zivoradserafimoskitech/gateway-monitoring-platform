@@ -32,6 +32,12 @@ export interface RegisterDef {
   // a rejection spike instead of silently wrong stored telemetry.
   min?: number; // reject decoded values below this
   max?: number; // reject decoded values above this
+  // Read only because a formula of the profile needs it (contracts/profiles.ts):
+  // the scale of another register, a number of several parts. Not kept.
+  helper?: boolean;
+  // Where it is, nobody has found out yet, or it only comes in JSON messages:
+  // it is not read from the device.
+  noAddress?: boolean;
   // Optional per-unit address shift for multi-object devices behind one TCP
   // endpoint (e.g. ESMU/BAMS ESBCM strings: string N lives at unit N+1, block
   // base = map address + (unitId − firstUnit) × stride). The poller and the
