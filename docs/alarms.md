@@ -9,6 +9,7 @@ What raises an alarm, who is told about it, and when it is over. The code is in
 |---|---|---|
 | **A rule** (`rules.ts`) | a measurement has been above or below the limit for the time the rule gives (0 = at once) | it is back within the limit |
 | **A rule "does not change"** | the device goes on reporting, and the value has stood still for that long | it moves |
+| **A fault that a device reports itself** (`faults.ts`) | its state, or a flag of it, is one that its profile marks as a fault | it reports another one |
 | **A device or gateway that went silent** (`offline.ts`) | nothing for two and a half reporting intervals, two minutes at least | it reports again |
 | **Control** (`system.ts`) | a battery or inverter does not take what the energy management sets; the grid connection stays over its limit | it does |
 | **The platform itself** | no replica receives anything from the broker; none of the directly connected devices answers; background work did not start | it works again |
@@ -16,6 +17,11 @@ What raises an alarm, who is told about it, and when it is over. The code is in
 Behind a gateway that went silent nothing is known about the devices, so there
 is one alarm, about the gateway. The time a device has been silent counts from
 when the platform could hear it: a restart does not report everything as gone.
+
+Which numbers of a device are faults, and how serious, is in its profile
+([`profiles.md`](profiles.md#what-the-numbers-mean)); the library has them for most
+inverters and batteries. No rule is needed for that: one about `faultCode` raises a
+second alarm for the same thing. Each fault has an alarm of its own.
 
 A rule belongs to an organization and holds for its devices only. The rules that
 belong to nobody hold for everybody, and only a platform administrator changes

@@ -139,7 +139,8 @@ export function QuantityDialog({
       problem = inLanguageOfPage(err.message);
     }
   }
-  const others = [...reads.registerMap, ...reads.derived].filter((d) => d.key !== def?.key);
+  // First those that are there for formulas only.
+  const others = [...reads.registerMap.filter((d) => d.helper), ...reads.registerMap.filter((d) => !d.helper), ...reads.derived].filter((d) => d.key !== def?.key);
 
   return (
     <FormDialog

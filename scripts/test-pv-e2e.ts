@@ -2,15 +2,16 @@
 //
 //   simulator (Modbus TCP, in-process) → poller → telemetry store → alarm engine
 //
-// Covers: vendor maps (SMA native big addresses, SolarEdge SunSpec floats with
-// wordSwap, Victron GX battery/system service), community maps (Huawei, BYD,
-// Pylontech), alarm firing and auto-resolve on BOTH a fault code and SOC, and
-// fleet latestAll latency.
+// Covers: vendor maps (SMA native big addresses, SolarEdge with SunSpec's scale
+// factors, Victron GX battery/system service), community maps (Huawei, BYD,
+// Pylontech with its power worked out), alarm firing and auto-resolve on BOTH
+// what a device says of itself and a rule about SOC, and fleet latestAll latency.
 //
 // Run: npx tsx scripts/test-pv-e2e.ts
 import "dotenv/config";
 import { writeFileSync, mkdirSync } from "node:fs";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
+import { quantitiesOf } from "@contracts/profiles";
 import { getDb } from "../api/queries/connection";
 import { meters, alarmRules, alarms } from "../db/schema";
 import { getTelemetryStore } from "../api/telemetry";
@@ -32,7 +33,7 @@ const record = (check: string, pass: boolean, detail: string) => {
 };
 
 // Pick profiles that exercise all decode paths: big native addresses (SMA),
-// wordSwap float (SolarEdge), community int maps (Huawei, Victron), BESS.
+// scale factors (SolarEdge), community int maps (Huawei, Victron), BESS.
 const PICKS = ["sma-sunspec", "solaredge-sunspec", "huawei-sun2000", "victron-gx", "byd-battery-box", "pylontech-bess"];
 
 async function main() {
@@ -42,7 +43,7 @@ async function main() {
   const profiles: SimProfile[] = PICKS.map((m) => {
     const p = DEVICE_PROFILE_LIBRARY.find((x) => x.model === m);
     if (!p) throw new Error(`profile ${m} missing from library`);
-    return { model: p.model, deviceType: p.deviceType as "inverter" | "bess", registerMap: p.registerMap };
+    return p;
   });
   const sim = await startSimulator({
     port: PORT,
@@ -92,7 +93,7 @@ async function main() {
       continue;
     }
     withData++;
-    const mapKeys = new Set((profileMeta.get(row.model)?.registerMap ?? []).map((r) => r.key));
+    const mapKeys = new Set(quantitiesOf({ derived: [], ...profileMeta.get(row.model)! }).map((q) => q.key));
     const decoded = Object.keys(v).length;
     if (decoded < 3) keyIssues.push(`${row.name}: only ${decoded} keys decoded`);
     if (mapKeys.has("activePowerKw") && (v.activePowerKw === undefined || v.activePowerKw < 0 || v.activePowerKw > 1000))
@@ -111,51 +112,47 @@ async function main() {
   );
   record("C5 decoded values sane", keyIssues.length === 0, keyIssues.length ? keyIssues.join("; ") : "all values in physical range");
 
-  // wordSwap spot check: SolarEdge row must decode float CDAB correctly
+  // Worked out from a number and its scale factor, and nothing else is kept.
   const se = devRows.find((r) => r.model === "solaredge-sunspec");
   if (se) {
-    const hz = (await valuesOf(se.id)).frequencyHz;
+    const v = await valuesOf(se.id);
     record(
-      "C5 wordSwap decode (SolarEdge float CDAB)",
-      hz !== undefined && hz > 45 && hz < 55,
-      `SolarEdge frequencyHz=${hz} (expect ~50)`,
+      "C5 scale factors (SolarEdge)",
+      v.frequencyHz > 45 && v.frequencyHz < 55 && !Object.keys(v).some((k) => /Raw$|Sf$/.test(k)),
+      `SolarEdge frequencyHz=${v.frequencyHz} (expect ~50)`,
     );
   }
 
   // ── C6: alarms on new device metrics ──────────────────────────────────────
   console.log("4. alarm rule tests");
-  const invTarget = inverterRows[0];
+  const invTarget = inverterRows.find((r) => r.model === "huawei-sun2000")!;
   const bessTarget = bessRows[0];
-  const [faultRule] = await db
-    .insert(alarmRules)
-    .values({ name: "E2E inverter fault", metric: "faultCode", operator: "gt", threshold: 0, severity: "critical", meterId: invTarget.id })
-    .$returningId();
   const [socRule] = await db
     .insert(alarmRules)
     .values({ name: "E2E low SOC", metric: "socPercent", operator: "lt", threshold: 30, severity: "warning", meterId: bessTarget.id })
     .$returningId();
   ruleWatch.forgetRules();
 
-  sim.setFault(invTarget.unitId!, 32);
+  const NO_GRID = 2032;
+  sim.setFault(invTarget.unitId!, NO_GRID);
   sim.setSoc(bessTarget.unitId!, 20);
   await sleep(14_000); // 2+ poll cycles
 
-  const activeAlarms = await db
-    .select()
-    .from(alarms)
-    .where(and(inArray(alarms.ruleId, [faultRule.id, socRule.id]), eq(alarms.status, "active")));
-  const faultAlarm = activeAlarms.find((a) => a.ruleId === faultRule.id);
+  const active = () =>
+    db
+      .select()
+      .from(alarms)
+      .where(and(or(eq(alarms.ruleId, socRule.id), and(eq(alarms.meterId, invTarget.id), eq(alarms.metric, `faultCode.${NO_GRID}`))), eq(alarms.status, "active")));
+  const activeAlarms = await active();
+  const faultAlarm = activeAlarms.find((a) => a.ruleId === null);
   const socAlarm = activeAlarms.find((a) => a.ruleId === socRule.id);
-  record("C6 faultCode alarm fired", !!faultAlarm, faultAlarm ? faultAlarm.message : "no active alarm");
+  record("C6 alarm about a fault of the device fired, without a rule", !!faultAlarm, faultAlarm ? faultAlarm.message : "no active alarm");
   record("C6 low-SOC alarm fired", !!socAlarm, socAlarm ? socAlarm.message : "no active alarm");
 
   sim.setFault(invTarget.unitId!, 0);
   sim.setSoc(bessTarget.unitId!, 80);
   await sleep(14_000);
-  const stillActive = await db
-    .select()
-    .from(alarms)
-    .where(and(inArray(alarms.ruleId, [faultRule.id, socRule.id]), eq(alarms.status, "active")));
+  const stillActive = await active();
   record("C6 alarms auto-resolved", stillActive.length === 0, `${stillActive.length} still active`);
 
   // ── C7: fleet query latency ────────────────────────────────────────────────

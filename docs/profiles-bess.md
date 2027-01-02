@@ -20,7 +20,7 @@ then shown as "cannot be commanded" instead of being commanded wrongly.
 | Key | Used by |
 |---|---|
 | `socPercent` | **State-of-charge limits.** Where a battery, plan or schedule has a minimum or maximum, every strategy keeps to it; without a recent value the battery then stays at rest. The optimizer makes no plan without it. |
-| `batteryPowerKw` | Monitoring, state of health, and the check of what the battery does with a setpoint. The platform counts **discharging as positive** everywhere (§4.1). |
+| `batteryPowerKw` | Monitoring, state of health, and the check of what the battery does with a setpoint. The platform counts **discharging as positive** everywhere (§4.1). A battery that only says voltage and current has it worked out by a formula ([`profiles.md`](profiles.md#worked-out-from-them)). |
 | `activePowerKw` | Telemetry; the grid exchange when the device is itself the grid meter. |
 
 If the hardware cannot expose one of these, say so in the profile notes and
@@ -34,9 +34,10 @@ Add them when the device exposes them:
 
 - `sohPercent` — state of health
 - `cellTempMaxC` — hottest cell temperature (derating/overtemp alarms)
-- `bmsStatusCode` — BMS operating state (map with `faultCodes` if the vendor
-  publishes the enumeration)
-- `faultCode` — active fault/alarm code
+- `bmsStatusCode` — BMS operating state, and `faultCode` — active fault or alarm
+  code. When the vendor publishes what the numbers mean, enter it with them
+  ([`profiles.md`](profiles.md#what-the-numbers-mean)): they are then shown in
+  words, and those that are faults raise alarms
 - `dischargeEnergyTotalKwh`, `chargeEnergyTotalKwh` — lifetime energy
   counters (daily energy reports, throughput accounting)
 
@@ -137,7 +138,7 @@ stops a battery when the platform, or the line to it, is gone.
 A profile is filled in from the vendor's register-map document via the
 **CSV import** (Settings → Device profiles → Import): columns
 `key,address,fc,type,scale,unit,writable,min,max,description`, one row per
-register. The import requires `sourceDocument` (vendor document name +
+register, and a few more that are described in [`profiles.md`](profiles.md#as-a-csv-file). The import requires `sourceDocument` (vendor document name +
 revision — not optional; when a map is wrong six months later, the first
 question is which document it came from), shows a live preview of what each
 key decodes to *right now* before saving (a wrong scale or byte order is

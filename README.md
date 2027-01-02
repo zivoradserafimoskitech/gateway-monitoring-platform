@@ -24,7 +24,7 @@ under an explicit chain of control-safety interlocks.
   with a fail-closed state-of-charge guard.
 
 Deeper documents live in `docs/`: `architecture.md`, `ha.md`,
-`commissioning.md`, `profiles-bess.md`, `runbook-backup-dr.md`. A
+`commissioning.md`, `profiles.md`, `profiles-bess.md`, `runbook-backup-dr.md`. A
 severity-ordered review of known gaps is in `ARCHITECTURE_REVIEW.md`.
 
 ## Requirements
@@ -88,7 +88,9 @@ npm run db:setup                # do it
   an applied file has been edited, or when the database holds somebody else's
   tables.
 - With `TIMESCALE_URL` set, `db/timescale/*.sql` is applied the same way.
-- Missing device profiles are added; existing ones are never overwritten.
+- Missing device profiles are added. Shared ones that nobody has changed or
+  verified are brought up to date with the library, all others are left alone
+  (`docs/profiles.md`).
 - When there is no user at all, the first administrator is created.
 
 It is safe to repeat and to start from several containers at once (it takes a

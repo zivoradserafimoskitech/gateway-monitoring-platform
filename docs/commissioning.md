@@ -61,10 +61,10 @@ Devices page → New device:
 1. **Model profile** — pick from the dropdown (device_profiles library:
    SEM2250/SEM3250/PEM3000 meters, huawei-sun2000, sungrow-sg-sh,
    sma-sunspec, fronius-sunspec, esmu-bams-stack/string, sunspec-* …). The
-   profile supplies the register map, protocol (rtu/tcp), fault-code table
-   and any controllable whitelist. Wrong model = garbage values; verify the
-   map against the vendor doc (profile `source` field tells you the
-   provenance: vendor / community / template). The library is shared by every
+   profile supplies the register map, protocol (rtu/tcp), what the numbers of
+   states and faults mean, and any controllable whitelist. Wrong model = garbage
+   values; verify the map against the vendor doc (*Source* says where it is from,
+   see [`profiles.md`](profiles.md)). The library is shared by every
    organization and only a platform administrator changes it. When a map does
    not fit, make a copy (Settings → Device profiles → Make a copy), verify the
    copy with one device, and only then move the others to it.

@@ -1,7 +1,6 @@
-// Wave 8: compact device-profile table, one row per profile; the register-map
-// editor renders lazily inside a single expandable row (one open at a time).
-// Profiles of the shared library are changed by platform administrators only:
-// everybody else makes a copy of their own.
+// One row for each device profile. A click opens it, one at a time: what can be
+// done with it, and what it reads. Profiles of the shared library are changed
+// by platform administrators only: everybody else makes a copy of their own.
 import { useMemo, useState } from "react";
 import { trpc, type Outputs } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
@@ -25,14 +24,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Card, CardContent } from "@/components/ui/card";
-import { ChevronDown, ChevronRight, Copy, Download, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Download, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { DeviceTypeBadge, EmptyRow } from "@/components/shared";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { CopyProfileDialog } from "./CopyProfileDialog";
 import { ProfileVerifyWizard } from "./ProfileVerifyWizard";
 import { RegisterMapEditor } from "./RegisterMapEditor";
+import { cn } from "@/lib/utils";
 import { DEVICE_TYPES } from "@contracts/devices";
+import { PROFILE_SOURCES, type ProfileSource } from "@contracts/modbus";
 import { quantitiesOf } from "@contracts/profiles";
 
 // Wave 5 / T3: shape of the writable whitelist JSON (mirrors ControllableMap
@@ -189,9 +190,11 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t.settings.allSources}</SelectItem>
-            <SelectItem value="vendor">vendor</SelectItem>
-            <SelectItem value="community">community</SelectItem>
-            <SelectItem value="template">template</SelectItem>
+            {PROFILE_SOURCES.map((source) => (
+              <SelectItem key={source} value={source}>
+                {t.settings.sources[source]}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
         <Select value={ownerFilter} onValueChange={setOwnerFilter}>
@@ -214,13 +217,11 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
               <TableRow>
                 <TableHead>{t.settings.colModel}</TableHead>
                 <TableHead>{t.settings.type}</TableHead>
-                <TableHead>{t.settings.colProtocol}</TableHead>
                 <TableHead>{t.settings.colSource}</TableHead>
                 <TableHead>{t.settings.colVerification}</TableHead>
                 <TableHead className="w-20 text-right">{t.settings.colRegisters}</TableHead>
                 <TableHead className="w-20 text-right">{t.settings.colControl}</TableHead>
                 <TableHead className="w-20 text-right">{t.settings.colDevices}</TableHead>
-                <TableHead className="w-56 text-right">{t.settings.colActions}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -234,7 +235,7 @@ export function ProfilesTable({ profiles }: { profiles: ProfileRowData[] }) {
                 />
               ))}
               {filtered.length === 0 && (
-                <EmptyRow columns={9} centred>{t.settings.noProfilesMatch}</EmptyRow>
+                <EmptyRow columns={7} centred>{t.settings.noProfilesMatch}</EmptyRow>
               )}
             </TableBody>
           </Table>
@@ -283,41 +284,31 @@ function ProfileTableRow({
 
   return (
     <>
-      <TableRow className={expanded ? "bg-muted/40" : undefined}>
-        <TableCell>
-          <div className="text-sm font-medium">
-            {p.brand ? `${p.brand} ` : ""}
-            {p.name}
-            {p.own && (
-              <span className="ml-1.5 whitespace-nowrap rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-                {(wholePlatform && p.orgName) || t.devices.ownProfile}
+      {/* The button says what the row does, also to who does not use a mouse. */}
+      <TableRow className={cn("cursor-pointer", expanded && "bg-muted/40")} onClick={onToggle}>
+        <TableCell className="min-w-64 whitespace-normal">
+          <button type="button" aria-expanded={expanded} title={expanded ? t.settings.hideMap : t.settings.showMap} className="flex items-start gap-2 text-left">
+            {expanded ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0" />}
+            <span>
+              <span className="block text-sm font-medium">
+                {p.brand ? `${p.brand} ` : ""}
+                {p.name}
+                {p.own && (
+                  <span className="ml-1.5 whitespace-nowrap rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                    {(wholePlatform && p.orgName) || t.devices.ownProfile}
+                  </span>
+                )}
               </span>
-            )}
-          </div>
-          <div className="text-xs text-muted-foreground">{p.label}</div>
-          {p.library?.outdated && <div className="text-xs font-medium text-amber-700 dark:text-amber-400">{t.settings.libraryBadge}</div>}
+              <span className="block text-xs text-muted-foreground">{p.label}</span>
+              {p.library?.outdated && <span className="block text-xs font-medium text-amber-700 dark:text-amber-400">{t.settings.libraryBadge}</span>}
+            </span>
+          </button>
         </TableCell>
         <TableCell>
           <DeviceTypeBadge type={p.deviceType} />
         </TableCell>
-        <TableCell>
-          <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
-            {p.protocol}
-          </span>
-        </TableCell>
-        <TableCell>
-          <span
-            className={
-              "rounded-full px-2 py-0.5 text-[10px] font-medium " +
-              (p.source === "vendor"
-                ? "bg-emerald-100 text-emerald-700"
-                : p.source === "community"
-                  ? "bg-sky-100 text-sky-700"
-                  : "bg-muted text-muted-foreground")
-            }
-          >
-            {p.source}
-          </span>
+        <TableCell className="text-xs text-muted-foreground">
+          {t.settings.sources[p.source as ProfileSource] ?? p.source} · <span className="uppercase">{p.protocol}</span>
         </TableCell>
         <TableCell>
           <div className="flex flex-wrap items-center gap-1">
@@ -337,59 +328,41 @@ function ProfileTableRow({
           {ctrlCount > 0 ? ctrlCount : t.settings.controlNone}
         </TableCell>
         <TableCell className="text-right font-mono text-sm">{p.devices || "—"}</TableCell>
-        <TableCell className="text-right">
-          <div className="flex items-center justify-end gap-1">
-            {/* Wave 5 / T3: guided bench verification turns draft → bench_verified */}
-            {mayChange ? <ProfileVerifyWizard
-              id={p.id}
-              model={p.model}
-              name={p.name}
-              label={p.label}
-              verificationStatus={p.verificationStatus}
-              allowUnverifiedControl={p.allowUnverifiedControl}
-              dischargePositive={p.dischargePositive}
-              controllable={controllable}
-              needsSign={p.needsSignTest}
-              readsBatteryPower={quantitiesOf(p).some((q) => q.key === "batteryPowerKw")}
-            /> : null}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="gap-1"
-              disabled={exportCsv.isPending}
-              onClick={() => exportCsv.mutate({ id: p.id })}
-              title={t.settings.csvExport}
-            >
-              <Download className="h-4 w-4" />
-            </Button>
-            {canConfigure && (
-              <Button variant="ghost" size="sm" onClick={() => setCopying(true)} aria-label={`${t.settings.copyProfile}: ${p.name}`} title={t.settings.copyProfile}>
-                <Copy className="h-4 w-4" />
-              </Button>
-            )}
-            {mayChange && (
-              <ConfirmButton
-                title={`${t.settings.removeProfile}: ${p.name}`}
-                description={t.settings.removeProfileHint}
-                disabled={removeProfile.isPending || p.devices > 0}
-                onConfirm={() => removeProfile.mutate({ id: p.id })}
-              />
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onToggle}
-              aria-label={expanded ? t.settings.hideMap : t.settings.showMap}
-              title={expanded ? t.settings.hideMap : t.settings.showMap}
-            >
-              {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            </Button>
-          </div>
-        </TableCell>
       </TableRow>
       {expanded && (
-        <TableRow>
-          <TableCell colSpan={9} className="bg-muted/40 p-4">
+        <TableRow className="hover:bg-transparent">
+          <TableCell colSpan={7} className="space-y-4 whitespace-normal bg-muted/40 p-4">
+            <div className="flex flex-wrap gap-2">
+              {mayChange && (
+                <ProfileVerifyWizard
+                  id={p.id}
+                  model={p.model}
+                  name={p.name}
+                  label={p.label}
+                  verificationStatus={p.verificationStatus}
+                  allowUnverifiedControl={p.allowUnverifiedControl}
+                  dischargePositive={p.dischargePositive}
+                  controllable={controllable}
+                  needsSign={p.needsSignTest}
+                  readsBatteryPower={quantitiesOf(p).some((q) => q.key === "batteryPowerKw")}
+                />
+              )}
+              {canConfigure && (
+                <Button variant="outline" size="sm" className="gap-2" onClick={() => setCopying(true)}>
+                  <Copy className="h-4 w-4" /> {t.settings.copyProfile}
+                </Button>
+              )}
+              <Button variant="outline" size="sm" className="gap-2" disabled={exportCsv.isPending} onClick={() => exportCsv.mutate({ id: p.id })}>
+                <Download className="h-4 w-4" /> {t.settings.csvExport}
+              </Button>
+              {mayChange && p.devices === 0 && (
+                <ConfirmButton title={`${t.settings.removeProfile}: ${p.name}`} description={t.settings.removeProfileHint} onConfirm={() => removeProfile.mutate({ id: p.id })}>
+                  <Button variant="outline" size="sm" className="gap-2" disabled={removeProfile.isPending}>
+                    <Trash2 className="h-4 w-4 text-red-600" /> {t.settings.removeProfile}
+                  </Button>
+                </ConfirmButton>
+              )}
+            </div>
             <RegisterMapEditor profile={p} onCopy={() => setCopying(true)} />
           </TableCell>
         </TableRow>

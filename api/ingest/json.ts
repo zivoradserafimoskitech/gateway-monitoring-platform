@@ -1,7 +1,6 @@
 // What a gateway sends as JSON: the devices in a message, and what each of them
 // says. docs/protocols.md has the format for whoever can choose one; the others
 // are those that gateways are known to send.
-import type { MetricKey } from "@contracts/modbus";
 import type { Quantity } from "@contracts/profiles";
 import type { Decoded } from "../telemetry/types";
 import { timeFrom } from "./clock";
@@ -66,7 +65,7 @@ export function readingsIn(message: unknown): DeviceReading[] {
 }
 
 /** Names that gateways give to what a meter measures. */
-const NAMES: Record<MetricKey, string[]> = {
+const NAMES: Record<string, string[]> = {
   voltageL1: ["voltageL1", "U1", "u1", "V1", "v1", "Ua", "ua", "U", "voltage"],
   voltageL2: ["voltageL2", "U2", "u2", "V2", "v2", "Ub", "ub"],
   voltageL3: ["voltageL3", "U3", "u3", "V3", "v3", "Uc", "uc"],
@@ -108,7 +107,7 @@ export function decodeJson({ data, ready }: Pick<DeviceReading, "data" | "ready"
   const out: Decoded = { values: {}, rejected: {} };
   const byKey = new Map(quantities.map((d) => [d.key, d]));
   for (const key of new Set([...Object.keys(NAMES), ...byKey.keys()])) {
-    const given = (NAMES[key as MetricKey] ?? [key]).map((name) => data[name]).filter((v) => v !== undefined);
+    const given = (NAMES[key] ?? [key]).map((name) => data[name]).filter((v) => v !== undefined);
     if (given.length === 0) continue;
     const described = byKey.get(key);
     const number = given.map(numberIn).find((n) => n !== null);

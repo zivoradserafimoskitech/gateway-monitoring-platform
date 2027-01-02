@@ -96,7 +96,9 @@ export function RegisterMapEditor({ profile, onCopy }: { profile: Outputs["profi
   const row = (def: RegisterDef | DerivedDef, cells: ReactNode) => (
     <TableRow key={def.key}>
       <TableCell className="text-sm">
-        {def.label} <span className="ml-1 font-mono text-xs text-muted-foreground">({def.key})</span>
+        <button type="button" className="text-left hover:underline" onClick={() => setOpen({ formula: "formula" in def, def })}>
+          {def.label} <span className="ml-1 font-mono text-xs text-muted-foreground">({def.key})</span>
+        </button>
         {reads.states[def.key] && <span className="ml-2 text-xs text-muted-foreground">{s.isState}</span>}
         {"helper" in def && def.helper && <span className="ml-2 text-xs text-muted-foreground">{s.isHelper}</span>}
       </TableCell>

@@ -162,7 +162,7 @@ export function DeviceValues({ type, reading }: { type: DeviceType; reading: Rea
                       <dt className="min-w-0 break-words text-muted-foreground" title={key}>
                         {name}
                       </dt>
-                      <dd className={cn("text-right", is ? "min-w-0 break-words" : "shrink-0", wrong ? "text-muted-foreground" : ["font-medium", is?.className])}>
+                      <dd className={cn("text-right", is ? "max-w-[60%]" : "shrink-0", wrong ? "text-muted-foreground" : ["font-medium", is?.className])}>
                         {is && `${is.said} `}
                         {is ? <span className="text-xs font-normal text-muted-foreground">{text(key)}</span> : text(key)}{" "}
                         <span className="text-xs font-normal text-muted-foreground">{unitOf(key)}</span>

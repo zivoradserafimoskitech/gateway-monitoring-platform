@@ -52,54 +52,6 @@ export function shiftedAddress(def: RegisterDef, unitId: number | null | undefin
   return def.address + (unitId - s.firstUnit) * s.stride;
 }
 
-export const METRICS = [
-  "voltageL1",
-  "voltageL2",
-  "voltageL3",
-  "currentL1",
-  "currentL2",
-  "currentL3",
-  "activePowerKw",
-  "reactivePowerKvar",
-  "apparentPowerKva",
-  "powerFactor",
-  "frequencyHz",
-  "energyImportKwh",
-  "energyExportKwh",
-  "demandKw",
-] as const;
-
-export type MetricKey = (typeof METRICS)[number];
-
-export const METRIC_UNITS: Record<MetricKey, string> = {
-  voltageL1: "V",
-  voltageL2: "V",
-  voltageL3: "V",
-  currentL1: "A",
-  currentL2: "A",
-  currentL3: "A",
-  activePowerKw: "kW",
-  reactivePowerKvar: "kvar",
-  apparentPowerKva: "kVA",
-  powerFactor: "",
-  frequencyHz: "Hz",
-  energyImportKwh: "kWh",
-  energyExportKwh: "kWh",
-  demandKw: "kW",
-};
-
-// Alarm rule metrics are open-ended strings; this list feeds the UI dropdown.
-import { INVERTER_METRICS, BESS_METRICS, WEATHER_METRICS } from "./devices";
-
-export const ALARM_METRICS = [
-  ...METRICS,
-  ...INVERTER_METRICS,
-  ...BESS_METRICS,
-  ...WEATHER_METRICS,
-  "gatewayOffline",
-] as const;
-export type AlarmMetric = (typeof ALARM_METRICS)[number];
-
 // Provenance of a device profile's register map (shown in UI; verify per project)
 export const PROFILE_SOURCES = ["vendor", "community", "template"] as const;
 export type ProfileSource = (typeof PROFILE_SOURCES)[number];

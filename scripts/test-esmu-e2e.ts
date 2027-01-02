@@ -39,11 +39,7 @@ async function main() {
   const db = getDb();
 
   console.log("1. starting ESMU simulator on port", PORT, "(unit 1=stack, units 2/3=strings)");
-  const profiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.model.startsWith("esmu-")).map((p) => ({
-    model: p.model,
-    deviceType: "bess" as const,
-    registerMap: p.registerMap,
-  }));
+  const profiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.model.startsWith("esmu-"));
   if (profiles.length !== 2) throw new Error("esmu profiles missing from library");
   const sim = await startSimulator({
     port: PORT,

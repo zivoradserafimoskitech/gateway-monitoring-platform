@@ -3,6 +3,8 @@
 // One TCP server hosts many unit IDs (like a plant Modbus gateway). Each
 // simulated device is bound to a device profile (register map), so the poller
 // exercises the SAME decode path (addresses, scales, word order) as production.
+// What a profile works out by a formula is worked out here the other way round,
+// and a state is said with the number that this maker has for it.
 //
 // Physics:
 // - Inverters follow a daylight bell curve with cloud noise; energy counters
@@ -13,16 +15,22 @@
 // Used by scripts/test-pv-e2e.ts in-process, and standalone:
 //   npx tsx scripts/device-simulator.ts --port 5021 --inverters 6 --bess 2
 import modbusSerial from "modbus-serial";
-import type { RegisterDef } from "@contracts/modbus";
+import { readFormula } from "@contracts/formula";
+import type { RegisterDef, RegisterType } from "@contracts/modbus";
 import { shiftedAddress } from "@contracts/modbus";
+import type { DerivedDef, States } from "@contracts/profiles";
+import { NO_VALUE } from "../api/modbus";
 
 // The package is CommonJS: at run time its server is a property of the default export.
 const { ServerTCP } = modbusSerial as unknown as typeof import("modbus-serial");
 
+/** An entry of the library is one. */
 export interface SimProfile {
   model: string;
   deviceType: string;
   registerMap: RegisterDef[];
+  derived?: DerivedDef[];
+  states?: States;
 }
 
 export interface SimDevice {
@@ -94,6 +102,52 @@ function encode(def: RegisterDef, value: number, img: Image, unitId: number): vo
   }
 }
 
+/** The largest number that a scaled register can hold. */
+const HOLDS: Partial<Record<RegisterType, number>> = { u16: 0xfffe, i16: 0x7fff };
+
+/**
+ * What a device has in its registers so that its profile makes these values of
+ * them. Its scale factors follow the values, as those of real devices do.
+ */
+function beforeFormulas({ registerMap, derived = [] }: SimProfile, said: Record<string, number>): Record<string, number> {
+  const values = { ...said };
+  const types = new Map(registerMap.map((d) => [d.key, d.type]));
+  const formulas = derived.flatMap((d) => (said[d.key] === undefined ? [] : [{ wanted: said[d.key], ...readFormula(d.formula) }]));
+  for (const { key } of registerMap.filter((d) => /Sf$/.test(d.key))) {
+    const fits = (power: number) =>
+      formulas
+        .filter((f) => f.inputs.includes(key))
+        .every((f) => {
+          const raw = f.inputs.find((input) => input !== key)!;
+          return Math.abs(f.wanted / f.of({ [raw]: 1, [key]: power })) <= (HOLDS[types.get(raw)!] ?? Infinity);
+        });
+    values[key] = [-2, -1, 0, 1, 2, 3].find(fits) ?? 0;
+  }
+  for (const { wanted, inputs, of } of formulas) {
+    // Two that are measured, voltage and current: the current is made to fit.
+    const open = inputs.find((input) => !(input in values)) ?? (Math.abs(of(values) - wanted) > 0.01 ? inputs.find((input) => input === "batteryCurrentA") : undefined);
+    const each = open ? of({ ...values, [open]: 1 }) : 0;
+    if (open && each !== 0 && Number.isFinite(each)) values[open] = wanted / each;
+  }
+  for (const d of registerMap) {
+    // The number of its SunSpec model, and what it has no value for.
+    if (/Model$/.test(d.key) && d.max !== undefined) values[d.key] ??= d.max;
+    else if (/Raw$/.test(d.key)) values[d.key] ??= NO_VALUE[d.type];
+  }
+  return values;
+}
+
+/** No device is larger than its registers can say: 32.767 kW in watts. */
+const rated = ({ registerMap }: SimProfile, wantedKw: number): number =>
+  registerMap
+    .filter((d) => /^(active|battery)PowerKw$/.test(d.key) && d.type in HOLDS)
+    .reduce((kw, d) => Math.min(kw, HOLDS[d.type]! * Math.abs(d.scale) * 0.9), wantedKw);
+
+/** The number with which this maker says something, by the words that the
+ *  profile has for its numbers. */
+const numberFor = ({ states }: SimProfile, key: string, words: RegExp, otherwise: number): number =>
+  states?.[key]?.texts.find((t) => words.test(t.text))?.code ?? otherwise;
+
 // ─── Physics ─────────────────────────────────────────────────────────────────
 function dayFactor(now: Date): number {
   // Bell curve between 06:00 and 20:00, peak at 13:00
@@ -124,13 +178,20 @@ function inverterValues(dev: SimDevice, now: Date, tickSec: number): Record<stri
     frequencyHz: 50 + (Math.random() - 0.5) * 0.04,
     powerFactor: 0.99 + Math.random() * 0.01,
     reactivePowerKvar: pKw * 0.05,
+    apparentPowerKva: pKw * 1.002,
     energyTodayKwh: dev.energyTodayKwh,
     energyTotalKwh: dev.energyTotalKwh,
     heatsinkTempC: 25 + sun * 25 + Math.random() * 2,
     internalTempC: 24 + sun * 20 + Math.random() * 2,
-    statusCode: fault ? 3 : producing ? 2 : 1, // 1=standby 2=running 3=fault
+    statusCode: fault
+      ? numberFor(dev.profile, "statusCode", /fault/i, 3)
+      : producing
+        ? numberFor(dev.profile, "statusCode", /^(Running|In order)$/, 2)
+        : numberFor(dev.profile, "statusCode", /^(Standby|Waiting|Sleeping|Off)/, 1),
     faultCode: dev.faultCode,
+    eventFlags1: fault ? 1 << 7 : 0, // overtemperature
   };
+  for (const [key, phase] of [["L1L2", "L1"], ["L2L3", "L2"], ["L3L1", "L3"]]) v[`voltage${key}`] = v[`voltage${phase}`] * Math.sqrt(3);
   for (let m = 1; m <= 4; m++) {
     v[`dcVoltageMppt${m}`] = perMpptV;
     v[`dcCurrentMppt${m}`] = producing ? (pKw * 1000) / 2 / perMpptV / 1.02 : 0;
@@ -170,7 +231,12 @@ function bessValues(dev: SimDevice, now: Date, tickSec: number): Record<string, 
     cellTempMaxC: 28 + Math.abs(pKw) * 0.8 + Math.random(),
     cellTempMinC: 26 + Math.abs(pKw) * 0.6,
     cyclesCount: Math.floor(dev.cycles),
-    bmsStatusCode: dev.faultCode !== 0 ? 2 : pKw !== 0 ? 1 : 0,
+    bmsStatusCode: numberFor(dev.profile, "bmsStatusCode", dev.faultCode !== 0 ? /^Fault$/ : pKw < 0 ? /^(Charging|Connected)$/ : pKw > 0 ? /^(Discharging|Connected)$/ : /^(Idle|Standby)$/, 0),
+    chargeStatusCode: numberFor(dev.profile, "chargeStatusCode", pKw < 0 ? /^Charging$/ : pKw > 0 ? /^Discharging$/ : /^Holding$/, 0),
+    eventFlags1: dev.faultCode !== 0 ? 1 << 1 : 0, // overtemperature
+    // Of one that says the amount and the direction apart.
+    batteryPowerRawKw: Math.abs(pKw),
+    batteryDirection: pKw > 0 ? 1 : 0,
     faultCode: dev.faultCode,
     activePowerKw: pKw,
   };
@@ -299,7 +365,7 @@ export async function startSimulator(opts: {
       devices.push({
         unitId: d.unitId,
         profile,
-        capacityKw: d.capacityKw ?? 100,
+        capacityKw: rated(profile, d.capacityKw ?? 100),
         faultCode: 0,
         forcedSoc: null,
         soc: d.soc ?? 55,
@@ -320,7 +386,7 @@ export async function startSimulator(opts: {
         devices.push({
           unitId: unit++,
           profile,
-          capacityKw: type === "inverter" ? 30 + (i % 4) * 20 : 10 + (i % 2) * 10,
+          capacityKw: rated(profile, type === "inverter" ? 30 + (i % 4) * 20 : 10 + (i % 2) * 10),
           faultCode: 0,
           forcedSoc: null,
           soc: 55 + (i % 3) * 10,
@@ -343,12 +409,14 @@ export async function startSimulator(opts: {
         dev.profile.model.startsWith("esmu-")
           ? esmuValues(dev, now, tickSec)
           : dev.profile.deviceType === "inverter"
-            ? inverterValues(dev, now, tickSec)
+            ? // A hybrid one has a battery as well.
+              { ...(dev.profile.registerMap.some((d) => d.key === "socPercent") ? bessValues(dev, now, tickSec) : {}), ...inverterValues(dev, now, tickSec) }
             : bessValues(dev, now, tickSec);
       const img: Image = images.get(dev.unitId) ?? new Map();
+      const inside = beforeFormulas(dev.profile, vals);
       for (const def of dev.profile.registerMap) {
-        const value = vals[def.key];
-        if (value === undefined) continue; // register keeps last value
+        const value = inside[def.key];
+        if (value === undefined || def.noAddress) continue; // register keeps last value
         encode(def, value, img, dev.unitId);
       }
       images.set(dev.unitId, img);
@@ -380,9 +448,14 @@ export async function startSimulator(opts: {
     port,
     debug: false,
   });
+  // Not "socketError": a client that hangs up is no fault of the simulator.
+  server.on("socketError", () => undefined);
   await new Promise<void>((resolve, reject) => {
-    server.on("socketError", reject);
-    setTimeout(resolve, 500); // give the listener a beat to bind
+    server.on("initialized", () => resolve());
+    server.on("serverError", (err) => {
+      clearInterval(ticker);
+      reject(err ?? new Error(`port ${port} cannot be listened on`));
+    });
   });
 
   return {
@@ -423,9 +496,7 @@ if (process.argv[1] && process.argv[1].endsWith("device-simulator.ts")) {
     // plus N string objects (units 2..N+1), exactly like a real ESMU.
     //   npx tsx scripts/device-simulator.ts --esmu --port 5022 --strings 2
     const strings = arg("strings", 2);
-    const esmuProfiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.model.startsWith("esmu-")).map(
-      (p) => ({ model: p.model, deviceType: p.deviceType, registerMap: p.registerMap }),
-    );
+    const esmuProfiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.model.startsWith("esmu-"));
     if (esmuProfiles.length !== 2) throw new Error("esmu profiles missing from library");
     const explicit = [
       { unitId: 1, model: "esmu-bams-stack", capacityKw: 250, soc: 60 },
@@ -470,12 +541,10 @@ if (process.argv[1] && process.argv[1].endsWith("device-simulator.ts")) {
       const hasBess = i < bessPlants;
       const simProfiles: SimProfile[] = [];
       for (let j = 0; j < ipp; j++) {
-        const p = invPool[(i * ipp + j) % invPool.length];
-        simProfiles.push({ model: p.model, deviceType: "inverter", registerMap: p.registerMap });
+        simProfiles.push(invPool[(i * ipp + j) % invPool.length]);
       }
       if (hasBess) {
-        const p = bessPool[i % bessPool.length];
-        simProfiles.push({ model: p.model, deviceType: "bess", registerMap: p.registerMap });
+        simProfiles.push(bessPool[i % bessPool.length]);
       }
       const handle = await startSimulator({
         port,
@@ -493,9 +562,7 @@ if (process.argv[1] && process.argv[1].endsWith("device-simulator.ts")) {
         `(${ipp} inv each, BESS on first ${Math.min(bessPlants, plants)}), layout → ${layoutPath}`,
     );
   } else {
-    const profiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter(
-      (p) => p.deviceType === "inverter" || p.deviceType === "bess",
-    ).map((p) => ({ model: p.model, deviceType: p.deviceType, registerMap: p.registerMap }));
+    const profiles: SimProfile[] = DEVICE_PROFILE_LIBRARY.filter((p) => p.deviceType === "inverter" || p.deviceType === "bess");
     const handle = await startSimulator({
       port: arg("port", 5021),
       profiles,

@@ -121,7 +121,7 @@ With a database that hangs instead of refusing it is the same.
 ## Adding a protocol
 
 - Devices are rows of `meters`, behind a row of `gateways`. What can be read and written
-  is in the profile of their model.
+  is in the profile of their model ([`profiles.md`](profiles.md)).
 - Whatever reads them calls `takeIn(device, decoded, at)`, or `keep` and `judge` when it
   must not wait for the alarm rules. `decoded` has the values by their names in
   `contracts/metric-names.ts`, in the units and signs of the platform, and what could not
@@ -198,5 +198,4 @@ With a database that hangs instead of refusing it is the same.
   terminated at the gateway or in the decoder — keys are per-meter secrets,
   store them like API keys (hashed/encrypted at rest).
 
-`scripts/seed-sunspec.ts` has the SunSpec profiles (`--dry-run` checks them without a
-database), and says which base address they assume.
+What a profile can say is in [`profiles.md`](profiles.md).

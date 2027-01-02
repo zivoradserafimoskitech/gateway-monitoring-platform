@@ -15,7 +15,7 @@ const T0 = Date.parse("2026-12-01T10:00:00.700Z");
 const STATES: States = {
   statusCode: { texts: [{ code: 1, text: "Running" }, { code: 3, text: "Fault", level: "critical" }] },
   faultCode: { texts: [{ code: 0, text: "No fault" }, { code: 2032, text: "No grid", level: "warning" }, { code: 2064, text: "Overtemperature", level: "critical" }], others: "info" },
-  eventFlags1: { bits: true, texts: [{ code: 7, text: "Door open", level: "warning" }, { code: 9, text: "Manual shutdown" }], others: "warning" },
+  cabinetFlags: { bits: true, texts: [{ code: 7, text: "Door open", level: "warning" }, { code: 9, text: "Manual shutdown" }], others: "warning" },
 };
 const register = (key: string): RegisterDef => ({ key, label: `${key} of ours`, address: 1, functionCode: 3, type: "u16", scale: 1, unit: "" });
 
@@ -56,7 +56,7 @@ describe.skipIf(!MYSQL_TEST_URL)("faults that devices report", () => {
   afterEach(() => void vi.useRealTimers());
 
   const profile = (states: States | null = STATES) =>
-    asProfile({ id: 1, model: "INV", orgId: null, deviceType: "inverter", brand: null, registerMap: [register("statusCode"), register("faultCode"), register("eventFlags1")], derived: null, states, dischargePositive: null } as unknown as DeviceProfile);
+    asProfile({ id: 1, model: "INV", orgId: null, deviceType: "inverter", brand: null, registerMap: [register("statusCode"), register("faultCode"), register("cabinetFlags")], derived: null, states, dischargePositive: null } as unknown as DeviceProfile);
   const says = (values: Record<string, number>, by = here, of = device, states: States | null = STATES) => by.check(of, profile(states), values);
   const later = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
   const all = () => db.select().from(alarms).orderBy(asc(alarms.id));
@@ -64,16 +64,16 @@ describe.skipIf(!MYSQL_TEST_URL)("faults that devices report", () => {
   const known = async () => (await db.select({ m: deviceFaults.meterId, f: deviceFaults.metric }).from(deviceFaults)).map((r) => `${r.m === device.id ? "roof" : "hall"}:${r.f}`).sort();
 
   it("raise an alarm without anybody having made a rule, and it is over when the device says so", async () => {
-    await says({ statusCode: 1, faultCode: 0, eventFlags1: 0 });
+    await says({ statusCode: 1, faultCode: 0, cabinetFlags: 0 });
     expect(await brief()).toEqual([]);
-    await says({ statusCode: 3, faultCode: 2032, eventFlags1: 0 });
+    await says({ statusCode: 3, faultCode: 2032, cabinetFlags: 0 });
     expect(await all()).toMatchObject([
       { metric: "statusCode.3", status: "active", severity: "critical", value: 3, ruleId: null, meterId: device.id, gatewayId: device.gatewayId, message: "The device reports: Fault (code 3)" },
       { metric: "faultCode.2032", status: "active", severity: "warning", value: 2032, message: "The device reports: No grid (code 2032)" },
     ]);
     expect(await known()).toEqual(["roof:faultCode.2032", "roof:statusCode.3"]);
     later(60);
-    await says({ statusCode: 3, faultCode: 2032, eventFlags1: 0 }); // still
+    await says({ statusCode: 3, faultCode: 2032, cabinetFlags: 0 }); // still
     expect(await brief()).toHaveLength(2);
     await says({ statusCode: 1, faultCode: 2064 }); // another one instead
     expect(await brief()).toEqual([
@@ -102,15 +102,15 @@ describe.skipIf(!MYSQL_TEST_URL)("faults that devices report", () => {
   });
 
   it("are several at once when every bit is one", async () => {
-    await says({ eventFlags1: 2 ** 7 + 2 ** 9 + 2 ** 20 });
+    await says({ cabinetFlags: 2 ** 7 + 2 ** 9 + 2 ** 20 });
     expect(await brief()).toEqual([
-      ["eventFlags1.7", "active", "warning", "The device reports: Door open (bit 7)"],
+      ["cabinetFlags.7", "active", "warning", "The device reports: Door open (bit 7)"],
       // Its number is all that is known; the one that is no fault is not there.
-      ["eventFlags1.20", "active", "warning", "The device reports: eventFlags1 of ours (bit 20)"],
+      ["cabinetFlags.20", "active", "warning", "The device reports: cabinetFlags of ours (bit 20)"],
     ]);
     later(5);
-    await says({ eventFlags1: 2 ** 20 });
-    expect((await brief()).map(([m, s]) => [m, s])).toEqual([["eventFlags1.7", "resolved"], ["eventFlags1.20", "active"]]);
+    await says({ cabinetFlags: 2 ** 20 });
+    expect((await brief()).map(([m, s]) => [m, s])).toEqual([["cabinetFlags.7", "resolved"], ["cabinetFlags.20", "active"]]);
   });
 
   it("are told by their number when nobody knows what it means", async () => {
@@ -128,10 +128,12 @@ describe.skipIf(!MYSQL_TEST_URL)("faults that devices report", () => {
   });
 
   it("do not come back after a person has closed the alarm, until the device gets into it again", async () => {
+    await says({ faultCode: 0 }, there); // this one has just looked: there was none
     await says({ faultCode: 2032 });
     const [alarm] = await all();
     const person = await addUser(db, org, "operator");
     await (await as(person)).alarms.resolve({ id: alarm.id });
+    await says({ faultCode: 2032 }, there);
     for (const by of [here, there, new faults.FaultWatch()]) {
       later(10);
       await says({ faultCode: 2032 }, by);
