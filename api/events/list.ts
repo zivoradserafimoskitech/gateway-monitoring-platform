@@ -14,7 +14,7 @@ import { comeAndGone } from "@contracts/profiles";
 import { alarms, commands, gateways, meters, orgs, sites, stateChanges, users } from "@db/schema";
 import type { Command, StateRow } from "@db/schema";
 import { alarmsAbout, alarmSiteId, newestAlarms, type LocatedAlarm } from "../alarms/located";
-import { controllableForModel } from "../control/execute";
+import { controllableForModel, REFUSED } from "../control/execute";
 import { fleet } from "../ingest/fleet";
 import { isSuper, type Caller } from "../lib/org-scope";
 import { getDb } from "../queries/connection";
@@ -167,11 +167,14 @@ async function described(page: Found[]): Promise<PlantEvent[]> {
           .leftJoin(orgs, eq(orgs.id, meters.orgId))
           .where(inArray(meters.id, [...new Set(ids)]));
   const devices = new Map(rows.map((r) => [r.device.id, r]));
-  const { profiles } = await fleet();
+  const { profiles, gateways: known } = await fleet();
   const models = new Set(page.flatMap((f) => (f.rank === COMMAND ? (devices.get(f.row.meterId ?? -1)?.device.model ?? []) : [])));
   const settable = new Map(await Promise.all([...models].map(async (m) => [m, await controllableForModel(m)] as const)));
 
   const named = <T>(id: number | null, name: string | null | undefined, more: T) => (id === null || name == null ? null : { id, name, ...more });
+  // Devices that are asked directly hang off a row that is no gateway at all.
+  const direct = new Set([...known.values()].filter((g) => g.transport === "tcp").map((g) => g.id));
+  const through = (id: number | null, name: string | null | undefined) => (id !== null && direct.has(id) ? null : named(id, name, {}));
   return page.map((f): PlantEvent => {
     const common = { id: idOf(f), at: f.at };
     if (f.rank === STATE || f.rank === COMMAND) {
@@ -180,7 +183,7 @@ async function described(page: Found[]): Promise<PlantEvent[]> {
       const nameOf = (key: string) => METRIC_NAMES[key] ?? profile?.quantities.find((q) => q.key === key)?.label ?? key;
       const where = {
         device: f.row.meterId === null ? null : { id: f.row.meterId, name: at?.device.name ?? null },
-        gateway: named(at?.device.gatewayId ?? null, at?.gatewayName, {}),
+        gateway: through(at?.device.gatewayId ?? null, at?.gatewayName),
         site: named(at?.site?.id ?? null, at?.site?.name, { timezone: at?.site?.timezone ?? "UTC" }),
         organization: named(at?.device.orgId ?? null, at?.orgName, {}),
       };
@@ -190,18 +193,19 @@ async function described(page: Found[]): Promise<PlantEvent[]> {
         const what = { type: "state" as const, metric, name: nameOf(metric), was, value, bits: def?.bits === true, ...(def ? comeAndGone(def, was, value) : { come: [], gone: [] }), tooMany };
         return { ...common, kind: "state", ...where, what, by: null };
       }
-      const { automatic, kind, controlKey, controlValue, origin, reason, status, result: detail, person: by, gatewayId, gatewayName, orgId, orgName } = f.row;
-      const here = at ? where : { ...where, gateway: named(gatewayId, gatewayName, {}), organization: named(orgId, orgName, {}) };
+      const { automatic, kind, controlKey, controlValue, origin, reason, result, person: by, gatewayId, gatewayName, orgId, orgName } = f.row;
+      const here = at ? where : { ...where, gateway: through(gatewayId, gatewayName), organization: named(orgId, orgName, {}) };
       const key = controlKey ?? "";
       const unit = settable.get(at?.device.model ?? "")?.[key]?.unit ?? metricUnit(key);
+      const outcome = result?.startsWith(REFUSED) ? { status: "refused" as const, detail: result.slice(REFUSED.length) } : { status: f.row.status, detail: result };
       return {
         ...common,
         kind: automatic ? "automatic" : "command",
         ...here,
         what:
           kind === "stop" || kind === "release"
-            ? { type: kind, reason, status, detail }
-            : { type: "command", key, name: nameOf(key), value: controlValue ?? 0, unit, source: sourceOf(origin), status, detail },
+            ? { type: kind, reason, ...outcome }
+            : { type: "command", key, name: nameOf(key), value: controlValue ?? 0, unit, source: sourceOf(origin), ...outcome },
         by,
       };
     }
@@ -211,7 +215,7 @@ async function described(page: Found[]): Promise<PlantEvent[]> {
       ...common,
       kind: "alarm",
       device: alarm.meterId === null ? null : { id: alarm.meterId, name: meterName },
-      gateway: named(alarm.gatewayId, gatewayName, {}),
+      gateway: through(alarm.gatewayId, gatewayName),
       site: named(siteId, siteName, { timezone: timezone ?? "UTC" }),
       organization: named(orgId, orgName, {}),
       what: { type, alarmId: alarm.id, severity: alarm.severity, message: alarm.message, suppressed: type === "raised" ? alarm.suppressedReason : null },

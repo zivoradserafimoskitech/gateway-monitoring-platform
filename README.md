@@ -23,8 +23,9 @@ under an explicit chain of control-safety interlocks.
   check. The EMS controller layers peak shaving over plans over schedules,
   with a fail-closed state-of-charge guard.
 
-Deeper documents live in `docs/`: `architecture.md`, `ha.md`,
-`commissioning.md`, `profiles.md`, `profiles-bess.md`, `runbook-backup-dr.md`. A
+Deeper documents live in `docs/`: `architecture.md`, `protocols.md`, `alarms.md`,
+`events.md`, `ha.md`, `commissioning.md`, `profiles.md`, `profiles-bess.md`,
+`runbook-backup-dr.md`. A
 severity-ordered review of known gaps is in `ARCHITECTURE_REVIEW.md`.
 
 ## Requirements

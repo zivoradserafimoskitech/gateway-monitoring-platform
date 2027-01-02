@@ -21,6 +21,7 @@ const GatewayDetail = lazy(() => import("@/pages/GatewayDetail"));
 const Meters = lazy(() => import("@/pages/Meters"));
 const MeterDetail = lazy(() => import("@/pages/MeterDetail"));
 const Alarms = lazy(() => import("@/pages/Alarms"));
+const Events = lazy(() => import("@/pages/Events"));
 const Reports = lazy(() => import("@/pages/Reports"));
 const SiteDiagram = lazy(() => import("@/pages/SiteDiagram"));
 const Ems = lazy(() => import("@/pages/Ems"));
@@ -76,6 +77,7 @@ function Screen() {
           <Route path="/meters" element={<Meters />} />
           <Route path="/meters/:id" element={<MeterDetail />} />
           <Route path="/alarms" element={<Alarms />} />
+          <Route path="/events" element={<Events />} />
           <Route path="/ems" element={<Ems />} />
           <Route path="/ota" element={<Ota />} />
           <Route path="/reports" element={<Reports />} />

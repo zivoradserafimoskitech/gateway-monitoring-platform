@@ -120,8 +120,9 @@ async function controlLock(meterId: number): Promise<{ at: Date; reason: string 
 async function refuseIfLocked(meter: Meter, lettingGo: boolean | undefined): Promise<void> {
   const lock = await controlLock(meter.id);
   if (!lock || (lettingGo && lock.reason === LETTING_GO)) return;
+  const since = lock.at.toISOString().slice(0, 16).replace("T", " ");
   throw new ControlError(
-    `${meter.name} is under an emergency stop since ${lock.at.toISOString()}` +
+    `${meter.name} is under an emergency stop since ${since} UTC` +
       (lock.reason ? ` (${lock.reason})` : "") +
       ". Release it before commanding this device.",
   );
@@ -254,6 +255,9 @@ export const rowFor = (meter: Meter, kind: "control" | "stop" | "release", userI
   userId,
 });
 
+/** How the record of a command begins that was not sent at all. */
+export const REFUSED = "rejected: ";
+
 export const put = async (command: InsertCommand): Promise<number> => (await getDb().insert(commands).values(command).$returningId())[0].id;
 
 export interface LogOptions {
@@ -320,7 +324,7 @@ export async function executeAndLog(
     if (origin === undefined) await noteManualWrite(meter.id, key, await controllableForModel(meter.model), result.status === "ok");
     return { ...result, status: result.status };
   } catch (err) {
-    await close("failed", err instanceof ControlError ? `rejected: ${err.message}` : text(err));
+    await close("failed", err instanceof ControlError ? `${REFUSED}${err.message}` : text(err));
     throw err;
   }
 }

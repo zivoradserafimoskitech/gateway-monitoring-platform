@@ -5,13 +5,14 @@ import { FileSpreadsheet, FileText, Loader2, Table2 } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
+import { AboutSelect, type About } from "@/components/AboutSelect";
 import { ReportSchedulesCard } from "@/components/ReportSchedulesCard";
 import { ReportTables } from "@/components/ReportTables";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { downloadCsv } from "@/lib/csv";
 import { downloadFile } from "@/lib/download";
 import { browserTimezone, localDay } from "@/lib/time";
@@ -20,7 +21,6 @@ import { cellText, keyFigures, markOf, remarksOn, reportRows, UNIT, type EnergyR
 import { reportText } from "@contracts/report-texts";
 import type { Language } from "@contracts/server-texts";
 
-const ALL = "all";
 const PRESETS = ["last7", "thisMonth", "lastMonth", "thisYear", "other"] as const;
 type Preset = (typeof PRESETS)[number];
 type By = EnergyReport["by"];
@@ -63,15 +63,11 @@ export default function Reports() {
   const { t, lang } = useI18n();
   const r = t.reports;
   const utils = trpc.useUtils();
-  const meters = trpc.meters.list.useQuery();
-  const sites = trpc.sites.list.useQuery();
 
-  /** "all", "site 3" or "device 7". */
-  const [about, setAbout] = useState(ALL);
+  const [about, setAbout] = useState<About>({});
   const [preset, setPreset] = useState<Preset>("last7");
   const [time, setTime] = useState(() => timeOf("last7"));
-  const [kind, id] = about.split(" ");
-  const asked = { ...(kind === "site" ? { siteId: Number(id) } : kind === "device" ? { meterId: Number(id) } : {}), ...time, timezone: browserTimezone() };
+  const asked = { ...about, ...time, timezone: browserTimezone() };
   const possible = time.from !== "" && time.to !== "" && time.from <= time.to;
   const report = trpc.reports.energy.useQuery(asked, { enabled: possible, placeholderData: keepPreviousData });
   const file = useMutation({
@@ -91,36 +87,7 @@ export default function Reports() {
       </div>
 
       <div className="flex flex-wrap items-end gap-3">
-        <div className="w-full space-y-1.5 sm:w-64">
-          <Label htmlFor="report-about">{r.about}</Label>
-          <Select value={about} onValueChange={setAbout}>
-            <SelectTrigger id="report-about" className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="max-h-80">
-              <SelectItem value={ALL}>{r.allSites}</SelectItem>
-              {(sites.data ?? []).length > 0 && (
-                <SelectGroup>
-                  <SelectLabel>{t.common.sites}</SelectLabel>
-                  {(sites.data ?? []).map((s) => (
-                    <SelectItem key={s.id} value={`site ${s.id}`}>
-                      {s.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              )}
-              <SelectGroup>
-                <SelectLabel>{t.nav.meters}</SelectLabel>
-                {(meters.data ?? []).map((m) => (
-                  <SelectItem key={m.id} value={`device ${m.id}`}>
-                    {m.name}
-                    {m.siteName && <span className="text-xs text-muted-foreground"> · {m.siteName}</span>}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </div>
+        <AboutSelect id="report-about" all={r.allSites} value={about} onChange={setAbout} />
         <div className="space-y-1.5">
           <Label htmlFor="report-period">{r.period}</Label>
           <Select

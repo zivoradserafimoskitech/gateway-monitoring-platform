@@ -70,7 +70,12 @@ export default function SiteDiagram() {
           <ArrowLeft className="h-3 w-3" /> {t.gateways.title}
         </Link>
         <h1 className="text-2xl font-bold tracking-tight">{place.data ? `${place.data.name} — ${t.diagram.title}` : t.diagram.title}</h1>
-        <p className="text-sm text-muted-foreground">{t.diagram.subtitle}</p>
+        <p className="text-sm text-muted-foreground">
+          {t.diagram.subtitle} ·{" "}
+          <Link to={`/events?site=${siteId}`} className="hover:underline">
+            {t.events.title}
+          </Link>
+        </p>
       </div>
 
       <Card>

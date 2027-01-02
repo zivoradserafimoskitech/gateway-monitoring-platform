@@ -12,9 +12,11 @@ import { EmsPanel } from "@/components/ems/EmsPanel";
 import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
 import { DeviceTrends } from "@/components/DeviceTrends";
 import { DeviceValues } from "@/components/DeviceValues";
+import { NewestEvents } from "@/components/events/EventTable";
 import { asDeviceType, PRIMARY_POWER_KEY } from "@contracts/devices";
 import { Button } from "@/components/ui/button";
-import { ArrowLeft, Pencil } from "lucide-react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ArrowLeft, History, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { modelName } from "@contracts/profiles";
 import NotFound from "./NotFound";
@@ -85,6 +87,20 @@ export default function MeterDetail() {
 
       {/* v7/C12: active control — renders only when the model has a writable whitelist */}
       <ControlPanel meterId={meterId} />
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle>{t.events.title}</CardTitle>
+          <Button variant="ghost" size="sm" asChild>
+            <Link to={`/events?device=${meterId}`}>
+              <History className="h-4 w-4" /> {t.events.allOfDevice}
+            </Link>
+          </Button>
+        </CardHeader>
+        <CardContent>
+          <NewestEvents kinds={["state", "alarm", "command"]} meterId={meterId} />
+        </CardContent>
+      </Card>
 
       {/* v8/D1: EMS automation — renders only for BESS-type devices */}
       <EmsPanel meterId={meterId} deviceType={deviceType} />

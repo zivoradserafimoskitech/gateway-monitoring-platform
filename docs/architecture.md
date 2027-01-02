@@ -76,6 +76,10 @@ How gateways and devices are read, the JSON format, times and what is not a valu
   cannot be true taken care of, gaps spread and marked as estimated.
 - **Newest values** have a table of their own: pages and control do not search the
   history for them, and every value has its own time.
+- **Events** (`api/events/`, [`events.md`](events.md)): changes of states, alarms and
+  commands, each with its moment, read as one list. What a state was is put down when
+  it arrives and once more from the samples of its quarter-hour, so the record does
+  not depend on the order in which samples come.
 
 ## APIs & UI
 

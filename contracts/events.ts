@@ -36,6 +36,10 @@ export interface AlarmEvent {
   suppressed: string | null;
 }
 
+/** "sent": there is no answer yet. "failed": the device did not confirm it.
+ *  "refused": the platform did not send it, for the reason in `detail`. */
+export type Outcome = "sent" | "ok" | "failed" | "refused";
+
 export interface CommandGiven {
   type: "command";
   key: string;
@@ -44,7 +48,7 @@ export interface CommandGiven {
   unit: string;
   /** Why the platform gave it; null: somebody wanted this value. */
   source: ControlSource | null;
-  status: "sent" | "ok" | "failed";
+  status: Outcome;
   detail: string | null;
 }
 
@@ -52,7 +56,7 @@ export interface StopEvent {
   /** The emergency stop, and the end of it. */
   type: "stop" | "release";
   reason: string | null;
-  status: "sent" | "ok" | "failed";
+  status: Outcome;
   detail: string | null;
 }
 

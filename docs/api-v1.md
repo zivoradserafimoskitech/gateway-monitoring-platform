@@ -45,6 +45,7 @@ curl -H "Authorization: Bearer etk_…" https://your-host/api/v1/devices
 | PUT | `/api/v1/tariffs/:id/prices` | Import day-ahead prices for the built-in optimizer — see below. |
 | GET | `/api/v1/openapi.json` | **§9.13: the OpenAPI 3.1 document** for everything in this table — see below. |
 | GET | `/api/v1/alarms?status=` | Alarms, newest first (limit 500). `status`: `active` (default) \| `acknowledged` \| `resolved` \| `all`. |
+| GET | `/api/v1/events` | **What has happened**, in one order: states of devices, alarms and commands — see below. |
 
 ## Energy intervals (ERP / billing)
 
@@ -163,6 +164,62 @@ Response 200 (worst case 31 d × 1 min = 44 640 buckets):
 | 401 | missing/garbage/revoked/**expired** Bearer key |
 | 403 | key scopes don't include `read` + `telemetry:read` |
 | 404 | unknown device id **or not in the key's org** |
+
+## Events
+
+`GET /api/v1/events?kinds=<state,alarm,command,automatic>&device=<id>&site=<id>&from=<ISO8601>&to=<ISO8601>&limit=<1..500>&cursor=<…>`
+
+What has happened, the newest first; every parameter can be left out. What is in it and
+where its times come from: [`events.md`](events.md).
+
+```json
+{
+  "events": [
+    {
+      "id": "1798890711593_1_25",
+      "at": "2027-01-02T11:51:51.593Z",
+      "kind": "alarm",
+      "device": { "id": 18, "name": "Roof inverter" },
+      "gateway": { "id": 7, "name": "G30 South" },
+      "site": { "id": 2, "name": "Factory South", "timezone": "Europe/Skopje" },
+      "what": { "type": "raised", "alarmId": 25, "severity": "critical", "message": "The device reports: Fault (code 256)", "suppressed": null },
+      "by": null,
+      "text": "The device reports: Fault (code 256)"
+    },
+    {
+      "id": "1798890711593_0_3",
+      "at": "2027-01-02T11:51:51.593Z",
+      "kind": "state",
+      "device": { "id": 18, "name": "Roof inverter" },
+      "gateway": { "id": 7, "name": "G30 South" },
+      "site": { "id": 2, "name": "Factory South", "timezone": "Europe/Skopje" },
+      "what": {
+        "type": "state", "metric": "statusCode", "name": "State", "was": 128, "value": 256, "bits": false,
+        "come": [{ "code": 256, "text": "Fault", "level": "critical" }], "gone": [{ "code": 128, "text": "Running, derated" }],
+        "tooMany": false
+      },
+      "by": null,
+      "text": "State: Fault (before: Running, derated)"
+    }
+  ],
+  "nextCursor": "1798890711593_0_3"
+}
+```
+
+| `kind` | `what.type` | Also in `what` |
+|---|---|---|
+| `state` | `state` | `metric`, `name`, `was`, `value`; `come` and `gone`: the states that began and ended, in the words of the device's profile |
+| `alarm` | `raised`, `acknowledged`, `closed` (by a person), `over` (by itself) | `alarmId`, `severity`, `message`, `suppressed` (why nobody was told) |
+| `command`, `automatic` | `command` | `key`, `name`, `value`, `unit`, `source` (the strategy, or `null`), `status`, `detail` |
+| `command` | `stop`, `release` | `reason`, `status`, `detail` |
+
+`status` is `ok` (the device confirmed it), `failed` (it did not), `refused` (the platform
+did not send it) or `sent` (no answer yet). `device` is `null` for an alarm about a
+gateway, and its `name` is `null` when the device has been deleted.
+
+`nextCursor` leads to the page before, also when something has been added meanwhile, and
+is `null` on the last one. An event can be added **later than its time**: to keep a copy,
+ask again for the last half hour and go by `id`.
 
 ## EMS plans (v9 Contract A — optimizer push)
 
@@ -318,7 +375,7 @@ because a client generated from it discovers the 404 in production.
 
 ## Responses & errors
 
-- `200` — JSON body with a single top-level collection key (`sites` / `devices` / `alarms`), `{ deviceId, ts, values, … }`, or the energy-intervals envelope.
+- `200` — JSON body with a single top-level collection key (`sites` / `devices` / `alarms` / `events`), `{ deviceId, ts, values, … }`, or the energy-intervals envelope.
 - `400` — bad parameter (e.g. invalid `status` value or non-numeric device id).
 - `401` — missing/garbage/revoked key, or key past its `expiresAt` (`API key expired`). A revoked key is refused at once.
 - `429` — rate limit exceeded for the scope this route charges against; see **Rate limits** above. `Retry-After` says when to come back.
@@ -401,7 +458,7 @@ body.
 | `alarm.suppressed` | An alarm was raised, but nobody is told because of planned work or a silence (`suppressedReason`, `suppressionScope`). Published deliberately: that somebody decided not to be woken does not mean that nothing happened. `alarm.raised` follows if it is still there when the silence ends |
 | `alarm.acknowledged` | Somebody has acknowledged it |
 | `alarm.resolved` | It is over. `resolvedBy` is `"condition"` when it ended by itself and `"person"` when somebody closed it |
-| `command.executed` | A command was given to a device, with its outcome — also when it was *refused* by the whitelist, the verification gate, the range or an emergency stop |
+| `command.executed` | A command was given to a device, with its outcome — also when it was *refused* by the whitelist, the verification gate, the range or an emergency stop. A setpoint that the energy management writes once more to be sure is told only when the device does not take it |
 
 The `data` of all alarm events has the same fields, so one alarm can be followed
 by its `alarmId`:
@@ -476,8 +533,8 @@ It contains everything the organisation owns: sites, gateways, devices and the
 profiles of the models it uses, users and memberships, energy management
 (schedules, plans, peak shaving, connection limits, tariffs with their prices,
 battery economics and health), reports, maintenance windows, sign-offs, alarms
-with their notifications, every command that was sent to a device and the audit
-log. Measurements are added when asked for with a range of dates, times in UTC:
+with their notifications, every change of a device's state, every command that was
+given, also to devices that have been deleted since, and the audit log. Measurements are added when asked for with a range of dates, times in UTC:
 the samples, as far back as there are any, and the quarter-hours
 (`telemetrySummaries`).
 

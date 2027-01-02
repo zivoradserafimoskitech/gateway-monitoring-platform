@@ -1,9 +1,9 @@
 // v8/D1: EMS tRPC — engineer-guarded settings for schedules, peak shaving,
 // connection limits, tariffs and battery economics; anybody signed in can see
-// what the controller is doing and has sent (commands with userId null).
+// what the controller is doing (what it has sent: events.list).
 // Mutation audit rows come free via the RBAC middleware.
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, max } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, max } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { isTimeZone } from "@contracts/tz";
 import { authed, createRouter, engineer } from "../middleware";
@@ -12,7 +12,6 @@ import {
   batteryCapacityEstimates,
   batteryEconomics,
   batteryHealth,
-  commands,
   curtailmentAssets,
   deviceProfiles,
   emsDeviceState,
@@ -329,36 +328,6 @@ export const emsRouter = createRouter({
       .orderBy(asc(meters.name), asc(meters.id));
     return rows.map((r) => ({ meterId: r.id, meterName: r.name, health: r.health, economics: r.economics, ...abilities(r) }));
   }),
-
-  // Recent automatic commands — controller decisions land in the same commands
-  // audit table as manual control, distinguishable by userId null.
-  autoCommands: authed
-    .input(z.object({ meterId: z.number().optional(), limit: z.number().min(1).max(100).default(20) }))
-    .query(async ({ input, ctx }) => {
-      return getDb()
-        .select({
-          id: commands.id,
-          meterId: commands.meterId,
-          status: commands.status,
-          controlKey: commands.controlKey,
-          controlValue: commands.controlValue,
-          origin: commands.origin,
-          result: commands.result,
-          createdAt: commands.createdAt,
-        })
-        .from(commands)
-        .innerJoin(meters, eq(commands.meterId, meters.id))
-        .where(
-          and(
-            eq(commands.kind, "control"),
-            isNull(commands.userId),
-            input.meterId !== undefined ? eq(commands.meterId, input.meterId) : undefined,
-            orgWhere(ctx.user, meters.orgId),
-          ),
-        )
-        .orderBy(desc(commands.id))
-        .limit(input.limit);
-    }),
 
   // v9.1/B1: optimizer-pushed EMS plans (Contract A) — read-only UI access.
   // Org-scoped via emsPlans.org_id directly (plans carry org since 0013).

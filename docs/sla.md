@@ -35,6 +35,7 @@ deployed configuration:
 |---|---|---|
 | Measurements that have arrived | Files next to the application until the database has them (`TELEMETRY_WAL_DIR`, at most `TELEMETRY_WAL_MAX_MB`) | Survive a crash of the application and an outage of the database |
 | History | Samples for `TELEMETRY_RAW_DAYS` (default 90), quarter-hours for good | Energy and reports of years ago |
+| Record | States of devices, alarms, commands and who did what for `RECORDS_KEEP_DAYS` (default 3 years) | What happened, and in which order |
 | Backup | Every night `deploy/backup.sh` (both databases, gateway accounts, settings), copied to another machine | **RPO = [24 h]** (= how often it runs; more often for a stricter RPO) |
 | Restore | `deploy/restore.sh`, on the same machine or a new one | **RTO = [4 h]** (22 s for a small installation with everything at hand; a new machine, and the size of the history, take the time) |
 

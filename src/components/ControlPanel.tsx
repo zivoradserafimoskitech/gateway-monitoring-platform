@@ -1,6 +1,6 @@
 // v7/C12: active control panel — shows the model's writable whitelist with
-// range hints, executes setpoints (operator/admin only), and lists the recent
-// command history for the device.
+// range hints and executes setpoints (operator/admin only). What came of them is
+// among the events of the device, below it on its page.
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAccess } from "@/hooks/use-access";
@@ -39,12 +39,9 @@ export function ControlPanel({ meterId }: { meterId: number }) {
   // Wave 5 / T1: verification state of the meter's device profile — a draft
   // profile blocks control writes; the commissioning override must be visible.
   const profileStatus = trpc.control.profileStatus.useQuery({ meterId });
-  const history = trpc.control.history.useQuery({ meterId, limit: 10 }, { refetchInterval: 15000 });
   const utils = trpc.useUtils();
   const execute = trpc.control.execute.useMutation({
-    onSettled: () => {
-      void utils.control.history.invalidate({ meterId });
-    },
+    onSettled: () => void utils.events.invalidate(),
   });
   const [values, setValues] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -57,7 +54,7 @@ export function ControlPanel({ meterId }: { meterId: number }) {
   const setLock = trpc.control.setLock.useMutation({
     onSuccess: (r) => {
       void utils.control.controllableFor.invalidate({ meterId });
-      void utils.control.history.invalidate({ meterId });
+      void utils.events.invalidate();
       void utils.control.profileStatus.invalidate({ meterId });
       setFeedback({
         ok: !r.locked || r.stopped,
@@ -230,29 +227,6 @@ export function ControlPanel({ meterId }: { meterId: number }) {
           <p className={`rounded-md p-2 text-sm ${feedback.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>
             {feedback.text}
           </p>
-        )}
-        {(history.data ?? []).length > 0 && (
-          <div>
-            <h3 className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.control.history}</h3>
-            <div className="space-y-1 text-sm">
-              {(history.data ?? []).map((c) => (
-                <div key={c.id} title={c.result ?? undefined} className="flex items-center justify-between border-b border-border py-1">
-                  <span className="font-mono text-xs">
-                    {c.controlKey ?? c.kind}
-                    {c.controlValue !== null && c.controlValue !== undefined ? ` = ${c.controlValue}` : ""}
-                  </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-xs font-medium ${
-                      c.status === "ok" ? "bg-emerald-100 text-emerald-700" : c.status === "sent" ? "bg-sky-100 text-sky-700" : "bg-red-100 text-red-700"
-                    }`}
-                  >
-                    {c.status}
-                  </span>
-                  <span className="text-xs text-muted-foreground">{fmtTime(c.createdAt)}</span>
-                </div>
-              ))}
-            </div>
-          </div>
         )}
       </CardContent>
 

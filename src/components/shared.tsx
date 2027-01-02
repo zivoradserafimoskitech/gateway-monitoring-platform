@@ -102,6 +102,12 @@ export function fmtTime(d: Date | string | null | undefined): string {
   return new Date(d).toLocaleString(locale());
 }
 
+/** To the millisecond, for what has to be put in order. */
+export const fmtExact = (d: Date | string | number): string =>
+  new Date(d).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3 });
+
+export const fmtDate = (d: Date | string | number): string => new Date(d).toLocaleDateString(locale(), { day: "2-digit", month: "2-digit", year: "numeric" });
+
 /** Hours and minutes. */
 export function fmtClock(d: Date | string | number): string {
   return new Date(d).toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });

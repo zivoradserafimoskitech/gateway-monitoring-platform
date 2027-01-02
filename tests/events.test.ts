@@ -146,13 +146,34 @@ for (const kind of ["mysql", "timescale"] as const) {
       expect(await rows()).toEqual(before);
     });
 
+    it("looks again at the first value after what came late, however long after it that was", async () => {
+      const a = await device();
+      const c = await device();
+      await arrive([
+        [a.id, T + 50 * MIN, { statusCode: 1 }],
+        [a.id, T + 70 * MIN, { statusCode: 2 }],
+        [c.id, T + 50 * MIN, { statusCode: 1 }],
+        [c.id, T + 70 * MIN, { statusCode: 2 }],
+      ]);
+      await upkeep(T + 2 * HOUR + 3 * MIN);
+      expect(await put(a)).toEqual(["4200 statusCode 1→2"]);
+      // In the hour before that: what was 1 → 2 is 9 → 2 now, and there was none.
+      await arrive([
+        [a.id, T + 55 * MIN, { statusCode: 9 }],
+        [c.id, T + 55 * MIN, { statusCode: 2 }],
+      ]);
+      await upkeep(T + 2 * HOUR + 4 * MIN);
+      expect(await put(a)).toEqual(["3300 statusCode 1→9", "4200 statusCode 9→2"]);
+      expect(await put(c)).toEqual(["3300 statusCode 1→2"]);
+    });
+
     it("keeps what the samples can no longer say", async () => {
       const a = await device();
       const row = { meterId: a.id, metric: "statusCode", at: new Date(T + 3 * MIN), was: 1, value: 2 };
       await db.insert(stateChanges).values(row); // its samples have been deleted
       await arrive([[a.id, T + 4 * MIN, { statusCode: 2 }]]);
       await arrive([[a.id, T + 5 * MIN, { statusCode: 9 }]]);
-      await upkeep(T + 2 * QUARTER + 6 * MIN);
+      await upkeep(T + 2 * HOUR + 5 * MIN);
       expect(await put(a)).toEqual(["180 statusCode 1→2", "300 statusCode 2→9"]);
     });
 
@@ -237,10 +258,13 @@ describe.skipIf(!MYSQL_TEST_URL)("the list of what has happened", () => {
     await command(hall.battery, 3_003, { userId: null, automatic: true, origin: "peak:7", controlValue: -12.5 });
     await command(hall.battery, 3_004, { kind: "stop", controlKey: null, controlValue: null, reason: "Smoke" });
     await command(hall.battery, 3_005, { kind: "release", controlKey: null, controlValue: null });
+    await command(hall.battery, 3_007, { controlValue: 99, status: "failed", result: "rejected: value 99 out of range for 'activePowerKw' [-50..50]" });
     await command(hall.battery, 3_006, { kind: "readNow", controlKey: null, controlValue: null }); // no event: nothing was changed
 
     const { events, next } = await list(viewer);
     expect(next).toBeNull();
+    expect(events[0].what).toMatchObject({ status: "refused", detail: "value 99 out of range for 'activePowerKw' [-50..50]" });
+    expect(events.splice(0, 1).map((e) => eventText(e, "mk"))).toEqual(["Активна моќност: 99 kW"]);
     expect(events.map((e) => [e.at.getTime() - T, e.kind, e.what.type, eventText(e, "en"), e.by])).toEqual([
       [3_005, "command", "release", "Emergency stop released", "Ана"],
       [3_004, "command", "stop", "Emergency stop: Smoke", "Ана"],
@@ -384,6 +408,19 @@ describe.skipIf(!MYSQL_TEST_URL)("the list of what has happened", () => {
     await db.update(sites).set({ orgId: a }).where(eq(sites.id, theirs.site));
     expect((await list(viewer, { siteId: theirs.site })).events).toEqual([]);
     await db.update(sites).set({ orgId: b }).where(eq(sites.id, theirs.site));
+  });
+
+  it("does not name what is no gateway: devices that are asked directly hang off a row of their own", async () => {
+    const direct = await addGateway(db, "tcp", hall.site, a);
+    const meter = await addMeter(db, direct, "M", { name: "Direct" });
+    (await import("../api/ingest/fleet")).fleetChanged();
+    await state(meter, 1, 1, 2);
+    await command(meter, 2);
+    await alarm({ meterId: meter.id, gatewayId: direct.id, triggeredAt: at(3) });
+    const old = await addMeter(db, direct, "M");
+    await command(old, 4);
+    await db.delete(meters).where(eq(meters.id, old.id));
+    expect((await list(viewer)).events.map((e) => [e.device?.name, e.gateway, e.site?.name ?? null])).toEqual([[null, null, null], ["Direct", null, "Plant"], ["Direct", null, "Plant"], ["Direct", null, "Plant"]]);
   });
 
   it("is open to other systems", async () => {

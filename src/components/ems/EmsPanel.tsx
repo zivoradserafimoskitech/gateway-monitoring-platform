@@ -9,12 +9,11 @@ import { ConfirmButton } from "@/components/ConfirmButton";
 import { useI18n } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { fmt, fmtTime } from "@/components/shared";
+import { fmt } from "@/components/shared";
+import { NewestEvents } from "@/components/events/EventTable";
 import { ALL_DAYS, WeekdayPicker, Weekdays } from "@/components/Weekdays";
 import { hhmmToMin, minToHhmm } from "@/lib/time";
-import { sourceOf } from "@contracts/ems";
 import { Loader2, Plus, Trash2 } from "lucide-react";
-import { SourceBadge } from "./parts";
 
 type Mode = "charge" | "discharge" | "idle";
 
@@ -25,13 +24,12 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
 
   const schedules = trpc.ems.schedules.list.useQuery({ meterId });
   const peakConfigs = trpc.ems.peakShaving.list.useQuery({ bessMeterId: meterId });
-  const autoCommands = trpc.ems.autoCommands.useQuery({ meterId, limit: 10 }, { refetchInterval: 15000 });
   const metersList = trpc.meters.list.useQuery();
 
   const invalidate = () => {
     void utils.ems.schedules.list.invalidate({ meterId });
     void utils.ems.peakShaving.list.invalidate({ bessMeterId: meterId });
-    void utils.ems.autoCommands.invalidate({ meterId });
+    void utils.events.invalidate();
   };
   const createSchedule = trpc.ems.schedules.create.useMutation({ onSettled: invalidate });
   const updateSchedule = trpc.ems.schedules.update.useMutation({ onSettled: invalidate });
@@ -273,33 +271,10 @@ export function EmsPanel({ meterId, deviceType }: { meterId: number; deviceType:
           )}
         </div>
 
-        {/* ── Auto commands feed ── */}
-        {(autoCommands.data ?? []).length > 0 && (
-          <div>
-            <h3 className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.ems.autoCommands}</h3>
-            <div className="space-y-1 text-sm">
-              {(autoCommands.data ?? []).map((c) => (
-                <div key={c.id} className="flex items-center justify-between border-b border-border py-1">
-                  <span className="font-mono text-xs">
-                    {c.controlKey}
-                    {c.controlValue !== null && c.controlValue !== undefined ? ` = ${c.controlValue}` : ""}
-                    <span className="ml-2 font-sans">
-                      <SourceBadge source={sourceOf(c.origin)} />
-                    </span>
-                  </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-xs font-medium ${
-                      c.status === "ok" ? "bg-emerald-100 text-emerald-700" : c.status === "sent" ? "bg-sky-100 text-sky-700" : "bg-red-100 text-red-700"
-                    }`}
-                  >
-                    {c.status}
-                  </span>
-                  <span className="text-xs text-muted-foreground">{fmtTime(c.createdAt)}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <div>
+          <h3 className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.ems.autoCommands}</h3>
+          <NewestEvents kinds={["automatic"]} meterId={meterId} />
+        </div>
         {!canConfigure && <p className="text-xs text-muted-foreground">{t.ems.readonlyRole}</p>}
       </CardContent>
     </Card>

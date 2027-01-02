@@ -129,7 +129,7 @@ describe("what is refused before anything is sent", () => {
 
   it("anything but zero on a stopped device", async () => {
     state.lockedAt = new Date("2026-12-01T10:00:00Z");
-    await refused("dischargePowerKw", 40, "emergency stop since 2026-12-01T10:00:00.000Z (test)");
+    await refused("dischargePowerKw", 40, "emergency stop since 2026-12-01 10:00 UTC (test)");
     await expect(executeControl(meter, "dischargePowerKw", 0)).rejects.toThrow("emergency stop");
     await expect(executeControl(meter, "dischargePowerKw", 5, { stopping: true })).rejects.toThrow("emergency stop");
     expect(device.requests).toEqual([]);

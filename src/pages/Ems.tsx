@@ -5,34 +5,26 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { trpc } from "@/providers/trpc";
 import { useI18n } from "@/i18n";
-import { fmt, fmtTime } from "@/components/shared";
+import { NewestEvents } from "@/components/events/EventTable";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ExternalLink } from "lucide-react";
-import { sourceOf } from "@contracts/ems";
 import { BatteryHealthCard } from "@/components/ems/BatteryHealthCard";
 import { EmsPanel } from "@/components/ems/EmsPanel";
 import { EmsPlanCard } from "@/components/ems/EmsPlanCard";
 import { GridLimitCard } from "@/components/ems/GridLimitCard";
 import { OptimizerCard } from "@/components/ems/OptimizerCard";
-import { SourceBadge } from "@/components/ems/parts";
 import { StateCard } from "@/components/ems/StateCard";
 import { TariffCard } from "@/components/ems/TariffCard";
 
 export default function Ems() {
   const { t } = useI18n();
   const meters = trpc.meters.list.useQuery();
-  // Fleet feed: no meterId → all org devices (router scopes via org meter ids).
-  const autoCommands = trpc.ems.autoCommands.useQuery({ limit: 20 }, { refetchInterval: 10000 });
 
   const bessMeters = (meters.data ?? []).filter((m) => m.deviceType === "bess");
   const [selected, setSelected] = useState<number | null>(null);
   const meterId = selected ?? bessMeters[0]?.id ?? null;
-  const meterName = (id: number | null) => (id !== null && (meters.data ?? []).find((m) => m.id === id)?.name) || `#${id ?? "?"}`;
-
-  const rows = autoCommands.data ?? [];
 
   return (
     <div className="space-y-6">
@@ -70,38 +62,7 @@ export default function Ems() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {rows.length === 0 ? (
-            <p className="text-sm text-muted-foreground">{t.common.noData}</p>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t.emsPlan.time}</TableHead>
-                  <TableHead>{t.emsPage.meter}</TableHead>
-                  <TableHead>{t.emsPage.colKey}</TableHead>
-                  <TableHead className="text-right">{t.emsPage.colKw}</TableHead>
-                  <TableHead>{t.emsPage.colResult}</TableHead>
-                  <TableHead>{t.emsPage.colOrigin}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((c) => (
-                    <TableRow key={c.id}>
-                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{fmtTime(c.createdAt)}</TableCell>
-                      <TableCell className="text-sm font-medium">{meterName(c.meterId)}</TableCell>
-                      <TableCell className="font-mono text-xs">{c.controlKey}</TableCell>
-                      <TableCell className="text-right font-mono text-xs">{fmt(c.controlValue, 1)}</TableCell>
-                      <TableCell className="max-w-64 truncate text-xs text-muted-foreground" title={c.result ?? undefined}>
-                        {c.result ?? "—"}
-                      </TableCell>
-                      <TableCell>
-                        <SourceBadge source={sourceOf(c.origin)} />
-                      </TableCell>
-                    </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
+          <NewestEvents kinds={["automatic"]} limit={20} />
         </CardContent>
       </Card>
 

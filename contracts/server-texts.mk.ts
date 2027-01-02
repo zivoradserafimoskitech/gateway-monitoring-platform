@@ -154,10 +154,10 @@ export const messages: Record<string, string> = {
   "The device did not answer": "Уредот не одговори",
 
   // ── Commanding a device ──
-  "{} is under an emergency stop since {} ({}). Release it before commanding this device.":
-    "{} е во итно запирање од {} ({}). Ослободи го пред да му наредиш нешто.",
-  "{} is under an emergency stop since {}. Release it before commanding this device.":
-    "{} е во итно запирање од {}. Ослободи го пред да му наредиш нешто.",
+  "{} is under an emergency stop since {} UTC ({}). Release it before commanding this device.":
+    "{} е во итно запирање од {} UTC ({}). Ослободи го пред да му наредиш нешто.",
+  "{} is under an emergency stop since {} UTC. Release it before commanding this device.":
+    "{} е во итно запирање од {} UTC. Ослободи го пред да му наредиш нешто.",
   "'{}' is not controllable on model {} (allowed: {})": "„{}“ не може да се менува кај моделот {} (дозволено: {})",
   "'{}' is not controllable on model {} (model has no writable registers)": "„{}“ не може да се менува кај моделот {} (моделот нема регистри за запис)",
   "'{}': {}": "„{}“: {}",

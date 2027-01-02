@@ -18,21 +18,32 @@ export function isTimeZone(tz: string): boolean {
   }
 }
 
+/** To make one takes much longer than to use it, and there are as many as there
+ *  are zones. */
+const clocks = new Map<string, Intl.DateTimeFormat>();
+function clockOf(tz: string): Intl.DateTimeFormat {
+  let clock = clocks.get(tz);
+  if (!clock) {
+    clock = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hour12: false,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    clocks.set(tz, clock);
+  }
+  return clock;
+}
+
 /** Offset (local − UTC) in ms at a given UTC instant. */
 export function tzOffsetMs(tz: string, atUtc: Date): number {
   if (tz === "UTC") return 0;
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    hour12: false,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
   const parts: Record<string, string> = {};
-  for (const p of dtf.formatToParts(atUtc)) parts[p.type] = p.value;
+  for (const p of clockOf(tz).formatToParts(atUtc)) parts[p.type] = p.value;
   const hour = Number(parts.hour) % 24;
   const asUtc = Date.UTC(
     Number(parts.year),

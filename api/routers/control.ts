@@ -1,11 +1,11 @@
 // v7/C12: control tRPC — execute setpoints (operator/admin), inspect the
-// writable whitelist and the command history (any authenticated user).
+// writable whitelist (any authenticated user). What came of them: events.list.
 import { z } from "zod";
-import { desc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { authed, createRouter, operator } from "../middleware";
 import { getDb } from "../queries/connection";
-import { commands, meters } from "@db/schema";
+import { meters } from "@db/schema";
 import { ControlError, controllableForModel, executeAndLog, executeControl, verificationForModel } from "../control/execute";
 import { emergencyStop, releaseStop } from "../control/stop";
 import { assertOrgRead, assertOrgWrite, meterOrg } from "../lib/org-scope";
@@ -116,32 +116,10 @@ export const controlRouter = createRouter({
       if (!meter) throw new TRPCError({ code: "NOT_FOUND", message: "Device not found" });
       assertOrgWrite(ctx.user, meter.orgId, "Device");
       if (!input.locked) {
-        await releaseStop(meter.id);
+        await releaseStop(meter, ctx.user?.id ?? null);
         return { ok: true, locked: false, stopped: false, safeState: null };
       }
       const res = await emergencyStop(meter, ctx.user?.id ?? null, input.reason?.trim() || null);
       return { ok: true, locked: true, stopped: res.stopped, safeState: res.detail };
-    }),
-
-  history: authed
-    .input(z.object({ meterId: z.number(), limit: z.number().min(1).max(100).default(20) }))
-    .query(async ({ input, ctx }) => {
-      assertOrgRead(ctx.user, await meterOrg(input.meterId), "Device"); // v8/D2
-      const db = getDb();
-      return db
-        .select({
-          id: commands.id,
-          kind: commands.kind,
-          status: commands.status,
-          controlKey: commands.controlKey,
-          controlValue: commands.controlValue,
-          result: commands.result,
-          userId: commands.userId,
-          createdAt: commands.createdAt,
-        })
-        .from(commands)
-        .where(eq(commands.meterId, input.meterId))
-        .orderBy(desc(commands.createdAt), desc(commands.id))
-        .limit(input.limit);
     }),
 });
